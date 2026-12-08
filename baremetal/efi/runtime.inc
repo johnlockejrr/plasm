@@ -137,7 +137,8 @@ gpu_match_pci_id:
 runtime_init_cpu_and_paging:
     cli
 
-    ; 1. Load private 64-bit GDT (RIP-relative base patched at runtime)
+    ; 1. Load private 64-bit GDT (GDTR in writable .bss, RIP-relative base)
+    mov word [rt_gdtr],(rt_gdt_end - rt_gdt - 1)
     lea rax,[rt_gdt]
     mov [rt_gdtr+2],rax
     lgdt [rt_gdtr]
@@ -172,6 +173,7 @@ runtime_init_cpu_and_paging:
     add rdi,16
     dec ecx
     jnz .idt_lp
+    mov word [rt_idtr],(256 * 16 - 1)
     lea rax,[rt_idt]
     mov [rt_idtr+2],rax
     lidt [rt_idtr]
@@ -215,6 +217,8 @@ runtime_init_cpu_and_paging:
     mov ecx,(512 * 4096) / 8
     rep stosq
     lea rax,[rt_pt_pool]
+    add rax,4095
+    and rax,~4095                   ; guarantee 4 KiB physical alignment for CR3/PML4/PDPT/PD
     mov [rt_pml4_pa],rax
     add rax,4096
     mov [rt_pt_next],rax
@@ -400,16 +404,6 @@ rt_gdt:
     dq 0x00AF9A000000FFFF           ; 0x08: 64-bit kernel code
     dq 0x00CF92000000FFFF           ; 0x10: 64-bit kernel data
 rt_gdt_end:
-
-align 8, db 0
-rt_gdtr:
-    dw (rt_gdt_end - rt_gdt - 1)
-    dq 0
-
-align 8, db 0
-rt_idtr:
-    dw (256 * 16 - 1)
-    dq 0
 
 k_efi_fatal:    db 'PLASM EFI FATAL status=',0
 k_model_bad:    db 'PLASM FATAL: invalid MODEL.DAT header',13,10,0

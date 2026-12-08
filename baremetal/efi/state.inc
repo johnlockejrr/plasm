@@ -123,13 +123,16 @@ payloads:           resq 4
 amd_fw_pa:          resq 1
 amd_fw_size:        resq 1
 
-; Post-EBS CPU runtime: IDT & 4-level identity page-table pool (2 MiB)
+; Post-EBS CPU runtime: GDTR/IDTR, IDT & 4-level identity page-table pool (2 MiB)
+alignb 16
+rt_gdtr:            resb 16
+rt_idtr:            resb 16
 alignb 4096
 rt_idt:             resb 256 * 16
 rt_pml4_pa:         resq 1
 rt_pt_next:         resq 1
 alignb 4096
-rt_pt_pool:         resb 512 * 4096
+rt_pt_pool:         resb 513 * 4096
 
 ; AMD GFX12 M0/M1/M2 driver state
 alignb 64
