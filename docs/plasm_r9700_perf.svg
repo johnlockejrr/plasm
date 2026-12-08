@@ -83,23 +83,23 @@
   <rect x="360" y="165" width="628" height="32" rx="5" fill="url(#bar2)"/>
   <text x="997" y="186" fill="#7dd3fc" font-size="13.5" font-weight="700">418.84 tok/s</text>
 
-  <!-- Row 3: Linux PM4 EXL3 4.36bpw CPU Draft (335.95 tok/s -> 503.9 px) -->
-  <text x="346" y="232" fill="#f8fafc" font-size="12.5" font-weight="700" text-anchor="end">Linux PM4 · EXL3 4.36bpw (CPU Draft)</text>
-  <text x="346" y="247" fill="#94a3b8" font-size="10" text-anchor="end">EXL3 K=4/5 MoE, K=8 Dense + 2-bit Head + Q8_0 DF2</text>
-  <rect x="360" y="218" width="504" height="32" rx="5" fill="url(#barExlCpu)"/>
-  <text x="873" y="239" fill="#fcd34d" font-size="13.5" font-weight="700">335.95 tok/s</text>
+  <!-- Row 3: Bare-Metal UEFI DFlash2 Q8_0 (354.06 tok/s -> 531.1 px) -->
+  <text x="346" y="232" fill="#f472b6" font-size="12.5" font-weight="700" text-anchor="end">Bare-Metal UEFI · DFlash2 (Q8_0)</text>
+  <text x="346" y="247" fill="#94a3b8" font-size="10" text-anchor="end">UD-Q4_K_M→Q4_0 + H=16 2-bit Head + Sparse GDN · 14.99ms</text>
+  <rect x="360" y="218" width="531" height="32" rx="5" fill="url(#barBmDf)"/>
+  <text x="900" y="239" fill="#f472b6" font-size="13.5" font-weight="700">354.06 tok/s</text>
 
-  <!-- Row 4: Linux PM4 EXL3 4.36bpw GPU Draft (324.87 tok/s -> 487.3 px) -->
-  <text x="346" y="285" fill="#f8fafc" font-size="12.5" font-weight="700" text-anchor="end">Linux PM4 · EXL3 4.36bpw (GPU Draft)</text>
-  <text x="346" y="300" fill="#94a3b8" font-size="10" text-anchor="end">EXL3 K=4/5/8 + 2-bit Head + Q8_0 DF2 · Zero-libc</text>
-  <rect x="360" y="271" width="487" height="32" rx="5" fill="url(#barExlGpu)"/>
-  <text x="856" y="292" fill="#fbbf24" font-size="13.5" font-weight="700">324.87 tok/s</text>
+  <!-- Row 4: Linux PM4 EXL3 4.36bpw CPU Draft (335.95 tok/s -> 503.9 px) -->
+  <text x="346" y="285" fill="#f8fafc" font-size="12.5" font-weight="700" text-anchor="end">Linux PM4 · EXL3 4.36bpw (CPU Draft)</text>
+  <text x="346" y="300" fill="#94a3b8" font-size="10" text-anchor="end">EXL3 K=4/5 MoE, K=8 Dense + 2-bit Head + Q8_0 DF2</text>
+  <rect x="360" y="271" width="504" height="32" rx="5" fill="url(#barExlCpu)"/>
+  <text x="873" y="292" fill="#fcd34d" font-size="13.5" font-weight="700">335.95 tok/s</text>
 
-  <!-- Row 5: Bare-Metal UEFI DFlash2 Q8_0 (324.78 tok/s -> 487.2 px) -->
-  <text x="346" y="338" fill="#f472b6" font-size="12.5" font-weight="700" text-anchor="end">Bare-Metal UEFI · DFlash2 (Q8_0)</text>
-  <text x="346" y="353" fill="#94a3b8" font-size="10" text-anchor="end">UD-Q4_K_M→Q4_0 + 2-bit Head (V+D) + Auto-Kick · 15.1–15.4ms</text>
-  <rect x="360" y="324" width="487" height="32" rx="5" fill="url(#barBmDf)"/>
-  <text x="856" y="345" fill="#f472b6" font-size="13.5" font-weight="700">324.78 tok/s</text>
+  <!-- Row 5: Linux PM4 EXL3 4.36bpw GPU Draft (324.87 tok/s -> 487.3 px) -->
+  <text x="346" y="338" fill="#f8fafc" font-size="12.5" font-weight="700" text-anchor="end">Linux PM4 · EXL3 4.36bpw (GPU Draft)</text>
+  <text x="346" y="353" fill="#94a3b8" font-size="10" text-anchor="end">EXL3 K=4/5/8 + 2-bit Head + Q8_0 DF2 · Zero-libc</text>
+  <rect x="360" y="324" width="487" height="32" rx="5" fill="url(#barExlGpu)"/>
+  <text x="856" y="345" fill="#fbbf24" font-size="13.5" font-weight="700">324.87 tok/s</text>
 
   <!-- Row 6: Bare-Metal UEFI DFlash2 FP4 WMMA (276.94 tok/s -> 415.4 px) -->
   <text x="346" y="391" fill="#e9d5ff" font-size="12.5" font-weight="700" text-anchor="end">Bare-Metal UEFI · DFlash2 (FP4 WMMA)</text>
