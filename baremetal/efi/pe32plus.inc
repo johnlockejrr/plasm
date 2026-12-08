@@ -41,7 +41,7 @@ _pe_opt_hdr:
     dw 0, 0                         ; Subsystem version
     dd 0                            ; Win32VersionValue
     dd _pe_image_size               ; SizeOfImage
-    dd 0x0200                       ; SizeOfHeaders
+    dd 0x1000                       ; SizeOfHeaders (matches VirtualAddress so all align 4096 are exact!)
     dd 0                            ; CheckSum
     dw 10                           ; Subsystem: EFI_APPLICATION
     dw 0x0000                       ; DllCharacteristics
@@ -59,11 +59,11 @@ _pe_opt_end:
     dd _pe_virt_size                ; VirtualSize
     dd 0x1000                       ; VirtualAddress
     dd _pe_raw_size                 ; SizeOfRawData
-    dd 0x0200                       ; PointerToRawData
+    dd 0x1000                       ; PointerToRawData
     dd 0                            ; PointerToRelocations
     dd 0                            ; PointerToLinenumbers
     dw 0                            ; NumberOfRelocations
     dw 0                            ; NumberOfLinenumbers
     dd 0xE0000020                   ; CODE | EXECUTE | READ | WRITE
 
-    times (0x200 - ($ - $$)) db 0
+    times (0x1000 - ($ - $$)) db 0
