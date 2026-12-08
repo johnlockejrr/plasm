@@ -1,20 +1,20 @@
 ; ============================================================================
-; kernels/gfx1201/kfd.asm - Pure x86-64 NASM Zero-Libc /dev/kfd Driver
+; kernels/gfx1201/kfd.asm - Pure x86-64 NASM Zero-Libc /dev/kfd Direct PM4 Driver
 ;
 ; Zero ROCm, zero libhsa, zero libc, zero C code.
 ; Talks directly to /dev/kfd + /dev/dri/renderD130 via raw Linux syscalls
-; for AMD RDNA4 (gfx1201 / Navi 48) hardware AQL compute dispatch.
+; for AMD RDNA4 (gfx1201 / Navi 48) Direct PM4 compute dispatch
+; (KFD_QUEUE_TYPE_COMPUTE = 0).
 ;
-; Exports:
+; Exports (exact ABI preserved):
 ;   kfd_init() -> rax (0 on success, <0 negative stage code on error)
 ;   kfd_alloc(rdi = size, rsi = flags) -> rax = va (0 on fail), rdx = handle
-;       Allocates & maps VRAM or coherent GTT (CPU VA == GPU VA when
-;       KFD_MEM_PUBLIC is set in flags).
+;   kfd_enqueue(rdi = kernel_desc_va, rsi = kernarg_va,
+;               edx = grid_x, ecx = block_x, r8d = lds_bytes, r9d = barrier_flag)
+;   kfd_kick() -> void
+;   kfd_sync() -> rax (0 ok, -1 timeout)
 ;   kfd_dispatch(rdi = kernel_desc_va, rsi = kernarg_va,
 ;                edx = grid_x, ecx = block_x, r8d = lds_bytes) -> rax (0 ok, -1 timeout)
-;       Writes 64-byte HSA AQL packet to ring, rings BAR2 doorbell, awaits
-;       64-bit amd_signal_t completion fence.
-;       Note: grid_x is TOTAL work-items in X (multiple of block_x).
 ;   kfd_fini() -> void
 ;   kfd_print_str(rdi = zstr) -> void
 ;   kfd_print_hex64(rdi = val) -> void
@@ -25,8 +25,9 @@ default rel
 
 %include "kfd_consts.inc"
 
-%define KFD_RING_SIZE       0x80000     ; 512 KiB = 8192 AQL packets
-%define KFD_RING_MASK       8191        ; packet index mask
+%define KFD_RING_SIZE       0x80000             ; 512 KiB = 131,072 dwords
+%define KFD_RING_DWORDS     (KFD_RING_SIZE / 4) ; 131,072 dwords
+%define KFD_RING_MASK_DW    (KFD_RING_DWORDS - 1)
 %define KFD_CWSR_ALLOC_SZ   0x1d57000
 %define KFD_CWSR_SIZE       0x1d47000
 %define KFD_CTL_STACK_SZ    0x7000
@@ -50,7 +51,13 @@ va_ptrs:        resq 1
 va_sig:         resq 1
 va_cwsr:        resq 1
 doorbell_ptr:   resq 1
-wptr_val:       resq 1
+wptr_val:       resq 1          ; monotonic 64-bit dword write pointer
+fence_seq:      resq 1          ; monotonic 64-bit RELEASE_MEM fence counter
+last_desc_va:   resq 1          ; SH reg cache: last kernel descriptor VA
+last_lds_bytes: resd 1          ; SH reg cache: last dynamic LDS bytes
+last_block_x:   resd 1          ; SH reg cache: last COMPUTE_NUM_THREAD_X
+queued_disps:   resd 1          ; dispatches queued since last kfd_sync
+_pad0:          resd 1
 
 h_ring:         resq 1
 h_eop:          resq 1
@@ -293,7 +300,7 @@ kfd_init:
     add rax,0x02000000
     mov [va_cursor],rax         ; +0x02400000 : user bump allocator base
 
-    ; 6. Allocate AQL ring (64 KiB, executable coherent GTT)
+    ; 6. Allocate PM4 ring (512 KiB, executable coherent GTT)
     mov rdi,[va_ring]
     mov rsi,KFD_RING_SIZE
     mov edx,KFD_ALLOC_GTT_EXEC
@@ -343,28 +350,25 @@ kfd_init:
     test rax,rax
     js .e9
 
-    ; Zero ring, then mark every 64-byte AQL packet slot header = 0x0001 (HSA_PACKET_TYPE_INVALID)
+    ; Zero ring, ptrs, and completion fence page; reset PM4 queue state
     mov rdi,[va_ring]
     xor eax,eax
     mov ecx,KFD_RING_SIZE / 8
     rep stosq
-    mov rdi,[va_ring]
-    mov ecx,(KFD_RING_SIZE / 64)
-.init_ring:
-    mov word [rdi],1            ; HSA_PACKET_TYPE_INVALID
-    add rdi,64
-    dec ecx
-    jnz .init_ring
     mov rdi,[va_ptrs]
-    xor eax,eax
     mov ecx,4096 / 8
     rep stosq
     mov rdi,[va_sig]
     mov ecx,4096 / 8
     rep stosq
     mov qword [wptr_val],0
+    mov qword [fence_seq],0
+    mov qword [last_desc_va],0
+    mov dword [last_lds_bytes],0xFFFFFFFF
+    mov dword [last_block_x],0
+    mov dword [queued_disps],0
 
-    ; 10. Create AQL compute queue
+    ; 10. Create Direct PM4 compute queue (KFD_QUEUE_TYPE_COMPUTE = 0)
     lea rdi,[ioc_buf]
     xor eax,eax
     mov ecx,16
@@ -380,7 +384,7 @@ kfd_init:
     mov dword [rdx+32],KFD_RING_SIZE
     mov eax,[gpu_id]
     mov [rdx+36],eax
-    mov dword [rdx+40],KFD_QUEUE_TYPE_COMPUTE_AQL
+    mov dword [rdx+40],KFD_QUEUE_TYPE_COMPUTE
     mov dword [rdx+44],100
     mov dword [rdx+48],7
     mov rax,[va_eop]
@@ -419,6 +423,51 @@ kfd_init:
     add rax,r12
     mov [doorbell_ptr],rax
 
+    ; 12. Emit invariant GFX12 SH compute registers ONCE at init
+    ;     (SH_COMPUTE_PGM_RSRC3=0x10, TMPRING_SIZE=0, RESTART_X/Y/Z=0,
+    ;      RESOURCE_LIMITS=0, START_X/Y/Z=0, NUM_THREAD_Y/Z=1,1, PARTIAL=0)
+    mov rbx,[va_ring]
+    mov dword [rbx+ 0*4], 0xC0017602
+    mov dword [rbx+ 1*4], SH_COMPUTE_PGM_RSRC3
+    mov dword [rbx+ 2*4], 0x00000010
+
+    mov dword [rbx+ 3*4], 0xC0017602
+    mov dword [rbx+ 4*4], SH_COMPUTE_TMPRING_SIZE
+    mov dword [rbx+ 5*4], 0
+
+    mov dword [rbx+ 6*4], 0xC0037602
+    mov dword [rbx+ 7*4], SH_COMPUTE_RESTART_X
+    mov dword [rbx+ 8*4], 0
+    mov dword [rbx+ 9*4], 0
+    mov dword [rbx+10*4], 0
+
+    mov dword [rbx+11*4], 0xC0017602
+    mov dword [rbx+12*4], SH_COMPUTE_RESOURCE_LIMITS
+    mov dword [rbx+13*4], 0
+
+    mov dword [rbx+14*4], 0xC0087602
+    mov dword [rbx+15*4], SH_COMPUTE_START_X
+    mov dword [rbx+16*4], 0
+    mov dword [rbx+17*4], 0
+    mov dword [rbx+18*4], 0
+    mov dword [rbx+19*4], 0
+    mov dword [rbx+20*4], 1
+    mov dword [rbx+21*4], 1
+    mov dword [rbx+22*4], 0
+    mov dword [rbx+23*4], 0
+
+    mov dword [rbx+24*4], PM4_ACQUIRE_MEM_HDR
+    mov dword [rbx+25*4], 0
+    mov dword [rbx+26*4], 0xFFFFFFFF
+    mov dword [rbx+27*4], 0x00FFFFFF
+    mov dword [rbx+28*4], 0
+    mov dword [rbx+29*4], 0
+    mov dword [rbx+30*4], 10
+    mov dword [rbx+31*4], PM4_GCR_SYS_GFX12
+
+    mov qword [wptr_val], 32
+    sfence
+
     xor eax,eax
     jmp .ret
 
@@ -441,6 +490,8 @@ kfd_init:
 .e10: mov rax,-10
       jmp .ret
 .e11: mov rax,-11
+      jmp .ret
+.e12: mov rax,-12
 .ret:
     pop r13
     pop r12
@@ -500,125 +551,184 @@ kfd_alloc:
 ; ----------------------------------------------------------------------------
 ; kfd_dispatch(rdi = kernel_desc_va, rsi = kernarg_va,
 ;              edx = grid_x, ecx = block_x, r8d = lds_bytes) -> rax (0 ok, -1 timeout)
+; Blocking single-kernel dispatch with full SYS cache acquire + RELEASE_MEM.
 ; ----------------------------------------------------------------------------
 kfd_dispatch:
-    push rbx
-    push r12
-
-    ; Prepare completion signal
-    mov rbx,[va_sig]
-    mov qword [rbx+0],AMD_SIGNAL_KIND_USER
-    mov qword [rbx+8],1
-
-    ; Compute packet slot = (wptr & KFD_RING_MASK) * 64
-    mov rax,[wptr_val]
-    mov r12,rax
-    and eax,KFD_RING_MASK
-    shl eax,6
-    add rax,[va_ring]
-
-    ; Fill 64-byte HSA AQL Kernel Dispatch Packet (header written last)
-    mov word  [rax+0x02],1      ; setup = 1D
-    mov word  [rax+0x04],cx     ; workgroup_size_x
-    mov word  [rax+0x06],1      ; workgroup_size_y
-    mov word  [rax+0x08],1      ; workgroup_size_z
-    mov word  [rax+0x0A],0      ; reserved0
-    mov dword [rax+0x0C],edx    ; grid_size_x (total work-items)
-    mov dword [rax+0x10],1      ; grid_size_y
-    mov dword [rax+0x14],1      ; grid_size_z
-    mov dword [rax+0x18],0      ; private_segment_size
-    mov dword [rax+0x1C],r8d    ; group_segment_size (LDS bytes)
-    mov [rax+0x20],rdi          ; kernel_object
-    mov [rax+0x28],rsi          ; kernarg_address
-    mov qword [rax+0x30],0      ; reserved2
-    mov [rax+0x38],rbx          ; completion_signal
-
-    ; Publish AQL header with store fence
-    sfence
-    mov word [rax+0x00],AQL_HDR_KERNEL_DISPATCH_SYS
-    sfence
-
-    ; Advance wptr (new_wptr = old_wptr + 1) and ring BAR2 doorbell with new_wptr
-    inc r12                     ; new_wptr (1, 2, 3, ...)
-    mov [wptr_val],r12
-    mov rax,[va_ptrs]
-    mov [rax],r12
-    sfence
-    mov rax,[doorbell_ptr]
-    mov [rax],r12
-    sfence
-
-    ; Spin on completion signal until value == 0
-    mov rcx,500000000
-.wait:
-    cmp qword [rbx+8],0
-    je .done
-    test ecx,0xFFFFF
-    jnz .no_reknock
-    mov rax,[doorbell_ptr]
-    mov [rax],r12
-    sfence
-.no_reknock:
-    pause
-    dec rcx
-    jnz .wait
-    mov rax,-1
-    jmp .ret
-.done:
-    lfence
-    xor eax,eax
-.ret:
-    pop r12
-    pop rbx
-    ret
+    mov r9d,2
+    call kfd_enqueue
+    jmp kfd_sync
 
 ; ----------------------------------------------------------------------------
 ; kfd_enqueue(rdi = kernel_desc_va, rsi = kernarg_va,
 ;             edx = grid_x, ecx = block_x, r8d = lds_bytes, r9d = barrier_flag)
-; Writes a 64-byte HSA AQL Kernel Dispatch Packet with completion_signal = 0
-; and advances wptr_val without ringing the doorbell or waiting.
+; Direct PM4 compute dispatch into 512 KiB ring with SH register caching.
+;   barrier_flag:
+;     0 = NOBAR (zero flush/acquire)
+;     1 = BAR   (CS_PARTIAL_FLUSH + ACQUIRE_MEM GLV|GLK|LOWER_WB)
+;     2 = SYS   (ACQUIRE_MEM +GL2_WB|GL2_INV|GLI_INV; also used on queued_disps==0)
 ; Preserves rbx, rbp, r12..r15.
 ; ----------------------------------------------------------------------------
 kfd_enqueue:
-    mov rax,[wptr_val]
-    mov r10,rax
-    and eax,KFD_RING_MASK
-    shl eax,6
-    add rax,[va_ring]
+    push rbx
+    push rbp
+    push r12
 
-    mov word  [rax+0x02],1      ; setup = 1D
-    mov word  [rax+0x04],cx     ; workgroup_size_x
-    mov word  [rax+0x06],1      ; workgroup_size_y
-    mov word  [rax+0x08],1      ; workgroup_size_z
-    mov word  [rax+0x0A],0      ; reserved0
-    mov dword [rax+0x0C],edx    ; grid_size_x (total work-items)
-    mov dword [rax+0x10],1      ; grid_size_y
-    mov dword [rax+0x14],1      ; grid_size_z
-    mov dword [rax+0x18],0      ; private_segment_size
-    mov dword [rax+0x1C],r8d    ; group_segment_size (LDS bytes)
-    mov [rax+0x20],rdi          ; kernel_object
-    mov [rax+0x28],rsi          ; kernarg_address
-    mov qword [rax+0x30],0      ; reserved2
-    mov qword [rax+0x38],0      ; completion_signal = 0
+    mov r12d,edx                ; save grid_x
 
-    mov r11d,AQL_HDR_KERNEL_DISPATCH_NOBAR
-    test r9d,r9d
-    jz .hdr_go
-    mov r11d,AQL_HDR_KERNEL_DISPATCH
+    ; Ring wrap guard: ensure >= 64 contiguous dwords before ring end
+    mov r10,[wptr_val]
+    mov eax,r10d
+    and eax,KFD_RING_MASK_DW
+    cmp eax,(KFD_RING_DWORDS - 64)
+    jbe .ring_ok
+    mov r11d,KFD_RING_DWORDS
+    sub r11d,eax                ; remaining dwords to end of ring
+    add r10,r11
+    mov rbx,[va_ring]
+    lea rbx,[rbx + rax*4]
+.pad_lp:
+    mov dword [rbx],PM4_NOP_1DW
+    add rbx,4
+    dec r11d
+    jnz .pad_lp
+    xor eax,eax
+.ring_ok:
+    mov rbx,[va_ring]
+    lea rbx,[rbx + rax*4]       ; rbx = current PM4 ring write ptr
+    xor ebp,ebp                 ; ebp = dwords emitted
+
+    ; Barrier / Acquire logic
+    cmp dword [queued_disps],0
+    je .emit_sys_acq
     cmp r9d,2
-    jne .hdr_go
-    mov r11d,AQL_HDR_KERNEL_DISPATCH_SYS
-.hdr_go:
-    sfence
-    mov word [rax+0x00],r11w
+    je .emit_sys_bar_acq
+    test r9d,r9d
+    jz .no_bar
 
-    inc r10
+    ; barrier_flag == 1: CS_PARTIAL_FLUSH + ACQUIRE_MEM(BAR)
+    mov dword [rbx + rbp*4 + 0], PM4_EVENT_WRITE_CS_FLUSH
+    mov dword [rbx + rbp*4 + 4], PM4_CS_PARTIAL_FLUSH_OFFLD
+    add ebp,2
+    mov eax,PM4_GCR_BAR_GFX12
+    jmp .emit_acq_common
+
+.emit_sys_bar_acq:
+    ; barrier_flag == 2 mid-batch: CS_PARTIAL_FLUSH + ACQUIRE_MEM(SYS)
+    mov dword [rbx + rbp*4 + 0], PM4_EVENT_WRITE_CS_FLUSH
+    mov dword [rbx + rbp*4 + 4], PM4_CS_PARTIAL_FLUSH_OFFLD
+    add ebp,2
+.emit_sys_acq:
+    mov eax,PM4_GCR_SYS_GFX12
+.emit_acq_common:
+    mov dword [rbx + rbp*4 +  0], PM4_ACQUIRE_MEM_HDR
+    mov dword [rbx + rbp*4 +  4], 0
+    mov dword [rbx + rbp*4 +  8], 0xFFFFFFFF
+    mov dword [rbx + rbp*4 + 12], 0x00FFFFFF
+    mov dword [rbx + rbp*4 + 16], 0
+    mov dword [rbx + rbp*4 + 20], 0
+    mov dword [rbx + rbp*4 + 24], 10
+    mov dword [rbx + rbp*4 + 28], eax
+    add ebp,8
+
+.no_bar:
+    ; SH register cache: COMPUTE_PGM_LO/HI + RSRC1/2
+    cmp rdi,[last_desc_va]
+    jne .emit_pgm
+    cmp r8d,[last_lds_bytes]
+    je .same_pgm
+.emit_pgm:
+    mov [last_desc_va],rdi
+    mov [last_lds_bytes],r8d
+
+    ; code_va = rdi + [rdi + 0x10] (kernel_code_entry_byte_offset)
+    mov rax,[rdi + 0x10]
+    add rax,rdi
+    shr rax,8
+    mov dword [rbx + rbp*4 +  0], 0xC0027602
+    mov dword [rbx + rbp*4 +  4], SH_COMPUTE_PGM_LO
+    mov dword [rbx + rbp*4 +  8], eax
+    shr rax,32
+    mov dword [rbx + rbp*4 + 12], eax
+    add ebp,4
+
+    ; rsrc2_lds = ([rdi+0x34] & ~(0x1FF << 15)) | (((max(r8d, [rdi+0x00]) + 511) >> 9) << 15)
+    mov eax,[rdi + 0x00]        ; static group_segment_fixed_size
+    cmp r8d,eax
+    cmova eax,r8d
+    add eax,511
+    shr eax,9
+    and eax,0x1FF
+    shl eax,15
+    mov r11d,[rdi + 0x34]       ; compute_pgm_rsrc2
+    and r11d,~(0x1FF << 15)
+    or r11d,eax
+    mov eax,[rdi + 0x30]        ; compute_pgm_rsrc1
+    mov dword [rbx + rbp*4 +  0], 0xC0027602
+    mov dword [rbx + rbp*4 +  4], SH_COMPUTE_PGM_RSRC1
+    mov dword [rbx + rbp*4 +  8], eax
+    mov dword [rbx + rbp*4 + 12], r11d
+    add ebp,4
+
+.same_pgm:
+    ; COMPUTE_USER_DATA_0/1 = kernarg_va (rsi)
+    mov dword [rbx + rbp*4 +  0], 0xC0027602
+    mov dword [rbx + rbp*4 +  4], SH_COMPUTE_USER_DATA_0
+    mov dword [rbx + rbp*4 +  8], esi
+    mov rax,rsi
+    shr rax,32
+    mov dword [rbx + rbp*4 + 12], eax
+    add ebp,4
+
+    ; SH register cache: COMPUTE_NUM_THREAD_X = block_x (ecx)
+    cmp ecx,[last_block_x]
+    je .same_bx
+    mov [last_block_x],ecx
+    mov dword [rbx + rbp*4 + 0], 0xC0017602
+    mov dword [rbx + rbp*4 + 4], SH_COMPUTE_NUM_THREAD_X
+    mov dword [rbx + rbp*4 + 8], ecx
+    add ebp,3
+
+.same_bx:
+    ; DISPATCH_DIRECT(num_wg = grid_x / block_x, 1, 1, Wave32)
+    mov eax,r12d
+    xor edx,edx
+    div ecx                     ; eax = num_wg
+    mov dword [rbx + rbp*4 +  0], PM4_DISPATCH_DIRECT_SC
+    mov dword [rbx + rbp*4 +  4], eax
+    mov dword [rbx + rbp*4 +  8], 1
+    mov dword [rbx + rbp*4 + 12], 1
+    mov dword [rbx + rbp*4 + 16], PM4_DISPATCH_INIT_WAVE32
+    add ebp,5
+
+    add r10,rbp
     mov [wptr_val],r10
+    mov eax,[queued_disps]
+    inc eax
+    mov [queued_disps],eax
+    ; Auto-kick GPU at dispatch #16 and every 64 dispatches thereafter so GPU
+    ; overlaps execution with CPU PM4 packet emission (~912 disps per verify).
+    test eax,63
+    jz .auto_kick
+    cmp eax,16
+    jne .no_kick
+.auto_kick:
+    sfence
+    mov rax,[va_ptrs]
+    mov [rax],r10
+    sfence
+    mov rax,[doorbell_ptr]
+    mov [rax],r10
+    sfence
+.no_kick:
+
+    pop r12
+    pop rbp
+    pop rbx
     ret
 
 ; ----------------------------------------------------------------------------
 ; kfd_kick() -> void
-; Publishes wptr_val and rings BAR2 doorbell without waiting.
+; Publishes wptr_val (dwords) and rings BAR2 doorbell without waiting.
 ; ----------------------------------------------------------------------------
 kfd_kick:
     mov r10,[wptr_val]
@@ -633,69 +743,96 @@ kfd_kick:
 
 ; ----------------------------------------------------------------------------
 ; kfd_sync() -> rax (0 ok, -1 timeout)
-; Appends a BARRIER_AND packet with completion_signal = va_sig, rings BAR2
-; doorbell, and waits until GPU completes all enqueued packets.
+; Appends CS_PARTIAL_FLUSH + RELEASE_MEM (64-bit monotonic fence_seq write to
+; va_sig in coherent GTT), publishes wptr & rings BAR2 doorbell, spins until
+; [va_sig] >= fence_seq, and resets queued_disps = 0.
 ; ----------------------------------------------------------------------------
 kfd_sync:
     push rbx
     push r12
 
-    mov rbx,[va_sig]
-    mov qword [rbx+0],AMD_SIGNAL_KIND_USER
-    mov qword [rbx+8],1
-
-    mov rax,[wptr_val]
-    mov r12,rax
-    and eax,KFD_RING_MASK
-    shl eax,6
-    add rax,[va_ring]
-
-    mov word  [rax+0x02],0      ; reserved0
-    mov dword [rax+0x04],0      ; reserved1
-    mov qword [rax+0x08],0      ; dep_signal[0]
-    mov qword [rax+0x10],0      ; dep_signal[1]
-    mov qword [rax+0x18],0      ; dep_signal[2]
-    mov qword [rax+0x20],0      ; dep_signal[3]
-    mov qword [rax+0x28],0      ; dep_signal[4]
-    mov qword [rax+0x30],0      ; reserved2
-    mov [rax+0x38],rbx          ; completion_signal = va_sig
-
-    sfence
-    mov word [rax+0x00],AQL_HDR_BARRIER_AND
-    sfence
-
+    mov r12,[fence_seq]
     inc r12
-    mov [wptr_val],r12
+    mov [fence_seq],r12
+
+    ; Ring wrap guard (need 10 dwords)
+    mov r10,[wptr_val]
+    mov eax,r10d
+    and eax,KFD_RING_MASK_DW
+    cmp eax,(KFD_RING_DWORDS - 64)
+    jbe .ring_ok
+    mov r11d,KFD_RING_DWORDS
+    sub r11d,eax
+    add r10,r11
+    mov rbx,[va_ring]
+    lea rbx,[rbx + rax*4]
+.pad_lp:
+    mov dword [rbx],PM4_NOP_1DW
+    add rbx,4
+    dec r11d
+    jnz .pad_lp
+    xor eax,eax
+.ring_ok:
+    mov rbx,[va_ring]
+    lea rbx,[rbx + rax*4]
+
+    ; CS_PARTIAL_FLUSH | OFFLOAD_ENABLE (2 dw)
+    mov dword [rbx + 0*4], PM4_EVENT_WRITE_CS_FLUSH
+    mov dword [rbx + 1*4], PM4_CS_PARTIAL_FLUSH_OFFLD
+
+    ; RELEASE_MEM (8 dw): EOP_TS + GL2_WB|GL2_INV + 64-bit immediate write to va_sig
+    mov dword [rbx + 2*4], PM4_RELEASE_MEM_HDR
+    mov dword [rbx + 3*4], PM4_RELEASE_MEM_DW1
+    mov dword [rbx + 4*4], PM4_RELEASE_MEM_DW2
+    mov rax,[va_sig]
+    mov dword [rbx + 5*4], eax
+    shr rax,32
+    mov dword [rbx + 6*4], eax
+    mov dword [rbx + 7*4], r12d
+    mov rax,r12
+    shr rax,32
+    mov dword [rbx + 8*4], eax
+    mov dword [rbx + 9*4], 0
+
+    add r10,10
+    mov [wptr_val],r10
+    sfence
     mov rax,[va_ptrs]
-    mov [rax],r12
+    mov [rax],r10
     sfence
     mov rax,[doorbell_ptr]
-    mov [rax],r12
+    mov [rax],r10
     sfence
 
+    mov rbx,[va_sig]
     mov rcx,500000000
 .wait:
-    cmp qword [rbx+8],0
-    je .done
+    cmp qword [rbx],r12
+    jae .done
     test ecx,0xFFFFF
     jnz .no_reknock
     mov rax,[doorbell_ptr]
-    mov [rax],r12
+    mov [rax],r10
     sfence
 .no_reknock:
     pause
     dec rcx
     jnz .wait
-    ; Debug: print rptr and wptr on timeout
+    ; Debug: print rptr, wptr, cur_sig, exp_seq on timeout
     mov rax,[va_ptrs]
     mov rdi,[rax+0x40]
     call kfd_print_hex64
     mov rdi,[wptr_val]
     call kfd_print_hex64
+    mov rdi,[rbx]
+    call kfd_print_hex64
+    mov rdi,r12
+    call kfd_print_hex64
     mov rax,-1
     jmp .ret
 .done:
     lfence
+    mov dword [queued_disps],0
     xor eax,eax
 .ret:
     pop r12

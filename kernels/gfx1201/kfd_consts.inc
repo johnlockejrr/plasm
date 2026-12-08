@@ -57,13 +57,33 @@
 %define KFD_QUEUE_TYPE_COMPUTE      0
 %define KFD_QUEUE_TYPE_COMPUTE_AQL  2
 
-; --- HSA AQL Kernel Dispatch Packet Header ---
-; type=2 (KERNEL_DISPATCH), barrier=1, acq=1 (AGENT), rel=1 (AGENT) -> safe GL0/GL1 sync!
+; --- GFX12 (RDNA4) PM4 SH_REG offsets (relative to SET_SH_REG_START 0x2C00) ---
+%define SH_COMPUTE_START_X          0x0204
+%define SH_COMPUTE_NUM_THREAD_X     0x0207
+%define SH_COMPUTE_PGM_LO           0x020C
+%define SH_COMPUTE_PGM_RSRC1        0x0212
+%define SH_COMPUTE_RESOURCE_LIMITS  0x0215
+%define SH_COMPUTE_TMPRING_SIZE     0x0218
+%define SH_COMPUTE_RESTART_X        0x021B
+%define SH_COMPUTE_PGM_RSRC3        0x0228
+%define SH_COMPUTE_USER_DATA_0      0x0240
+
+; --- GFX12 (RDNA4) PM4 Packet Headers & Flags ---
+%define PM4_NOP_1DW                 0xFFFF1000
+%define PM4_EVENT_WRITE_CS_FLUSH    0xC0004600
+%define PM4_CS_PARTIAL_FLUSH_OFFLD  0x80000407
+%define PM4_ACQUIRE_MEM_HDR         0xC0065800
+%define PM4_GCR_BAR_GFX12           0x000101C0  ; SEQ_FORWARD|GLV_INV|GLK_INV|LOWER_WB
+%define PM4_GCR_SYS_GFX12           0x0001C1C1  ; +GL2_WB|GL2_INV|GLI_INV
+%define PM4_RELEASE_MEM_HDR         0xC0064900
+%define PM4_RELEASE_MEM_DW1         0x06600514  ; EOP_TS + GL2_WB|GL2_INV
+%define PM4_RELEASE_MEM_DW2         0x40000000  ; 64-bit immediate write to mem
+%define PM4_DISPATCH_DIRECT_SC      0xC0031502  ; ShaderCompute bit=1
+%define PM4_DISPATCH_INIT_WAVE32    0x00008005  ; COMPUTE_SHADER_EN|FORCE_START|WAVE32
+
+; --- Legacy HSA AQL constants (kept for source compatibility) ---
 %define AQL_HDR_KERNEL_DISPATCH         0x0B02
-; type=2 (KERNEL_DISPATCH), barrier=0, acq=1 (AGENT), rel=1 (AGENT) -> safe GL0/GL1 sync on overlapped dispatches!
 %define AQL_HDR_KERNEL_DISPATCH_NOBAR   0x0A02
-; type=2 (KERNEL_DISPATCH), barrier=1, acq=2 (SYSTEM), rel=2 (SYSTEM) (used by sync kfd_dispatch)
 %define AQL_HDR_KERNEL_DISPATCH_SYS     0x1502
-; type=3 (BARRIER_AND), barrier=1, acq=2 (SYSTEM), rel=2 (SYSTEM) (used by kfd_sync)
 %define AQL_HDR_BARRIER_AND             0x1503
 %define AMD_SIGNAL_KIND_USER            1

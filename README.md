@@ -2,7 +2,7 @@
 
 **Self-Evolving Bare-Metal & `/dev/kfd` AI Inference Engine for AMD Silicon (RDNA4 `gfx1201` + Zen 5)**
 
-Plasm executes directly on AMD RDNA4 GPUs (Radeon AI PRO R9700 / RX 9070 XT) and Zen 5 CPUs using native x86-64 and `gfx1201` assembly — both over Linux `/dev/kfd` AQL queues and directly from bare-metal UEFI. Its **`PLL` (Phase-Locked Loop)** continual compiler closes the hardware feedback loop, profiling live traffic to synthesize, fuse, verify, and hot-swap faster CPU and GPU kernels in `< 1 ms`.
+Plasm executes directly on AMD RDNA4 GPUs (Radeon AI PRO R9700 / RX 9070 XT) and Zen 5 CPUs using native x86-64 and `gfx1201` assembly — both over Linux `/dev/kfd` Direct PM4 queues (`KFD_QUEUE_TYPE_COMPUTE = 0`) and directly from bare-metal UEFI. Its **`PLL` (Phase-Locked Loop)** continual compiler closes the hardware feedback loop, profiling live traffic to synthesize, fuse, verify, and hot-swap faster CPU and GPU kernels in `< 1 ms`.
 
 ![Plasm R9700 Performance](docs/plasm_r9700_perf.svg)
 
@@ -12,11 +12,12 @@ Plasm executes directly on AMD RDNA4 GPUs (Radeon AI PRO R9700 / RX 9070 XT) and
 
 | Engine | Mode | Quantization | Speculation | Measured Decode |
 | :--- | :--- | :--- | :--- | ---: |
-| `qwen4_dflash2_kfd_cpu` | Linux `/dev/kfd` + AVX-512 CPU Drafter | GGUF UD-Q4_K_M | DFlash2 (`B=16`) | **367.81 tok/s** |
-| `qwen4_dflash2_kfd` | Linux `/dev/kfd` (Pure GPU) | GGUF UD-Q4_K_M | DFlash2 (`B=16`) | **347.82 tok/s** |
+| `qwen4_dflash2_kfd_cpu` | Linux `/dev/kfd` Direct PM4 + AVX-512 CPU Drafter | GGUF UD-Q4_K_M | DFlash2 (`B=8`) | **441.98 tok/s** |
+| `qwen4_dflash2_kfd` | Linux `/dev/kfd` Direct PM4 (Pure GPU, Zero-libc) | GGUF UD-Q4_K_M | DFlash2 (`B=8`) | **418.84 tok/s** |
+| `qwen4_exl3_kfd_cpu` / `qwen4_exl3_kfd` | Linux `/dev/kfd` Direct PM4 (Split-K/U + 2-bit Head) | EXL3 4.36 bpw | DFlash2 (`--draft cpu` / `gpu`) | **335.95 / 324.87 tok/s** |
 | `BOOTX64_QWEN4_DFLASH2.EFI` | **Bare-Metal UEFI** (IB Replay + 2-bit Head + Inline-Q8 MoE + Hybrid PL + FP4/Q8 Auto-Detect) | GGUF UD-Q4_K_M | DFlash2 (`B=8`) + Prompt-Lookup | **315.57 tok/s** |
 | `BOOTX64_QWEN4.EFI` | **Bare-Metal UEFI** (No OS) | GGUF UD-Q4_K_M | MTP=3 (`B=4`) | **214.19 tok/s** |
-| `qwen4_exl3_kfd_cpu` / `qwen4_exl3_kfd` | Linux `/dev/kfd` (Split-K/U + 256-WG exact LM head) | EXL3 4.36 bpw | DFlash2 (`--draft cpu` / `gpu`) | **266.11 / 253.96 tok/s** |
+| `qwen4_kfd` | Linux `/dev/kfd` Direct PM4 (Zero-libc) | GGUF UD-Q4_K_M | MTP=3 (`B=4`) | **213.33 tok/s** |
 
 ---
 
@@ -38,7 +39,7 @@ plasm/
 │   ├── drivers/amd_gfx12/      # Cold-boot Navi 48 driver (M0 probe, M1 PSP/SMU, M2 MEC/GPUVM, M3 Qwen3, Qwen4)
 │   └── tests/                  # Offline GPUVM unit test & QEMU/VFIO boot harness
 ├── kernels/gfx1201/
-│   ├── kfd.asm                 # Raw zero-libc Linux /dev/kfd ioctl & AQL ring driver
+│   ├── kfd.asm                 # Raw zero-libc Linux /dev/kfd ioctl & Direct PM4 ring driver
 │   ├── qwen4/                  # Qwen4-35B-A3B engine + 55 native Wave32 kernels
 │   ├── qwen4-dflash2/          # DFlash2 GPU & AVX-512 CPU speculative drafter engines
 │   ├── qwen4-exl3/             # EXL3 QTIP 4-bit trellis engine (8 native RDNA4 kernels)
