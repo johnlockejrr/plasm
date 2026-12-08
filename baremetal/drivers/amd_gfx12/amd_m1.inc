@@ -39,11 +39,14 @@
 %define PPSMC_MSG_SetDriverDramLo       0x0F
 %define PPSMC_MSG_TransferTableSmu2Dram 0x12
 %define PPSMC_MSG_SetSoftMinByFreq      0x19
+%define PPSMC_MSG_SetSoftMaxByFreq      0x1A
 %define PPSMC_MSG_SetHardMinByFreq      0x1B
 %define PPSMC_MSG_GetMaxDpmFreq         0x1E
 %define PPSMC_MSG_GetDpmFreqByIndex     0x1F
 %define PPSMC_MSG_SetWorkloadMask       0x24
 %define PPSMC_MSG_DisallowGfxOff        0x29
+%define PPSMC_MSG_SetPptLimit           0x32
+%define SMU_PPCLK_SOCCLK                1
 
 ; SMU 14.0.2/14.0.3 PPCLK domain IDs & metrics table ID (smu14_driver_if_v14_0.h)
 %define SMU_PPCLK_GFXCLK                0
@@ -513,9 +516,54 @@ amd_smu_send_msg:
     pop rbx
     ret
 
+; Helper: Tinygrad AM_SMU.set_clocks(level=-1) for one ppclk in edi
+; Queries GetDpmFreqByIndex(clk<<16|0xFF) -> cnt, then (cnt-1) -> max_mhz,
+; then sets BOTH SetSoftMinByFreq(0x19) and SetSoftMaxByFreq(0x1A) to max_mhz!
+; Returns eax = max_mhz (0 on fail).
+amd_smu_set_clk_max:
+    push rbx
+    push r12
+    mov ebx,edi
+    shl ebx,16                  ; clk << 16
+    mov edi,PPSMC_MSG_GetDpmFreqByIndex
+    mov esi,ebx
+    or esi,0xFF
+    call amd_smu_send_msg
+    cmp eax,1
+    jne .fail
+    and edx,0x7FFFFFFF
+    test edx,edx
+    jz .fail
+    dec edx                     ; cnt - 1 (level = -1)
+    mov edi,PPSMC_MSG_GetDpmFreqByIndex
+    mov esi,ebx
+    or esi,edx
+    call amd_smu_send_msg
+    cmp eax,1
+    jne .fail
+    and edx,0x7FFFFFFF
+    test edx,edx
+    jz .fail
+    mov r12d,edx                ; max_mhz
+    mov edi,PPSMC_MSG_SetSoftMinByFreq
+    mov esi,ebx
+    or esi,r12d
+    call amd_smu_send_msg
+    mov edi,PPSMC_MSG_SetSoftMaxByFreq
+    mov esi,ebx
+    or esi,r12d
+    call amd_smu_send_msg
+    mov eax,r12d
+    jmp .out
+.fail:
+    xor eax,eax
+.out:
+    pop r12
+    pop rbx
+    ret
+
 ; ----------------------------------------------------------------------------
-; amd_smu_check_clocks() - Query live SCLK/MCLK/FCLK + max DPM via SMU 14.0.3
-; and unlock COMPUTE workload profile + peak DPM clocks!
+; amd_smu_check_clocks() - Tinygrad AM_SMU set_clocks(level=-1) post-RLC unlock!
 ; ----------------------------------------------------------------------------
 amd_smu_check_clocks:
     push rbx
@@ -539,26 +587,6 @@ amd_smu_check_clocks:
     mov edi,PPSMC_MSG_SetDriverDramLo
     call amd_smu_send_msg
 
-    ; Query GetMaxDpmFreq for GFXCLK (SCLK) and UCLK (MCLK)
-    xor r12d,r12d               ; max_sclk
-    xor r13d,r13d               ; max_uclk
-    mov edi,PPSMC_MSG_GetMaxDpmFreq
-    mov esi,(SMU_PPCLK_GFXCLK << 16)
-    call amd_smu_send_msg
-    cmp eax,1
-    jne .no_max_sclk
-    and edx,0xFFFF
-    mov r12d,edx
-.no_max_sclk:
-    mov edi,PPSMC_MSG_GetMaxDpmFreq
-    mov esi,(SMU_PPCLK_UCLK << 16)
-    call amd_smu_send_msg
-    cmp eax,1
-    jne .no_max_uclk
-    and edx,0xFFFF
-    mov r13d,edx
-.no_max_uclk:
-
     ; Transfer SmuMetrics_t -> VRAM and read pre-DPM live clocks
     mov edi,PPSMC_MSG_TransferTableSmu2Dram
     mov esi,SMU_TABLE_SMU_METRICS
@@ -569,6 +597,33 @@ amd_smu_check_clocks:
     mov r15d,[rbx + SMU_PPCLK_UCLK*4]
     mov eax,[rbx + SMU_PPCLK_FCLK*4]
     push rax
+
+    ; Unlock 300W PPT + COMPUTE workload + Tinygrad set_clocks(level=-1) on UCLK/FCLK/SOCCLK/GFXCLK!
+    mov edi,PPSMC_MSG_SetPptLimit
+    mov esi,300
+    call amd_smu_send_msg
+    mov edi,PPSMC_MSG_SetWorkloadMask
+    mov esi,SMU_WORKLOAD_COMPUTE_MASK
+    call amd_smu_send_msg
+
+    mov edi,SMU_PPCLK_UCLK
+    call amd_smu_set_clk_max
+    mov r13d,eax                ; max_uclk (1258 MHz)
+    ; Lock UCLK with HardMinByFreq so GDDR6 stays at full 1258 MHz (SoftMin alone only reaches 1124 MHz!)
+    test r13d,r13d
+    jz .uclk_hard_skip
+    mov edi,PPSMC_MSG_SetHardMinByFreq
+    mov esi,(SMU_PPCLK_UCLK << 16)
+    or esi,r13d
+    call amd_smu_send_msg
+.uclk_hard_skip:
+    mov edi,SMU_PPCLK_FCLK
+    call amd_smu_set_clk_max    ; FCLK -> 2400 MHz!
+    mov edi,SMU_PPCLK_SOCCLK
+    call amd_smu_set_clk_max
+    mov edi,SMU_PPCLK_GFXCLK
+    call amd_smu_set_clk_max
+    mov r12d,eax                ; max_sclk
 
     say k_m1a_clk_pre
     mov eax,r14d
@@ -588,37 +643,10 @@ amd_smu_check_clocks:
     call amd_print_dec
     say k_m1a_clk_mhz
 
-    ; Unlock COMPUTE workload mask + peak DPM (UCLK HardMin + GFXCLK SoftMin)
-    mov edi,PPSMC_MSG_SetWorkloadMask
-    mov esi,SMU_WORKLOAD_COMPUTE_MASK
-    call amd_smu_send_msg
-
-    test r13d,r13d
-    jz .skip_uclk_min
-    mov esi,(SMU_PPCLK_UCLK << 16)
-    or esi,r13d
-    mov edi,PPSMC_MSG_SetHardMinByFreq
-    call amd_smu_send_msg
-.skip_uclk_min:
-
-    test r12d,r12d
-    jz .skip_sclk_min
-    mov esi,(SMU_PPCLK_GFXCLK << 16)
-    or esi,r12d
-    mov edi,PPSMC_MSG_SetSoftMinByFreq
-    call amd_smu_send_msg
-    cmp eax,1
-    je .skip_sclk_min
-    mov esi,(SMU_PPCLK_GFXCLK << 16)
-    or esi,r12d
-    mov edi,PPSMC_MSG_SetHardMinByFreq
-    call amd_smu_send_msg
-.skip_sclk_min:
-
-    mov edi,10
+    mov edi,25
     call amd_delay_ms
 
-    ; Re-sample live clocks after peak DPM unlock
+    ; Re-sample live clocks after Tinygrad set_clocks(level=-1) unlock
     mov edi,PPSMC_MSG_TransferTableSmu2Dram
     mov esi,SMU_TABLE_SMU_METRICS
     call amd_smu_send_msg
@@ -1360,8 +1388,6 @@ amd_m1_init:
     call amd_field_reg
     call nl
 
-    call amd_smu_check_clocks
-
     ; --- 6. Poll RLC_RLCS_BOOTLOAD_STATUS bit 31 (up to 5000 ms) ---
     mov ebx,5000
 .poll_bl:
@@ -1412,6 +1438,7 @@ amd_m1_init:
     test r12d,0x80000000
     jz .m1_bl_warn
     say k_m1a_bl_ok
+    call amd_smu_check_clocks
     jmp .m1_pass
 .m1_bl_warn:
     say k_m1a_bl_to
