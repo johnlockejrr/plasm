@@ -1,0 +1,131 @@
+# Plasm (`pl.asm`) — Phase-Locked ASM
+
+**Self-Evolving Bare-Metal & `/dev/kfd` AI Inference Engine for AMD Silicon (RDNA4 `gfx1201` + Zen 5)**
+
+Plasm executes directly on AMD RDNA4 GPUs (Radeon AI PRO R9700 / RX 9070 XT) and Zen 5 CPUs using native x86-64 and `gfx1201` assembly — both over Linux `/dev/kfd` AQL queues and directly from bare-metal UEFI. Its **`PLL` (Phase-Locked Loop)** continual compiler closes the hardware feedback loop, profiling live traffic to synthesize, fuse, verify, and hot-swap faster CPU and GPU kernels in `< 1 ms`.
+
+![Plasm R9700 Performance](docs/plasm_r9700_perf.svg)
+
+---
+
+## Live Benchmarks — AMD Radeon AI PRO R9700 (Navi 48 · `gfx1201` · 32 GiB GDDR6)
+
+| Engine | Mode | Quantization | Speculation | Measured Decode |
+| :--- | :--- | :--- | :--- | ---: |
+| `qwen4_dflash2_kfd_cpu` | Linux `/dev/kfd` + AVX-512 CPU Drafter | GGUF UD-Q4_K_M | DFlash2 (`B=16`) | **367.81 tok/s** |
+| `qwen4_dflash2_kfd` | Linux `/dev/kfd` (Pure GPU) | GGUF UD-Q4_K_M | DFlash2 (`B=16`) | **347.82 tok/s** |
+| `BOOTX64_QWEN4.EFI` | **Bare-Metal UEFI** (No OS) | GGUF UD-Q4_K_M | MTP=3 (`B=4`) | **214.19 tok/s** |
+| `qwen4_exl3_kfd` | Linux `/dev/kfd` (1st-pass scalar FP16 trellis) | EXL3 QTIP 4-bit | MTP=3 / DFlash2 | **122.95 tok/s** |
+
+---
+
+## Architecture
+
+![Plasm Architecture](docs/plasm_architecture.svg)
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full technical breakdown of the RDNA4 toolchain, clean-room UEFI scaffold, PSP/SMU/MEC bare-metal driver, and `/dev/kfd` AQL engines.
+
+---
+
+## Repository Layout
+
+```text
+plasm/
+├── toolchain/                  # Pure NASM gfx1201 ISA macros (rdna4_gfx12.inc) & disassembler/verifier (rdna.py)
+├── baremetal/
+│   ├── efi/                    # Clean-room AMD-only PIC PE32+ UEFI scaffold (entry, pci_acpi, runtime, console, state)
+│   ├── drivers/amd_gfx12/      # Cold-boot Navi 48 driver (M0 probe, M1 PSP/SMU, M2 MEC/GPUVM, M3 Qwen3, Qwen4)
+│   └── tests/                  # Offline GPUVM unit test & QEMU/VFIO boot harness
+├── kernels/gfx1201/
+│   ├── kfd.asm                 # Raw zero-libc Linux /dev/kfd ioctl & AQL ring driver
+│   ├── qwen4/                  # Qwen4-35B-A3B engine + 55 native Wave32 kernels
+│   ├── qwen4-dflash2/          # DFlash2 GPU & AVX-512 CPU speculative drafter engines
+│   ├── qwen4-exl3/             # EXL3 QTIP 4-bit trellis engine (8 native RDNA4 kernels)
+│   ├── dense/                  # Dense Qwen3-0.6B /dev/kfd engine
+│   └── dflash-fp4/             # FP4 cosine evaluation tools
+└── docs/                       # Architecture, performance charts & Self-Evolution RFC
+```
+
+---
+
+## Build & Verify
+
+### Bare-Metal UEFI (`BOOTX64_QWEN4.EFI`)
+```bash
+cd baremetal
+make -j qwen4-efi       # Assembles & rdna.py-verifies all 55 Wave32 kernels + builds build/BOOTX64_QWEN4.EFI
+make test-gpuvm         # Offline 4-level GFX12 GPUVM unit test
+```
+
+### Linux `/dev/kfd` Engines
+```bash
+# Base Qwen4-35B-A3B (static zero-libc ELF)
+cd kernels/gfx1201/qwen4 && make -j verify
+
+# DFlash2 Speculative Decode (GPU + AVX-512 CPU drafter)
+cd kernels/gfx1201/qwen4-dflash2 && make -f Makefile_e2e -j all cpu verify
+
+# EXL3 QTIP 4-bit Trellis Engine
+cd kernels/gfx1201/qwen4-exl3 && make -f Makefile_exl3 -j all cpu verify
+```
+
+---
+
+## `PLL` — Phase-Locked Loop Continual Compiler
+
+Plasm hosts **`PLL` (Phase-Locked Loop)**, its own continual online compiler — a closed hardware feedback loop that captures live traffic distributions (MoE routing skew, context length, KV fill), coordinates parallel local (`Qwen4-35B-A3B`) and optional external frontier LLM synthesis over a shared message board, emits native x86-64 (`uasm_x86`) and RDNA4 (`uasm_gfx12`) kernels and multi-op fusions directly into staging memory, and hot-swaps winners in **< 1 ms** (vs. ~9 s persistent CUDA-graph reload in datacenter continual compilers like Together Compiler / `TKCC`) through a 4-stage verification and two-tier persistent benchmark gate. See [docs/SELF_EVOLUTION_RFC.md](docs/SELF_EVOLUTION_RFC.md) (including a full comparison against `TKCC`).
+
+```mermaid
+flowchart TD
+    subgraph Loop["Parallel Multi-Agent Synthesis + Shared Message Board"]
+        PROF["1. Live Trace Ring & Regime Detector\n(Capture real MoE skew, ctx len, KV fill;\nrank hot KSlots & fusion windows)"]
+        BOARD["Shared Message Board (board.jsonl)\n(Tried hypotheses, dead-ends, wins)"]
+        LLM["2a. Local Workers (Qwen4-35B-A3B)\n(High-frequency micro-mutations:\ntiling, VOPD, unroll, prefetch)"]
+        EXT["2b. Periodic / Plateau External API\n(Optional frontier LLM over HTTPS/vsock\nfor structural fusion & deep ISA rewrites)"]
+        COST["Tiered Macro Cost Model\n(--draft cpu|gpu, DFlash2 B, Split-KV,\nMoE tile, Zen 5 CCD / TP-EP)"]
+        PROF --> BOARD
+        BOARD <--> LLM
+        BOARD <--> EXT
+        PROF --> COST
+    end
+
+    subgraph Emitters["In-Memory Native Emitters (Zero External Toolchain)"]
+        U_CPU["uasm_x86\nZen 5 scalar + AVX2 + AVX-512/VNNI\n-> Staging W^X Page"]
+        U_GPU["uasm_gfx12\nRDNA4 SALU/VOP/VOPD/DP4A/WMMA\n-> Staging VRAM VA + RSRC1/2"]
+    end
+
+    LLM -->|"x86-64 asm"| U_CPU
+    LLM -->|"gfx1201 asm"| U_GPU
+
+    subgraph Gate["Serialized Persistent Eval Queue: 4-Stage Verification & Two-Tier Bench"]
+        G1["Gate 1: Static Verifier\n(Legal ops, VGPR/SGPR/LDS bounds,\ns_wait_* hazards, no privileged ops)"]
+        G2["Gate 2: Fault-Contained Dry Run\n(CPU: guard pages + IDT/sigsetjmp\nGPU: scratch VRAM + fence timeout)"]
+        G3["Gate 3: Real-Trace Numerical Parity\n(Replay captured MoE/KV traces vs\ngolden_ptr / composite window)"]
+        G4["Gate 4: Two-Tier Persistent Bench\n(4a: Fast 1-2 layer screen <5ms\n4b: Full 40-layer replay, >=2% gain)"]
+        G1 --> G2 --> G3 --> G4
+    end
+
+    U_CPU --> G1
+    U_GPU --> G1
+
+    G1 -. "Line/encoding error" .-> BOARD
+    G2 -. "Fault RIP / GPU timeout" .-> BOARD
+    G3 -. "ULP / NaN mismatch" .-> BOARD
+    G4 -. "No speedup" .-> BOARD
+
+    subgraph Registry["Regime-Specialized Kernel Registry (RegimeKey -> KSlot[] + OpStep[])"]
+        SLOT["O(1) Atomic Swap (<1 ms, no restart)\n(CPU: indirect call table\nGPU: rebake PM4 COMPUTE_PGM_LO/HI)"]
+        PERSIST["Persist Winning .asm + Evolution Corpus\n(Disk on Linux / NVMe-FAT32 on UEFI)"]
+    end
+
+    COST --> SLOT
+    G4 -->|"PASS"| SLOT
+    SLOT --> PERSIST
+    SLOT -->|"Updated tok/s & trace telemetry"| PROF
+```
+
+---
+
+## License
+
+[MIT](LICENSE)

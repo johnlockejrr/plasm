@@ -1,0 +1,38 @@
+# Build artifacts
+build/
+**/build/
+*.o
+*.bin
+*.co
+*.elf
+*.efi
+*.EFI
+*.img
+*.iso
+*.so
+*.a
+
+# KFD / CPU executables
+kernels/gfx1201/kfd_smoke
+kernels/gfx1201/dense/dense_kfd
+kernels/gfx1201/qwen4/qwen4_kfd
+kernels/gfx1201/qwen4-dflash2/qwen4_dflash2_kfd
+kernels/gfx1201/qwen4-dflash2/qwen4_dflash2_kfd_cpu
+kernels/gfx1201/qwen4-dflash2/cpu_drafter/bench_dflash2_cpu
+kernels/gfx1201/qwen4-exl3/qwen4_exl3_kfd
+kernels/gfx1201/qwen4-exl3/qwen4_exl3_kfd_cpu
+
+# Model weights, firmware bundles & logs
+models/
+*.gguf
+*.safetensors
+*.asmbin
+AMDFW.DAT
+MODEL.DAT
+*.log
+
+# Python & OS
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
