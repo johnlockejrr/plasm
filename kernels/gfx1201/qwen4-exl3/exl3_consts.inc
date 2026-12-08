@@ -156,10 +156,12 @@ endstruc
 %define ACT_LO_Q8           0x2A3E8000  ; Q8_1[8 * 256]      (2.56 KiB)
 %define ACT_CUR_Q8          0x2A3EC000  ; Q8_1[8 * 2048]     (20 KiB)
 %define ACT_MIX_Q8          0x2A3F4000  ; Q8_1[8 * 4096]     (40 KiB)
+%define ACT_MOE_PARTIALS    0x2A400000  ; float[16 * 8 * 2048] (1 MiB for Split-U up to S=16)
 ; Head screen partials & candidate rows
 %define ACT_ARGMAX_VAL      0x2AD00000  ; float[8 * 2048]    (64 KiB: 8 x 1940 partials)
 %define ACT_ARGMAX_IDX      0x2AD10000  ; u32[8 * 2048]      (64 KiB: 8 x 1940 partial row IDs)
-%define ACT_HEAD_CANDS      0x2AD20000  ; u32[8 * 256]       (8 KiB: top-256 candidate rows/tok)
+%define ACT_HEAD_CANDS      0x2AD20000  ; u32[8 * 256]       (8 KiB: top-H candidate chunks/tok)
+%define ACT_HEAD_CAND_ROWS  0x2AD22000  ; u32[8 * 256]       (8 KiB: top-H candidate rows/tok)
 ; EXL3 pre-rotated FP16 activation buffers (H_128(x * suh))
 %define ACT_EXL3_XH         0x2AE00000  ; fp16[8 * 4096]     (64 KiB)
 %define ACT_EXL3_XH2        0x2AE10000  ; fp16[8 * 2048]     (32 KiB)
@@ -211,8 +213,11 @@ endstruc
 %define KSLOT_EXL3_MOE_DN_K4_B8 0x3A000     ; 8 KiB
 %define KSLOT_EXL3_MOE_DN_K5_B8 0x3C000     ; 8 KiB
 %define KSLOT_HEAD_SCREEN_2BIT  0x3E000     ; 8 KiB
-%define KSLOT_HEAD_PICK_TOP4X64 0x40000     ; 4 KiB
+%define KSLOT_HEAD_PICK_TOPH    0x40000     ; 4 KiB
 %define KSLOT_HEAD_VERIFY_EXL3  0x42000     ; 8 KiB
+%define KSLOT_HEAD_ARGMAX_RED   0x44000     ; 4 KiB
+%define KSLOT_REDUCE_SPLIT_U    0x45000     ; 4 KiB
+%define KSLOT_REDUCE_SPLIT_K    0x46000     ; 4 KiB
 
 ; DFlash2 kernels (same slots as qwen4-dflash2)
 %define DF_KSLOT_QUANT_Q8       0x5A000

@@ -58,11 +58,11 @@
   <rect x="280" y="242" width="321" height="38" rx="6" fill="url(#bar3)"/>
   <text x="611" y="266" fill="#fda4af" font-size="14" font-weight="700">214.19</text>
 
-  <!-- Row 4: EXL3 QTIP 4-bit Trellis (122.95 tok/s -> 184.4 px) -->
+  <!-- Row 4: EXL3 QTIP 4-bit Trellis (266.11 tok/s -> 399 px) -->
   <text x="266" y="328" fill="#f8fafc" font-size="13" font-weight="700" text-anchor="end">EXL3 QTIP 4-bit Trellis</text>
-  <text x="266" y="344" fill="#94a3b8" font-size="10" text-anchor="end">1st-pass scalar FP16 · /dev/kfd</text>
-  <rect x="280" y="310" width="184" height="38" rx="6" fill="url(#bar4)"/>
-  <text x="474" y="334" fill="#fcd34d" font-size="14" font-weight="700">122.95</text>
+  <text x="266" y="344" fill="#94a3b8" font-size="10" text-anchor="end">Split-K/U + 256-WG LM Head · /dev/kfd</text>
+  <rect x="280" y="310" width="399" height="38" rx="6" fill="url(#bar4)"/>
+  <text x="689" y="334" fill="#fcd34d" font-size="14" font-weight="700">266.11</text>
 
   <text x="32" y="418" fill="#64748b" font-size="11">Plasm (Phase-Locked ASM) · Native x86-64 &amp; AMD RDNA4 (gfx1201) Wave32 ISA</text>
 </svg>

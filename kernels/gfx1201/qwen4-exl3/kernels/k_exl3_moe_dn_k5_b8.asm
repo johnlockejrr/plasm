@@ -104,13 +104,16 @@ times (256 - 64) db 0
     R4_V_CNDMASK_B32_E32 27, R_VSRC(32), 33
 %endmacro
 
-    ; --- Geometry ---
-    R4_S_MOV_B32         15, S_TTMP9                ; s15 = nb (0..15)
+    ; --- Geometry (Split-U: tgid_x = split_id * 16 + nb) ---
+    R4_S_MOV_B32         21, S_TTMP9                ; s21 = tgid_x
+    R4_S_AND_B32         15, 21, R_IMM(15)          ; s15 = nb (0..15)
+    R4_S_LSHR_B32        41, 21, R_IMM(4)           ; s41 = split_id (0..S-1)
     R4_V_AND_B32_E32     1,  R_IMM(31), 0           ; v1 = lane (0..31)
     R4_V_LSHRREV_B32_E32 2,  R_IMM(5),  0           ; v2 = wave (0..7)
     R4_V_READFIRSTLANE_B32 16, 2                    ; s16 = wave (0..7)
 
     R4_S_LOAD_B256       32, 0, 48                  ; ids, mask, slots, stride, n_tok
+    R4_S_LOAD_B32        40, 0, 80                  ; s40 = split_u (S >= 1)
     R4_S_WAIT_KMCNT      0
 
     ; Precompute K=5 word byte offsets (v48..v50) and shifts (v51..v54) + m (v58)
@@ -181,7 +184,7 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32     38, R_IMM(0)
     R4_V_MOV_B32_E32     39, R_IMM(0)
 
-    R4_S_MOV_B32         20, R_IMM(0)               ; u = 0..63
+    R4_S_MOV_B32         20, 41                     ; u = split_id, split_id+S, ...
 
 .u_loop:
     R4_S_LSHL_B32        21, 20, R_IMM(2)
@@ -423,7 +426,7 @@ times (256 - 64) db 0
 .u_barrier:
     R4_S_BARRIER
 .u_next:
-    R4_S_ADD_CO_U32      20, 20, R_IMM(1)
+    R4_S_ADD_CO_U32      20, 20, 40                 ; u += split_u
     R4_S_CMP_LT_U32      20, R_IMM(64)
     R4_S_CBRANCH_SCC1    .u_loop
 
@@ -436,6 +439,8 @@ times (256 - 64) db 0
 
     R4_S_LSHL_B32        21, 16, R_IMM(13)
     R4_S_LSHL_B32        25, 15, R_IMM(9)
+    R4_S_ADD_CO_U32      21, 21, 25
+    R4_S_LSHL_B32        25, 41, R_IMM(16)          ; split_id * 65536
     R4_S_ADD_CO_U32      21, 21, 25
     R4_S_ADD_CO_U32      4,  4,  21
     R4_S_ADD_CO_CI_U32   5,  5,  R_IMM(0)

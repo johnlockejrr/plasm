@@ -270,8 +270,13 @@ times (256 - 64) db 0
     R4_DS_STORE_B64      7, 28, 0
 
 .skip_rot:
-    ; Prefetch first trellis tile of this kb while syncing LDS!
+    ; Prefetch first 2 trellis tiles (v47=kt0, v43=kt1) while syncing LDS!
     R4_GLOBAL_LOAD_B32   47, 3, 6, 0
+    R4_S_ADD_CO_U32      6,  6,  22
+    R4_S_ADD_CO_CI_U32   7,  7,  R_IMM(0)
+    R4_GLOBAL_LOAD_B32   43, 3, 6, 0
+    R4_S_ADD_CO_U32      6,  6,  22
+    R4_S_ADD_CO_CI_U32   7,  7,  R_IMM(0)
     R4_S_WAIT_DSCNT      0
     R4_S_BARRIER
 
@@ -281,18 +286,16 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      10, 10, 29
     R4_S_ADD_CO_CI_U32   11, 11, R_IMM(0)
 
-    ; Inner loop: 8 K-tiles (kt_sub = 0..7)
+    ; Inner loop: 4 pairs of K-tiles (8 tiles total, double-buffered v47/v43!)
     R4_S_MOV_B32         27, R_IMM(0)
     R4_V_MOV_B32_E32     41, R_VSRC(5)              ; v41 = LDS read addr
 
 .kt_loop:
-    R4_S_WAIT_LOADCNT    0
-
-    ; Shuffle w0 = shfl(w1, (lane + 31) & 31)
+    ; --- Tile A (v47) ---
+    R4_S_WAIT_LOADCNT    1
     R4_DS_BPERMUTE_B32   32, 4, 47                  ; v32 = w0
     R4_S_WAIT_DSCNT      0
 
-    ; Decode K=4 tile -> p[0..3] in v24..v27
     R4_V_ALIGNBIT_B32    33, R_VSRC(32), R_VSRC(47), R_IMM(12)
     DECODE_PAIR_K4       24, 33
     R4_V_ALIGNBIT_B32    33, R_VSRC(32), R_VSRC(47), R_IMM(4)
@@ -302,30 +305,69 @@ times (256 - 64) db 0
     R4_V_LSHLREV_B32_E32 33, R_IMM(12),  47
     DECODE_PAIR_K4       27, 33
 
-    ; Advance T_ptr by k_stride (4096) and prefetch next tile if kt_sub < 7
+    R4_S_CMP_LT_U32      27, R_IMM(3)
+    R4_S_CBRANCH_SCC0    .no_tpf_a
+    R4_GLOBAL_LOAD_B32   47, 3, 6, 0
     R4_S_ADD_CO_U32      6,  6,  22
     R4_S_ADD_CO_CI_U32   7,  7,  R_IMM(0)
-    R4_S_ADD_CO_U32      27, 27, R_IMM(1)
-    R4_S_CMP_LT_U32      27, R_IMM(8)
-    R4_S_CBRANCH_SCC0    .no_tpf
-    R4_GLOBAL_LOAD_B32   47, 3, 6, 0
-.no_tpf:
+.no_tpf_a:
 
-    ; Dot ONLY active tokens in uniq_mask (zero-divergence scalar branch!)
 %assign _t 0
 %rep 8
     R4_S_BITCMP1_B32     13, R_IMM(_t)
-    R4_S_CBRANCH_SCC0    .skip_dot_%[_t]
+    R4_S_CBRANCH_SCC0    .skip_dota_%[_t]
     R4_DS_LOAD_B32       30, 41, (_t * 256 + 0)
     R4_DS_LOAD_B32       31, 41, (_t * 256 + 16)
     R4_S_WAIT_DSCNT      0
     DOT_TILE_1TOK        (8 + _t), (16 + _t), 30, 31
-.skip_dot_%[_t]:
+.skip_dota_%[_t]:
 %assign _t (_t + 1)
 %endrep
 
     R4_V_ADD_NC_U32_E32  41, R_IMM(32), 41
-    R4_S_CMP_LT_U32      27, R_IMM(8)
+
+    ; --- Tile B (v43) ---
+    R4_S_CMP_LT_U32      27, R_IMM(3)
+    R4_S_CBRANCH_SCC0    .wait_b0
+    R4_S_WAIT_LOADCNT    1
+    R4_S_BRANCH          .wait_b_ok
+.wait_b0:
+    R4_S_WAIT_LOADCNT    0
+.wait_b_ok:
+    R4_DS_BPERMUTE_B32   32, 4, 43                  ; v32 = w0
+    R4_S_WAIT_DSCNT      0
+
+    R4_V_ALIGNBIT_B32    33, R_VSRC(32), R_VSRC(43), R_IMM(12)
+    DECODE_PAIR_K4       24, 33
+    R4_V_ALIGNBIT_B32    33, R_VSRC(32), R_VSRC(43), R_IMM(4)
+    DECODE_PAIR_K4       25, 33
+    R4_V_LSHLREV_B32_E32 33, R_IMM(4),   43
+    DECODE_PAIR_K4       26, 33
+    R4_V_LSHLREV_B32_E32 33, R_IMM(12),  43
+    DECODE_PAIR_K4       27, 33
+
+    R4_S_CMP_LT_U32      27, R_IMM(3)
+    R4_S_CBRANCH_SCC0    .no_tpf_b
+    R4_GLOBAL_LOAD_B32   43, 3, 6, 0
+    R4_S_ADD_CO_U32      6,  6,  22
+    R4_S_ADD_CO_CI_U32   7,  7,  R_IMM(0)
+.no_tpf_b:
+
+%assign _t 0
+%rep 8
+    R4_S_BITCMP1_B32     13, R_IMM(_t)
+    R4_S_CBRANCH_SCC0    .skip_dotb_%[_t]
+    R4_DS_LOAD_B32       30, 41, (_t * 256 + 0)
+    R4_DS_LOAD_B32       31, 41, (_t * 256 + 16)
+    R4_S_WAIT_DSCNT      0
+    DOT_TILE_1TOK        (8 + _t), (16 + _t), 30, 31
+.skip_dotb_%[_t]:
+%assign _t (_t + 1)
+%endrep
+
+    R4_V_ADD_NC_U32_E32  41, R_IMM(32), 41
+    R4_S_ADD_CO_U32      27, 27, R_IMM(1)
+    R4_S_CMP_LT_U32      27, R_IMM(4)
     R4_S_CBRANCH_SCC1    .kt_loop
 
     R4_S_BARRIER

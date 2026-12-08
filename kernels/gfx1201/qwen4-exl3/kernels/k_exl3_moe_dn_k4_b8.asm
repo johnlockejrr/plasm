@@ -104,14 +104,17 @@ times (256 - 64) db 0
     R4_V_CNDMASK_B32_E32 27, R_VSRC(32), 33
 %endmacro
 
-    ; --- Geometry ---
-    R4_S_MOV_B32         15, S_TTMP9                ; s15 = nb (0..15)
+    ; --- Geometry (Split-U: tgid_x = split_id * 16 + nb) ---
+    R4_S_MOV_B32         21, S_TTMP9                ; s21 = tgid_x
+    R4_S_AND_B32         15, 21, R_IMM(15)          ; s15 = nb (0..15)
+    R4_S_LSHR_B32        41, 21, R_IMM(4)           ; s41 = split_id (0..S-1)
     R4_V_AND_B32_E32     1,  R_IMM(31), 0           ; v1 = lane (0..31)
     R4_V_LSHRREV_B32_E32 2,  R_IMM(5),  0           ; v2 = wave (0..7)
     R4_V_READFIRSTLANE_B32 16, 2                    ; s16 = wave (0..7)
 
-    ; Load uniq_ids (+0x30), uniq_mask (+0x38), uniq_slots (+0x40), stride_trellis (+0x48), n_tok (+0x4C)
+    ; Load uniq_ids (+0x30), uniq_mask (+0x38), uniq_slots (+0x40), stride_trellis (+0x48), n_tok (+0x4C), split_u (+0x50)
     R4_S_LOAD_B256       32, 0, 48                  ; s[32:33]=ids, s[34:35]=mask, s[36:37]=slots, s38=stride, s39=n_tok
+    R4_S_LOAD_B32        40, 0, 80                  ; s40 = split_u (S >= 1)
     R4_S_WAIT_KMCNT      0
 
     ; Precompute constant lane offsets
@@ -150,7 +153,7 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32     38, R_IMM(0)
     R4_V_MOV_B32_E32     39, R_IMM(0)
 
-    R4_S_MOV_B32         20, R_IMM(0)               ; s20 = u = 0..63
+    R4_S_MOV_B32         20, 41                     ; s20 = u = split_id, split_id+S, ...
 
     ; ========================================================================
     ; Outer loop over unique active experts u = 0..63
@@ -246,6 +249,11 @@ times (256 - 64) db 0
 
 .skip_rot:
     R4_GLOBAL_LOAD_B32   47, 3, 6, 0
+    R4_S_ADD_CO_U32      6,  6,  22
+    R4_S_ADD_CO_CI_U32   7,  7,  R_IMM(0)
+    R4_GLOBAL_LOAD_B32   43, 3, 6, 0
+    R4_S_ADD_CO_U32      6,  6,  22
+    R4_S_ADD_CO_CI_U32   7,  7,  R_IMM(0)
     R4_S_WAIT_DSCNT      0
     R4_S_BARRIER
 
@@ -258,8 +266,8 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32     41, R_VSRC(5)
 
 .kt_loop:
-    R4_S_WAIT_LOADCNT    0
-
+    ; --- Tile A (v47) ---
+    R4_S_WAIT_LOADCNT    1
     R4_DS_BPERMUTE_B32   32, 4, 47
     R4_S_WAIT_DSCNT      0
 
@@ -272,28 +280,69 @@ times (256 - 64) db 0
     R4_V_LSHLREV_B32_E32 33, R_IMM(12),  47
     DECODE_PAIR_K4       27, 33
 
+    R4_S_CMP_LT_U32      27, R_IMM(3)
+    R4_S_CBRANCH_SCC0    .no_tpf_a
+    R4_GLOBAL_LOAD_B32   47, 3, 6, 0
     R4_S_ADD_CO_U32      6,  6,  22
     R4_S_ADD_CO_CI_U32   7,  7,  R_IMM(0)
-    R4_S_ADD_CO_U32      27, 27, R_IMM(1)
-    R4_S_CMP_LT_U32      27, R_IMM(8)
-    R4_S_CBRANCH_SCC0    .no_tpf
-    R4_GLOBAL_LOAD_B32   47, 3, 6, 0
-.no_tpf:
+.no_tpf_a:
 
 %assign _t 0
 %rep 8
     R4_S_BITCMP1_B32     13, R_IMM(_t)
-    R4_S_CBRANCH_SCC0    .skip_dot_%[_t]
+    R4_S_CBRANCH_SCC0    .skip_dota_%[_t]
     R4_DS_LOAD_B32       30, 41, (_t * 256 + 0)
     R4_DS_LOAD_B32       31, 41, (_t * 256 + 16)
     R4_S_WAIT_DSCNT      0
     DOT_TILE_1TOK        (8 + _t), (16 + _t), 30, 31
-.skip_dot_%[_t]:
+.skip_dota_%[_t]:
 %assign _t (_t + 1)
 %endrep
 
     R4_V_ADD_NC_U32_E32  41, R_IMM(32), 41
-    R4_S_CMP_LT_U32      27, R_IMM(8)
+
+    ; --- Tile B (v43) ---
+    R4_S_CMP_LT_U32      27, R_IMM(3)
+    R4_S_CBRANCH_SCC0    .wait_b0
+    R4_S_WAIT_LOADCNT    1
+    R4_S_BRANCH          .wait_b_ok
+.wait_b0:
+    R4_S_WAIT_LOADCNT    0
+.wait_b_ok:
+    R4_DS_BPERMUTE_B32   32, 4, 43
+    R4_S_WAIT_DSCNT      0
+
+    R4_V_ALIGNBIT_B32    33, R_VSRC(32), R_VSRC(43), R_IMM(12)
+    DECODE_PAIR_K4       24, 33
+    R4_V_ALIGNBIT_B32    33, R_VSRC(32), R_VSRC(43), R_IMM(4)
+    DECODE_PAIR_K4       25, 33
+    R4_V_LSHLREV_B32_E32 33, R_IMM(4),   43
+    DECODE_PAIR_K4       26, 33
+    R4_V_LSHLREV_B32_E32 33, R_IMM(12),  43
+    DECODE_PAIR_K4       27, 33
+
+    R4_S_CMP_LT_U32      27, R_IMM(3)
+    R4_S_CBRANCH_SCC0    .no_tpf_b
+    R4_GLOBAL_LOAD_B32   43, 3, 6, 0
+    R4_S_ADD_CO_U32      6,  6,  22
+    R4_S_ADD_CO_CI_U32   7,  7,  R_IMM(0)
+.no_tpf_b:
+
+%assign _t 0
+%rep 8
+    R4_S_BITCMP1_B32     13, R_IMM(_t)
+    R4_S_CBRANCH_SCC0    .skip_dotb_%[_t]
+    R4_DS_LOAD_B32       30, 41, (_t * 256 + 0)
+    R4_DS_LOAD_B32       31, 41, (_t * 256 + 16)
+    R4_S_WAIT_DSCNT      0
+    DOT_TILE_1TOK        (8 + _t), (16 + _t), 30, 31
+.skip_dotb_%[_t]:
+%assign _t (_t + 1)
+%endrep
+
+    R4_V_ADD_NC_U32_E32  41, R_IMM(32), 41
+    R4_S_ADD_CO_U32      27, 27, R_IMM(1)
+    R4_S_CMP_LT_U32      27, R_IMM(4)
     R4_S_CBRANCH_SCC1    .kt_loop
 
     R4_S_BARRIER
@@ -398,12 +447,12 @@ times (256 - 64) db 0
 .u_barrier:
     R4_S_BARRIER
 .u_next:
-    R4_S_ADD_CO_U32      20, 20, R_IMM(1)
+    R4_S_ADD_CO_U32      20, 20, 40                 ; u += split_u
     R4_S_CMP_LT_U32      20, R_IMM(64)
     R4_S_CBRANCH_SCC1    .u_loop
 
     ; ========================================================================
-    ; Final Store: wave < n_tok -> out_f32[wave * 8192 + nb * 512 + lane * 16]
+    ; Final Store: wave < n_tok -> out_f32[split_id*65536 + wave*8192 + nb*512 + lane*16]
     ; ========================================================================
 .u_done:
     R4_S_CMP_LT_U32      16, 39                     ; wave < n_tok?
@@ -414,6 +463,8 @@ times (256 - 64) db 0
 
     R4_S_LSHL_B32        21, 16, R_IMM(13)          ; wave * 8192
     R4_S_LSHL_B32        25, 15, R_IMM(9)           ; nb * 512
+    R4_S_ADD_CO_U32      21, 21, 25
+    R4_S_LSHL_B32        25, 41, R_IMM(16)          ; split_id * 65536
     R4_S_ADD_CO_U32      21, 21, 25
     R4_S_ADD_CO_U32      4,  4,  21
     R4_S_ADD_CO_CI_U32   5,  5,  R_IMM(0)

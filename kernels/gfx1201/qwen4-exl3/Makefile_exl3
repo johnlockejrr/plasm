@@ -15,8 +15,9 @@ EXTRA_KERNELS := k_delta128_f32 k_gdn_norm_gate_f32 k_moe_dedup_b1
 
 EXL3_KERNELS := k_exl3_had128_suh k_exl3_k8_b8 k_exl3_k4_b8 \
                 k_exl3_moe_gu_k4_b8 k_exl3_moe_gu_k5_b8 \
-                k_exl3_moe_dn_k4_b8 k_exl3_moe_dn_k5_b8 \
-                k_head_screen_2bit_b8 k_head_pick_top4x64 k_head_verify_exl3_k8_b8
+                k_exl3_moe_dn_k4_b8 k_exl3_moe_dn_k5_b8 k_reduce_split_u k_reduce_split_k \
+                k_head_screen_2bit_b8 k_head_pick_toph k_head_verify_exl3_k8_b8 \
+                k_head_argmax_reduce
 
 DF_KERNELS := k_df_quant_q8_1 k_df_swiglu k_df_rmsnorm k_df_dyn_conv \
               k_df_qk_norm_rope k_df_causal_gqa k_df_gemv_q8_b8 k_df_gemv_q4_0_b8 \
