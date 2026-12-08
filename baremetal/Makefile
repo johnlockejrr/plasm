@@ -53,7 +53,8 @@ DF_KERNELS := \
 	k_df_quant_q8_1 k_df_swiglu k_df_rmsnorm k_df_dyn_conv \
 	k_df_qk_norm_rope k_df_causal_gqa k_df_gemv_q8_b8 \
 	k_df_lmhead_q4_0_b7_topk16_r128 k_df_topk16_s2_r128 \
-	k_df_wmma_fp4_b8 k_df_causal_gqa_splitkv k_df_gqa_reduce
+	k_df_wmma_fp4_b8 k_df_causal_gqa_splitkv k_df_gqa_reduce \
+	k_head_verify_topk16_q4_0_b7
 
 DF_EXL3_KERNELS := \
 	k_head_screen_2bit_b8 k_head_pick_top4x64 k_head_verify_rows_q4_0_b8

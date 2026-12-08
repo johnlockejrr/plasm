@@ -148,6 +148,7 @@
 %define DF_KID_WMMA_FP4_B8          63
 %define DF_KID_GQA_SPLITKV          64
 %define DF_KID_GQA_REDUCE           65
+%define DF_KID_HEAD_VERIFY_TOPK16   66
 
 ; --- Offsets inside Q4_VRAM_STATE_OFF (768 MiB, exact match to qwen4_consts.inc) ---
 %define Q4_ST_SLOT_STRIDE       0x04000000  ; 64 MiB per checkpoint slot (9 slots: 0..8)
@@ -2579,7 +2580,14 @@ q4_dispatch_b:
     mov rsi,rbx
     mov ecx,ebp
     call amd_m2_ring_append
-    jmp .disp_done
+    inc dword [q4_queued_disps]
+    ; Auto-kick BAR2 doorbell at dispatch #16 and every 32 thereafter for CPU/GPU overlap
+    mov eax,[q4_queued_disps]
+    and eax,31
+    cmp eax,16
+    jne .disp_ret
+    call amd_m2_ring_kick
+    jmp .disp_ret
 .ib_append:
     push rdi
     push rsi
@@ -2596,8 +2604,8 @@ q4_dispatch_b:
     pop rcx
     pop rsi
     pop rdi
-.disp_done:
     inc dword [q4_queued_disps]
+.disp_ret:
     pop rbp
     pop rbx
     ret
@@ -5022,7 +5030,7 @@ df_draft_b8:
     mov dword [r9+0x24],Q4_RMS_EPS_F32
     Q4_ENQ DF_KID_RMSNORM, 8, 256, 1
 
-    ; 4. sel_hproj ([8, 256]) AND fused R=128 B=7 LM Head + Top-16 IN PARALLEL!
+    ; 4. sel_hproj ([8, 256]) AND 2-Bit Lloyd-Max head_screen (135.1 MB) IN PARALLEL!
     lea rdi,[rbx+DF_ST_HP]
     mov rsi,[r14+0x58]
     add rsi,rbp
@@ -5033,22 +5041,36 @@ df_draft_b8:
     mov r9d,1
     call df_enq_lin_b8
 
+    ; Stage 1: k_head_screen_2bit_b8 (1940 WGs x 128 threads, 135.1 MB vs 286 MB Q4_0!)
     call q4_ka_alloc
     lea rdx,[rbx+DF_ST_TOPK_PVAL]
     mov [r9+0x00],rdx
     lea rdx,[rbx+DF_ST_TOPK_PIDX]
     mov [r9+0x08],rdx
-    mov rdx,[q4_output_w]
+    mov rdx,[q4_w2bit_va]
     mov [r9+0x10],rdx
-    lea rdx,[rbx+DF_ST_X_Q8+2560]       ; rows 1..7 (7 mask slots!)
+    lea rdx,[rbx+DF_ST_X_Q8]            ; all 8 tokens (rows 1..7 are mask slots)
     mov [r9+0x18],rdx
     mov dword [r9+0x20],Q4_N_VOCAB
     mov dword [r9+0x24],1940
     mov dword [r9+0x28],2560
     mov dword [r9+0x2C],0
-    Q4_ENQ DF_KID_LMHEAD_B7_TOPK16, 1940, 64, 0
+    Q4_ENQ Q4_KID_HEAD_SCREEN_2BIT, 1940, 128, 0
 
-    ; 5. Stage-2 exact Top-16 reduction over 1940 * 16 = 31040 partials
+    ; Stage 2: k_head_pick_top4x64 (8 WGs x 64 threads -> 256 candidates/tok)
+    call q4_ka_alloc
+    lea rdx,[rbx+DF_ST_TOPK_PVAL]
+    mov [r9+0x00],rdx
+    lea rdx,[rbx+DF_ST_TOPK_PIDX]
+    mov [r9+0x08],rdx
+    mov rdx,[q4_state_va]
+    add rdx,Q4_ACT_HOT_ROWS
+    mov [r9+0x10],rdx
+    mov dword [r9+0x18],1940
+    mov dword [r9+0x1C],0
+    Q4_ENQ Q4_KID_HEAD_PICK_TOP4X64, 8, 64, 1
+
+    ; Stage 3: k_head_verify_topk16_q4_0_b7 (7 WGs x 64 threads -> exact Q4_0 Top-16!)
     call q4_ka_alloc
     mov rdx,[q4_arena_va]
     add rdx,DF_SLOT_HOST_TOPK_VAL
@@ -5056,13 +5078,17 @@ df_draft_b8:
     mov rdx,[q4_arena_va]
     add rdx,DF_SLOT_HOST_TOPK_IDX
     mov [r9+0x08],rdx
-    lea rdx,[rbx+DF_ST_TOPK_PVAL]
+    mov rdx,[q4_output_w]
     mov [r9+0x10],rdx
-    lea rdx,[rbx+DF_ST_TOPK_PIDX]
+    lea rdx,[rbx+DF_ST_X_Q8+2560]       ; rows 1..7 (7 mask slots)
     mov [r9+0x18],rdx
-    mov dword [r9+0x20],(1940 * 16)
-    mov dword [r9+0x24],0
-    Q4_ENQ DF_KID_TOPK16_S2_R128, 7, 256, 1
+    mov rdx,[q4_state_va]
+    add rdx,(Q4_ACT_HOT_ROWS + 1024)    ; hot_rows[1..7] (256 u32s/tok)
+    mov [r9+0x20],rdx
+    mov dword [r9+0x28],256
+    mov dword [r9+0x2C],2560
+    mov qword [r9+0x30],0
+    Q4_ENQ DF_KID_HEAD_VERIFY_TOPK16, 7, 64, 1
     call q4_flush_ring
 
     ; 6. CPU CandidateSelector Greedy Bigram Walk (SSE2 on WB RAM codebooks!)
@@ -5688,6 +5714,7 @@ amd_qwen4_run:
     Q4_LOAD_K DF_KID_WMMA_FP4_B8,        df_bk_wmma_fp4_b8
     Q4_LOAD_K DF_KID_GQA_SPLITKV,        df_bk_gqa_splitkv
     Q4_LOAD_K DF_KID_GQA_REDUCE,         df_bk_gqa_reduce
+    Q4_LOAD_K DF_KID_HEAD_VERIFY_TOPK16, df_bk_head_verify_topk16
 
     sfence
     call amd_hdp_flush
@@ -5717,6 +5744,11 @@ amd_qwen4_run:
     ; Benchmark 4: Python Code Edit (Hybrid Prompt-Lookup + DFlash2, 128 tok)
     lea rdi,[k_df_p4_prompt]
     mov esi,128
+    call q4_run_prompt
+
+    ; Benchmark 5: OrderedDict LRU Cache (160 tok, apples-to-apples vs Linux PM4 418.84/441.98!)
+    lea rdi,[k_df_p5_prompt]
+    mov esi,160
     call q4_run_prompt
 
     say k_q4_pass
@@ -5815,6 +5847,7 @@ k_df_p4_prompt:     db 'Refactor this function to add type hints and docstrings,
                     db '    for _ in range(2, n + 1):',10
                     db '        a, b = b, a + b',10
                     db '    return b',10,0
+k_df_p5_prompt:     db 'Write a thread-safe Python LRU cache using OrderedDict with O(1) get and put. Output only Python code, no explanation.',0
 
 k_q4_load_s1:       db 'QWEN4-DF2: Loading Shard 1 GGUF via UEFI BlockIO: ',0
 k_q4_load_s2:       db 'QWEN4-DF2: Loading Shard 2 Engram via UEFI BlockIO: ',0
@@ -5930,3 +5963,4 @@ Q4_INCBIN_K q4_bk_head_verify_q4_0_b8,"build/qwen4_df_k/k_head_verify_rows_q4_0_
 Q4_INCBIN_K df_bk_wmma_fp4_b8,       "build/qwen4_df_k/k_df_wmma_fp4_b8.bin"
 Q4_INCBIN_K df_bk_gqa_splitkv,       "build/qwen4_df_k/k_df_causal_gqa_splitkv.bin"
 Q4_INCBIN_K df_bk_gqa_reduce,        "build/qwen4_df_k/k_df_gqa_reduce.bin"
+Q4_INCBIN_K df_bk_head_verify_topk16,"build/qwen4_df_k/k_head_verify_topk16_q4_0_b7.bin"

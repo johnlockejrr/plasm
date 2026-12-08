@@ -15,7 +15,7 @@ Plasm executes directly on AMD RDNA4 GPUs (Radeon AI PRO R9700 / RX 9070 XT) and
 | `qwen4_dflash2_kfd_cpu` | Linux `/dev/kfd` Direct PM4 + AVX-512 CPU Drafter | GGUF UD-Q4_K_M | DFlash2 (`B=8`) | **441.98 tok/s** |
 | `qwen4_dflash2_kfd` | Linux `/dev/kfd` Direct PM4 (Pure GPU, Zero-libc) | GGUF UD-Q4_K_M | DFlash2 (`B=8`) | **418.84 tok/s** |
 | `qwen4_exl3_kfd_cpu` / `qwen4_exl3_kfd` | Linux `/dev/kfd` Direct PM4 (Split-K/U + 2-bit Head) | EXL3 4.36 bpw | DFlash2 (`--draft cpu` / `gpu`) | **335.95 / 324.87 tok/s** |
-| `BOOTX64_QWEN4_DFLASH2.EFI` | **Bare-Metal UEFI** (IB Replay + 2-bit Head + Inline-Q8 MoE + Hybrid PL + FP4/Q8 Auto-Detect) | GGUF UD-Q4_K_M | DFlash2 (`B=8`) + Prompt-Lookup | **315.57 tok/s** |
+| `BOOTX64_QWEN4_DFLASH2.EFI` | **Bare-Metal UEFI** (IB Replay + 2-bit Head V+D + BAR2 Auto-Kick + SMU 1258/2400MHz + Hybrid PL) | GGUF UD-Q4_K_M | DFlash2 (`B=8`) + Prompt-Lookup | **324.78 tok/s** |
 | `BOOTX64_QWEN4.EFI` | **Bare-Metal UEFI** (No OS) | GGUF UD-Q4_K_M | MTP=3 (`B=4`) | **214.19 tok/s** |
 | `qwen4_kfd` | Linux `/dev/kfd` Direct PM4 (Zero-libc) | GGUF UD-Q4_K_M | MTP=3 (`B=4`) | **213.33 tok/s** |
 
@@ -26,7 +26,7 @@ Plasm executes directly on AMD RDNA4 GPUs (Radeon AI PRO R9700 / RX 9070 XT) and
 | **Target Trunk** | **GGUF `UD-Q4_K_M` → `Q4_0`** | `21.7 GiB` | Full greedy parity | `13.2 ms` B=8 ver · **441.98 tok/s** | Load-time `Q8_0→Q4_0` dense/LM repack; `Q8_0` HC & `Q5_K` MTP preserved |
 | **Target Trunk** | **EXL3 `4.36bpw-v3` (QTIP)** | `18.5 GiB` | `0.0206 KL` / `95.91%` top-1 | `17.6 ms` B=8 ver · **335.95 tok/s** | `K=4/5` MoE, `K=8` dense/LM, `Q8_0` HC, `-3.2 GiB` VRAM |
 | **LM Head** | **Lloyd-Max 2-bit `head_screen`** | `135.1 MB` | `100.0%` exact top-256 | `0.47 ms` verify (`1.42×`) | Screens 248K vocab in 2-bit, scores top-256 in exact `Q4_0` / `EXL3 K=8` |
-| **DFlash2 Drafter** | **`Q8_0` (`g32`)** | `272 MiB` | `0.99998` wt / `0.9983` e2e cos | `0.56 ms` CPU / `2.25 ms` GPU | Fits 100% in 9995WX 384 MiB L3; peak `AL` (`5.0–7.5`) |
+| **DFlash2 Drafter** | **`Q8_0` (`g32`)** | `272 MiB` | `0.99998` wt / `0.9983` e2e cos | `0.56 ms` CPU / `1.80 ms` BM-GPU | Fits 100% in 9995WX 384 MiB L3; 2-bit draft head + BAR2 auto-kick (`15.1–15.4 ms/step`) |
 | **DFlash2 Drafter** | **`FP4 (g16, FP16)` → FP8 WMMA** | `160 MiB` | `0.99561` wt cos | `1.33 ms` (`L=64`) / `1.55 ms` (`L=2048`) | `3.54×` faster than SIMT at `L=2048`; `-112 MiB` VRAM, ~10% lower `AL` |
 | **DFlash2 Drafter** | **`Q4_0` (`g32`) / `MXFP4` (`g32`)** | `145 MiB` | `0.9952` / `0.9932` wt cos | `0.855` e2e cos (`Q4_0`) | Evaluated & rejected — too lossy on `fc`/`conv` vs `FP4(g16)` & `Q8_0` |
 
