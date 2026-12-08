@@ -597,7 +597,26 @@ smp_init:
 smp_ap_entry64:
     cli
 
-    ; 1. Load BSP's 64-bit GDT & reload CS=0x08, DS/ES/FS/GS/SS=0x10
+    ; 1. Atomically claim unique worker_id (1 .. SMP_MAX_WORKERS-1) BEFORE using stack!
+    mov eax,1
+    lock xadd [smp_ap_alloc_idx],eax
+    cmp eax,SMP_MAX_WORKERS
+    jb .idx_ok
+.park_excess:
+    cli
+    hlt
+    jmp .park_excess
+.idx_ok:
+    mov r12d,eax                    ; r12d = worker_id (preserved forever)
+
+    ; 2. Set per-AP 16 KiB private stack: ap_stacks + (worker_id + 1) * 16384
+    lea rsp,[ap_stacks]
+    lea rdx,[r12+1]
+    shl rdx,SMP_AP_STACK_SHIFT
+    add rsp,rdx
+    and rsp,~15
+
+    ; 3. Load BSP's 64-bit GDT & reload CS=0x08, DS/ES/FS/GS/SS=0x10
     lgdt [rt_gdtr]
     lea rax,[.cs_ok]
     push qword 0x08
@@ -611,10 +630,10 @@ smp_ap_entry64:
     mov gs,ax
     mov ss,ax
 
-    ; 2. Load BSP's 64-bit IDT
+    ; 4. Load BSP's 64-bit IDT
     lidt [rt_idtr]
 
-    ; 3. Enable SSE + AVX + AVX-512 (XCR0 = 0xE7 if AVX-512F present, else 0x07)
+    ; 5. Enable SSE + AVX + AVX-512 (XCR0 = 0xE7 if AVX-512F present, else 0x07)
     mov rax,cr0
     and rax,~((1 << 2) | (1 << 3))  ; clear EM & TS
     or rax,(1 << 1)                 ; set MP
@@ -649,30 +668,11 @@ smp_ap_entry64:
     mov cr4,r8
 
 .pat_init:
-    ; 4. Program IA32_PAT MSR (0x277) identically to BSP
+    ; 6. Program IA32_PAT MSR (0x277) identically to BSP
     mov ecx,MSR_IA32_PAT
     mov eax,0x00070106
     mov edx,0x00070106
     wrmsr
-
-    ; 5. Atomically claim unique worker_id (1 .. SMP_MAX_WORKERS-1)
-    mov eax,1
-    lock xadd [smp_ap_alloc_idx],eax
-    cmp eax,SMP_MAX_WORKERS
-    jb .idx_ok
-.park_excess:
-    cli
-    hlt
-    jmp .park_excess
-.idx_ok:
-    mov r12d,eax                    ; r12d = worker_id (preserved forever)
-
-    ; 6. Set per-AP 16 KiB private stack: ap_stacks + (worker_id + 1) * 16384
-    lea rsp,[ap_stacks]
-    lea rdx,[r12+1]
-    shl rdx,SMP_AP_STACK_SHIFT
-    add rsp,rdx
-    and rsp,~15
 
     ; 7. Program per-CPU IA32_GS_BASE -> &smp_per_cpu[worker_id * 64]
     lea rdi,[smp_per_cpu]

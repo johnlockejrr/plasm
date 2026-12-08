@@ -244,6 +244,10 @@ q4_b8_slots:        resd 16
 q4_ib_dw_cnt:       resd 16
 q4_ib_pos_ptrs:     resq 9 * 16
 q4_ib_seq_ptrs:     resq 9 * 16
+df_ib_dw_cnt:       resd 8
+df_ib_pos_ptrs:     resq 5 * 8
+df_ib_rb_ptrs:      resq 5 * 8
+df_ib_re_ptrs:      resq 5 * 8
 df_blk_toks:        resd 16
 q4_byte_ids:        resd 256
 q4_rev_bytes:       resb 512

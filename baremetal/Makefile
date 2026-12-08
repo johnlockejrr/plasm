@@ -44,7 +44,7 @@ DF_Q4_KERNELS := \
 	k_gemv_q4_0_b8 k_gemv_q4_0_b8_fast k_gemv_q4_0_b8_k512 \
 	k_gemv_q8_b8 k_gemv_q8_b8_fast k_gemv_q8_b8_k256 k_gemv_q8_b8_k8192 \
 	k_gemv_f32_b8 k_gemv_bf16_b8 k_gemv_bf16_b8_fast \
-	k_conv4_silu_b8 k_delta128_b8_fast k_gqa_gate_fast \
+	k_conv4_silu_b8 k_delta128_b8_fast k_delta128_b8_sparse k_gqa_gate_fast \
 	k_hc_up_mix_b8 k_ple_conv_add_b8 k_shexp_gu_q4_0_b8 k_router_dedup_b8 \
 	k_moe_gu_q4k_b8_sr_q8 k_moe_gu_q5k_b8_sr_q8 k_moe_gu_iq4xs_b8_sr_q8 \
 	k_moe_dn_q5k_b8_pipe k_moe_dn_q6k_b8_pipe k_lmhead_q4_0_b8_r128
@@ -54,10 +54,10 @@ DF_KERNELS := \
 	k_df_qk_norm_rope k_df_causal_gqa k_df_gemv_q8_b8 \
 	k_df_lmhead_q4_0_b7_topk16_r128 k_df_topk16_s2_r128 \
 	k_df_wmma_fp4_b8 k_df_causal_gqa_splitkv k_df_gqa_reduce \
-	k_head_verify_topk16_q4_0_b7
+	k_head_verify_topk16_q4_0_b7 k_head_verify_topk16_chunk_q4_0_b7
 
 DF_EXL3_KERNELS := \
-	k_head_screen_2bit_b8 k_head_pick_top4x64 k_head_verify_rows_q4_0_b8
+	k_head_screen_2bit_b8 k_head_pick_top4x64 k_head_pick_toph k_head_verify_rows_q4_0_b8
 
 DF_Q4_BINS   := $(addprefix $(DF_KOUT)/,$(addsuffix .bin,$(DF_Q4_KERNELS)))
 DF_K_BINS    := $(addprefix $(DF_KOUT)/,$(addsuffix .bin,$(DF_KERNELS)))

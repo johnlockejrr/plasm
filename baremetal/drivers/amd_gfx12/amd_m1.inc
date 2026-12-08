@@ -678,6 +678,66 @@ amd_smu_check_clocks:
     ret
 
 ; ----------------------------------------------------------------------------
+; amd_smu_print_live_clocks() - Sample live SCLK/MCLK/FCLK + THM_CUR_TMP die temp
+; ----------------------------------------------------------------------------
+amd_smu_print_live_clocks:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+
+    cmp byte [amd_ip_present+AMD_IP_MP1],0
+    je .done
+
+    ; Transfer live SmuMetrics_t -> VRAM scratch
+    mov edi,PPSMC_MSG_TransferTableSmu2Dram
+    mov esi,SMU_TABLE_SMU_METRICS
+    call amd_smu_send_msg
+    mov rbx,[gpu_bar0]
+    add rbx,AMD_VRAM_SMU_DRAM_OFF
+    mov r14d,[rbx + SMU_PPCLK_GFXCLK*4]     ; SCLK MHz
+    mov r15d,[rbx + SMU_PPCLK_UCLK*4]       ; MCLK MHz
+    mov r13d,[rbx + SMU_PPCLK_FCLK*4]       ; FCLK MHz
+
+    ; Read live THM_CUR_TMP die temperature (degrees C)
+    xor r12d,r12d
+    cmp byte [amd_ip_present+AMD_IP_THM],0
+    je .thm_done
+    mov edi,AMD_IP_THM
+    xor esi,esi
+    mov edx,REG_THM_TCON_CUR_TMP
+    call amd_rreg32_ip
+    mov r12d,eax
+    shr r12d,24
+    test eax,(1 << 19)
+    jz .thm_done
+    sub r12d,49
+.thm_done:
+
+    say k_m1a_clk_live
+    mov eax,r14d
+    call amd_print_dec
+    say k_m1a_clk_mclk2
+    mov eax,r15d
+    call amd_print_dec
+    say k_m1a_clk_fclk
+    mov eax,r13d
+    call amd_print_dec
+    say k_m1a_clk_dtmp
+    mov eax,r12d
+    call amd_print_dec
+    say k_m1a_degc
+
+.done:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
 ; amd_m1_init() - Main M1-AMD Cold Boot Entry Point
 ; ----------------------------------------------------------------------------
 amd_m1_init:
@@ -1528,6 +1588,8 @@ k_m1a_smu_en:   db '  SMU EnableAllSmuFeatures(0) rsp=',0
 k_m1a_gfxoff:   db ' DisallowGfxOff rsp=',0
 k_m1a_clk_pre:  db '  SMU Clocks (pre):  SCLK=',0
 k_m1a_clk_post: db '  SMU Clocks (post): SCLK=',0
+k_m1a_clk_live: db '  SMU Clocks (live): SCLK=',0
+k_m1a_clk_dtmp: db 'MHz DieTemp=',0
 k_m1a_clk_max:  db 'MHz (max=',0
 k_m1a_clk_mclk: db ') MCLK=',0
 k_m1a_clk_mclk2:db 'MHz MCLK=',0

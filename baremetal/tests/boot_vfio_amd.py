@@ -101,6 +101,7 @@ def main():
     dflash2_w = None
     dflash2_cb = None
     efi_path = None
+    smp = 1
     commands = []
     i = 0
     while i < len(argv):
@@ -121,6 +122,10 @@ def main():
             i += 2
         elif argv[i] == "--efi" and i + 1 < len(argv):
             efi_path = Path(argv[i + 1])
+            i += 2
+        elif argv[i] == "--smp" and i + 1 < len(argv):
+            smp = int(argv[i + 1])
+            assert smp >= 1, f"invalid --smp {smp}"
             i += 2
         else:
             commands.append(argv[i])
@@ -165,6 +170,7 @@ def main():
             "sudo", "qemu-system-x86_64",
             "-machine", "q35,accel=kvm",
             "-cpu", "host,host-phys-bits=on",
+            "-smp", str(smp),
             "-m", ram_size,
             "-vga", "std",
             "-display", "none",
