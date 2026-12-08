@@ -2012,7 +2012,7 @@ q4_flush_ring:
 
     lea rdi,[amd_m2_pkt_buf]
     mov dword [rdi+0*4], 0xC0004600
-    mov dword [rdi+1*4], (0x07 | (4 << 8))
+    mov dword [rdi+1*4], 0x80000407     ; CS_PARTIAL_FLUSH | OFFLOAD_ENABLE (hrx-loom)
     mov dword [rdi+2*4], 0xC0064900
     mov dword [rdi+3*4], 0x06600514
     mov dword [rdi+4*4], 0x40000000
@@ -2158,24 +2158,50 @@ q4_ka_alloc:
     pop rax
     ret
 
-; q4_dispatch_b(edi = kidx, edx = num_wg, ecx = block_x, r8d = barrier)
-q4_dispatch_b:
-    push rbx
-    push rbp
-    lea rbx,[amd_m2_pkt_buf]
-    xor ebp,ebp
-
 %macro Q4_DW 1
     mov dword [rbx + rbp*4], %1
     inc ebp
 %endmacro
 
-    test r8d,r8d
-    jz .no_bar
-    cmp dword [q4_queued_disps],0
-    je .emit_acq_first
-    Q4_DW 0xC0004600
-    Q4_DW (0x07 | (4 << 8))             ; CS_PARTIAL_FLUSH
+; q4_init_sh_state() - Emit invariant SH regs once + initial I$/L2/V$/K$ acquire
+q4_init_sh_state:
+    push rbx
+    push rbp
+    mov dword [q4_last_kid], -1
+    mov dword [q4_last_block_x], 0
+    lea rbx,[amd_m2_pkt_buf]
+    xor ebp,ebp
+
+    Q4_DW 0xC0017602
+    Q4_DW SH_COMPUTE_PGM_RSRC3
+    Q4_DW 0x00000010
+
+    Q4_DW 0xC0017602
+    Q4_DW SH_COMPUTE_TMPRING_SIZE
+    Q4_DW 0
+
+    Q4_DW 0xC0037602
+    Q4_DW SH_COMPUTE_RESTART_X
+    Q4_DW 0
+    Q4_DW 0
+    Q4_DW 0
+
+    Q4_DW 0xC0017602
+    Q4_DW SH_COMPUTE_RESOURCE_LIMITS
+    Q4_DW 0
+
+    Q4_DW 0xC0087602
+    Q4_DW SH_COMPUTE_START_X
+    Q4_DW 0
+    Q4_DW 0
+    Q4_DW 0
+    Q4_DW 0
+    Q4_DW 1
+    Q4_DW 1
+    Q4_DW 0
+    Q4_DW 0
+
+    ; One-time I$ + L2 + V$ + K$ invalidate after kernel upload to VRAM
     Q4_DW 0xC0065800
     Q4_DW 0
     Q4_DW 0xFFFFFFFF
@@ -2183,7 +2209,36 @@ q4_dispatch_b:
     Q4_DW 0
     Q4_DW 0
     Q4_DW 10
-    Q4_DW 0x00000380                    ; GL1_INV|GLV_INV|GLK_INV (keep L2 & I$ hot!)
+    Q4_DW 0x0001C1C1
+
+    mov rsi,rbx
+    mov ecx,ebp
+    call amd_m2_ring_append
+    pop rbp
+    pop rbx
+    ret
+
+; q4_dispatch_b(edi = kidx, edx = num_wg, ecx = block_x, r8d = barrier)
+q4_dispatch_b:
+    push rbx
+    push rbp
+    lea rbx,[amd_m2_pkt_buf]
+    xor ebp,ebp
+
+    cmp dword [q4_queued_disps],0
+    je .emit_acq_first
+    test r8d,r8d
+    jz .no_bar
+    Q4_DW 0xC0004600
+    Q4_DW 0x80000407                    ; CS_PARTIAL_FLUSH | OFFLOAD_ENABLE (hrx-loom)
+    Q4_DW 0xC0065800
+    Q4_DW 0
+    Q4_DW 0xFFFFFFFF
+    Q4_DW 0x00FFFFFF
+    Q4_DW 0
+    Q4_DW 0
+    Q4_DW 10
+    Q4_DW 0x000101C0                    ; SEQ_FORWARD|GLV_INV|GLK_INV|LOWER_WB (hrx-loom GFX12.0)
     jmp .no_bar
 .emit_acq_first:
     Q4_DW 0xC0065800
@@ -2193,8 +2248,11 @@ q4_dispatch_b:
     Q4_DW 0
     Q4_DW 0
     Q4_DW 10
-    Q4_DW 0x00004381                    ; GL2_INV|GL1_INV|GLV_INV|GLK_INV|GLI_INV (CPU BAR0->GPU L2 coherency!)
+    Q4_DW 0x0001C1C0                    ; SEQ_FORWARD|GL2_WB|GL2_INV|GLV_INV|GLK_INV|LOWER_WB
 .no_bar:
+    cmp edi,[q4_last_kid]
+    je .same_kid
+    mov [q4_last_kid],edi
     mov eax,edi
     shl rax,4
     lea r10,[q4_k_meta]
@@ -2203,9 +2261,8 @@ q4_dispatch_b:
     add rax,[q4_arena_va]               ; code_va
     mov r8d,[r10+4]                     ; rsrc1
     mov r9d,[r10+8]                     ; rsrc2
-    mov rsi,[q4_cur_ka_va]              ; kernarg_va
 
-    Q4_DW 0xC0027600
+    Q4_DW 0xC0027602
     Q4_DW SH_COMPUTE_PGM_LO
     shr rax,8
     mov [rbx + rbp*4], eax
@@ -2214,28 +2271,15 @@ q4_dispatch_b:
     mov [rbx + rbp*4], eax
     inc ebp
 
-    Q4_DW 0xC0027600
+    Q4_DW 0xC0027602
     Q4_DW SH_COMPUTE_PGM_RSRC1
     mov [rbx + rbp*4], r8d
     inc ebp
     mov [rbx + rbp*4], r9d
     inc ebp
-
-    Q4_DW 0xC0017600
-    Q4_DW SH_COMPUTE_PGM_RSRC3
-    Q4_DW 0x00000010
-
-    Q4_DW 0xC0017600
-    Q4_DW SH_COMPUTE_TMPRING_SIZE
-    Q4_DW 0
-
-    Q4_DW 0xC0037600
-    Q4_DW SH_COMPUTE_RESTART_X
-    Q4_DW 0
-    Q4_DW 0
-    Q4_DW 0
-
-    Q4_DW 0xC0027600
+.same_kid:
+    mov rsi,[q4_cur_ka_va]              ; kernarg_va
+    Q4_DW 0xC0027602
     Q4_DW SH_COMPUTE_USER_DATA_0
     mov [rbx + rbp*4], esi
     inc ebp
@@ -2244,28 +2288,20 @@ q4_dispatch_b:
     mov [rbx + rbp*4], eax
     inc ebp
 
-    Q4_DW 0xC0017600
-    Q4_DW SH_COMPUTE_RESOURCE_LIMITS
-    Q4_DW 0
-
-    Q4_DW 0xC0087600
-    Q4_DW SH_COMPUTE_START_X
-    Q4_DW 0
-    Q4_DW 0
-    Q4_DW 0
+    cmp ecx,[q4_last_block_x]
+    je .same_bx
+    mov [q4_last_block_x],ecx
+    Q4_DW 0xC0017602
+    Q4_DW SH_COMPUTE_NUM_THREAD_X
     mov [rbx + rbp*4], ecx
     inc ebp
-    Q4_DW 1
-    Q4_DW 1
-    Q4_DW 0
-    Q4_DW 0
-
-    Q4_DW 0xC0031500
+.same_bx:
+    Q4_DW 0xC0031502
     mov [rbx + rbp*4], edx
     inc ebp
     Q4_DW 1
     Q4_DW 1
-    Q4_DW 0x00008045
+    Q4_DW 0x00008005                    ; Wave32, no ORDERED_APPEND_EN (hrx-loom)
 
     mov rsi,rbx
     mov ecx,ebp
@@ -3842,7 +3878,7 @@ df_enq_gemv_b8:
     mov r8d,r10d
     jmp q4_dispatch_b
 
-; df_absorb_n(edi = pos0, esi = n_toks in 1..8)
+; df_absorb_n(edi = pos0, esi = n_toks in 1..8, edx = do_sync)
 df_absorb_n:
     push rbx
     push rbp
@@ -3850,6 +3886,7 @@ df_absorb_n:
     push r13
     push r14
     push r15
+    push rdx                            ; [rsp] = do_sync
 
     mov r12d,edi                        ; pos0
     mov r13d,esi                        ; n_toks (1..8)
@@ -3958,7 +3995,11 @@ df_absorb_n:
     cmp r15d,5
     jl .abs_lyr
 
+    pop rdx
+    test edx,edx
+    jz .no_sync
     call q4_flush_ring
+.no_sync:
 
     pop r15
     pop r14
@@ -3968,25 +4009,11 @@ df_absorb_n:
     pop rbx
     ret
 
-; df_draft_b8(edi = anchor_tok, esi = ring_end)
-; Writes df_blk_toks[0..7] = [anchor_tok, d0, d1, d2, d3, d4, d5, d6]!
-df_draft_b8:
+; df_stage_h(edi = anchor_tok)
+; Stages [anchor_tok, MASK x 7] embeddings into BAR0 WC DF_ST_H before absorb+draft!
+df_stage_h:
     push rbx
-    push rbp
-    push r12
-    push r13
-    push r14
-    push r15
-
-    mov r12d,edi                        ; anchor_tok
-    mov r13d,esi                        ; ring_end
-    mov [df_blk_toks+0],r12d
-    mov rbx,[df_state_va]
-    mov r14,[df_w_pa]
-    mov rbp,[df_weights_va]
-
-    ; 1. Stage [anchor_tok, MASK x 7] embeddings into BAR0 WC DF_ST_H
-    mov edi,r12d
+    mov [df_blk_toks+0],edi
     mov rsi,[df_state_cpu]
     add rsi,DF_ST_H
     call q4_embed_token
@@ -4009,6 +4036,26 @@ df_draft_b8:
 
     sfence
     call amd_hdp_flush
+    pop rbx
+    ret
+
+; df_draft_b8(edi = anchor_tok, esi = ring_end)
+; Assumes df_stage_h(anchor_tok) was already called (before optional fused df_absorb_n)!
+; Writes df_blk_toks[0..7] = [anchor_tok, d0, d1, d2, d3, d4, d5, d6]!
+df_draft_b8:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+
+    mov r12d,edi                        ; anchor_tok
+    mov r13d,esi                        ; ring_end
+    mov [df_blk_toks+0],r12d
+    mov rbx,[df_state_va]
+    mov r14,[df_w_pa]
+    mov rbp,[df_weights_va]
 
     ; ring_begin = max(0, ring_end - 2048)
     mov eax,r13d
@@ -4549,6 +4596,7 @@ q4_run_prompt:
     inc esi                             ; n_toks = (pos & 7) + 1
     mov edi,r14d
     sub edi,eax                         ; pos0 = pos - (pos & 7)
+    mov edx,1                           ; do_sync = 1 during prefill
     call df_absorb_n
 .pf_next:
     inc r14d
@@ -4568,6 +4616,7 @@ q4_run_prompt:
     mov [rsp+8],eax
 .no_tmr0:
 
+    mov dword [rsp+36],0                ; pending_abs_n = 0
     xor r12d,r12d                       ; decoded count
 .dec_lp:
     cmp r15d,Q4_EOS_ID
@@ -4586,11 +4635,29 @@ q4_run_prompt:
     cmp r12,[rsp+16]
     jae .dec_done
 
-    ; --- Phase A: DFlash2 B=8 Draft ---
+    ; --- Phase A: Fused (Stage H + Pending Absorb + DFlash2 B=8 Draft) in 1 PM4 Batch! ---
     mov eax,[rsp+8]
     call q4_pm_sample
     add [rsp+0],rcx
     mov [rsp+8],eax
+
+    mov edi,r15d
+    call df_stage_h
+
+    mov esi,[rsp+36]
+    test esi,esi
+    jz .no_pend_abs
+    mov edi,[rsp+32]
+    xor edx,edx                         ; do_sync = 0 (fused with df_draft_b8!)
+    call df_absorb_n
+    mov dword [rsp+36],0
+
+    mov eax,[rsp+8]
+    call q4_pm_sample
+    add [rsp+0],rcx
+    add [df_ticks_absorb],rcx
+    mov [rsp+8],eax
+.no_pend_abs:
 
     mov edi,r15d
     mov esi,r14d
@@ -4680,23 +4747,10 @@ q4_run_prompt:
     jmp .emit_lp
 .emit_done:
 
-    ; --- Phase C: Absorb n_acc = ebx + 1 accepted taps into DFlash2 KV ring ---
-    mov eax,[rsp+8]
-    call q4_pm_sample
-    add [rsp+0],rcx
-    mov [rsp+8],eax
-
-    push rbx
-    mov edi,r14d
-    lea esi,[ebx+1]
-    call df_absorb_n
-    pop rbx
-
-    mov eax,[rsp+8]
-    call q4_pm_sample
-    add [rsp+0],rcx
-    add [df_ticks_absorb],rcx
-    mov [rsp+8],eax
+    ; --- Phase C: Defer absorb of n_acc = ebx + 1 accepted taps to fuse with next draft! ---
+    mov [rsp+32],r14d                   ; pending_abs_pos0
+    lea eax,[ebx+1]
+    mov [rsp+36],eax                    ; pending_abs_n
 
     lea r14d,[r14d+ebx+1]
     mov [df_ring_end],r14d
@@ -4914,6 +4968,7 @@ amd_qwen4_run:
 
     sfence
     call amd_hdp_flush
+    call q4_init_sh_state
 
     call q4_init_models
     call q4_tok_init

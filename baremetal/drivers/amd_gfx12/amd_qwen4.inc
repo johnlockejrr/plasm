@@ -1997,7 +1997,7 @@ q4_flush_ring:
 
     lea rdi,[amd_m2_pkt_buf]
     mov dword [rdi+0*4], 0xC0004600
-    mov dword [rdi+1*4], (0x07 | (4 << 8))
+    mov dword [rdi+1*4], 0x80000407     ; CS_PARTIAL_FLUSH | OFFLOAD_ENABLE (hrx-loom)
     mov dword [rdi+2*4], 0xC0064900
     mov dword [rdi+3*4], 0x06600514
     mov dword [rdi+4*4], 0x40000000
@@ -2070,28 +2070,50 @@ q4_ka_alloc:
     pop rax
     ret
 
-; q4_dispatch_b(edi = kidx, edx = num_wg, ecx = block_x, r8d = barrier)
-; Appends optional (CS_PARTIAL_FLUSH + ACQUIRE_MEM 0x381) + SET_SH_REG + DISPATCH_DIRECT
-; Preserves rbx, r12..r15
-q4_dispatch_b:
-    push rbx
-    push rbp
-    lea rbx,[amd_m2_pkt_buf]
-    xor ebp,ebp
-
 %macro Q4_DW 1
     mov dword [rbx + rbp*4], %1
     inc ebp
 %endmacro
 
-    ; Barrier=1: serialize against prior waves + invalidate GFX12 L1/L0 caches
-    test r8d,r8d
-    jz .no_bar
-    cmp dword [q4_queued_disps],0
-    je .emit_acq
-    Q4_DW 0xC0004600
-    Q4_DW (0x07 | (4 << 8))             ; CS_PARTIAL_FLUSH
-.emit_acq:
+; q4_init_sh_state() - Emit invariant SH regs once + initial I$/L2/V$/K$ acquire
+q4_init_sh_state:
+    push rbx
+    push rbp
+    mov dword [q4_last_kid], -1
+    mov dword [q4_last_block_x], 0
+    lea rbx,[amd_m2_pkt_buf]
+    xor ebp,ebp
+
+    Q4_DW 0xC0017602
+    Q4_DW SH_COMPUTE_PGM_RSRC3
+    Q4_DW 0x00000010
+
+    Q4_DW 0xC0017602
+    Q4_DW SH_COMPUTE_TMPRING_SIZE
+    Q4_DW 0
+
+    Q4_DW 0xC0037602
+    Q4_DW SH_COMPUTE_RESTART_X
+    Q4_DW 0
+    Q4_DW 0
+    Q4_DW 0
+
+    Q4_DW 0xC0017602
+    Q4_DW SH_COMPUTE_RESOURCE_LIMITS
+    Q4_DW 0
+
+    Q4_DW 0xC0087602
+    Q4_DW SH_COMPUTE_START_X
+    Q4_DW 0
+    Q4_DW 0
+    Q4_DW 0
+    Q4_DW 0
+    Q4_DW 1
+    Q4_DW 1
+    Q4_DW 0
+    Q4_DW 0
+
+    ; One-time I$ + L2 + V$ + K$ invalidate after kernel upload to VRAM
     Q4_DW 0xC0065800
     Q4_DW 0
     Q4_DW 0xFFFFFFFF
@@ -2099,9 +2121,52 @@ q4_dispatch_b:
     Q4_DW 0
     Q4_DW 0
     Q4_DW 10
-    Q4_DW 0x00000380                    ; GL1_INV|GLV_INV|GLK_INV (A3: keep I$ hot!)
+    Q4_DW 0x0001C1C1
+
+    mov rsi,rbx
+    mov ecx,ebp
+    call amd_m2_ring_append
+    pop rbp
+    pop rbx
+    ret
+
+; q4_dispatch_b(edi = kidx, edx = num_wg, ecx = block_x, r8d = barrier)
+; Lean hrx-loom PM4 dispatch with SH register state caching (15-30 DW vs 46 DW)!
+; Preserves rbx, r12..r15
+q4_dispatch_b:
+    push rbx
+    push rbp
+    lea rbx,[amd_m2_pkt_buf]
+    xor ebp,ebp
+
+    cmp dword [q4_queued_disps],0
+    je .emit_acq_first
+    test r8d,r8d
+    jz .no_bar
+    Q4_DW 0xC0004600
+    Q4_DW 0x80000407                    ; CS_PARTIAL_FLUSH | OFFLOAD_ENABLE (hrx-loom)
+    Q4_DW 0xC0065800
+    Q4_DW 0
+    Q4_DW 0xFFFFFFFF
+    Q4_DW 0x00FFFFFF
+    Q4_DW 0
+    Q4_DW 0
+    Q4_DW 10
+    Q4_DW 0x000101C0                    ; SEQ_FORWARD|GLV_INV|GLK_INV|LOWER_WB (hrx-loom GFX12.0)
+    jmp .no_bar
+.emit_acq_first:
+    Q4_DW 0xC0065800
+    Q4_DW 0
+    Q4_DW 0xFFFFFFFF
+    Q4_DW 0x00FFFFFF
+    Q4_DW 0
+    Q4_DW 0
+    Q4_DW 10
+    Q4_DW 0x0001C1C0                    ; SEQ_FORWARD|GL2_WB|GL2_INV|GLV_INV|GLK_INV|LOWER_WB
 .no_bar:
-    ; Lookup kernel metadata (slot_off, rsrc1, rsrc2)
+    cmp edi,[q4_last_kid]
+    je .same_kid
+    mov [q4_last_kid],edi
     mov eax,edi
     shl rax,4
     lea r10,[q4_k_meta]
@@ -2110,10 +2175,8 @@ q4_dispatch_b:
     add rax,[q4_arena_va]               ; code_va
     mov r8d,[r10+4]                     ; rsrc1
     mov r9d,[r10+8]                     ; rsrc2
-    mov rsi,[q4_cur_ka_va]              ; kernarg_va
 
-    ; COMPUTE_PGM_LO/HI = code_va >> 8
-    Q4_DW 0xC0027600
+    Q4_DW 0xC0027602
     Q4_DW SH_COMPUTE_PGM_LO
     shr rax,8
     mov [rbx + rbp*4], eax
@@ -2122,33 +2185,15 @@ q4_dispatch_b:
     mov [rbx + rbp*4], eax
     inc ebp
 
-    ; COMPUTE_PGM_RSRC1/RSRC2
-    Q4_DW 0xC0027600
+    Q4_DW 0xC0027602
     Q4_DW SH_COMPUTE_PGM_RSRC1
     mov [rbx + rbp*4], r8d
     inc ebp
     mov [rbx + rbp*4], r9d
     inc ebp
-
-    ; COMPUTE_PGM_RSRC3 = 0x10
-    Q4_DW 0xC0017600
-    Q4_DW SH_COMPUTE_PGM_RSRC3
-    Q4_DW 0x00000010
-
-    ; COMPUTE_TMPRING_SIZE = 0
-    Q4_DW 0xC0017600
-    Q4_DW SH_COMPUTE_TMPRING_SIZE
-    Q4_DW 0
-
-    ; COMPUTE_RESTART_X/Y/Z = 0
-    Q4_DW 0xC0037600
-    Q4_DW SH_COMPUTE_RESTART_X
-    Q4_DW 0
-    Q4_DW 0
-    Q4_DW 0
-
-    ; COMPUTE_USER_DATA_0/1 = kernarg_va
-    Q4_DW 0xC0027600
+.same_kid:
+    mov rsi,[q4_cur_ka_va]              ; kernarg_va
+    Q4_DW 0xC0027602
     Q4_DW SH_COMPUTE_USER_DATA_0
     mov [rbx + rbp*4], esi
     inc ebp
@@ -2157,31 +2202,20 @@ q4_dispatch_b:
     mov [rbx + rbp*4], eax
     inc ebp
 
-    ; COMPUTE_RESOURCE_LIMITS = 0
-    Q4_DW 0xC0017600
-    Q4_DW SH_COMPUTE_RESOURCE_LIMITS
-    Q4_DW 0
-
-    ; COMPUTE_START_X..NUM_THREAD = 0,0,0, block_x,1,1, 0,0
-    Q4_DW 0xC0087600
-    Q4_DW SH_COMPUTE_START_X
-    Q4_DW 0
-    Q4_DW 0
-    Q4_DW 0
+    cmp ecx,[q4_last_block_x]
+    je .same_bx
+    mov [q4_last_block_x],ecx
+    Q4_DW 0xC0017602
+    Q4_DW SH_COMPUTE_NUM_THREAD_X
     mov [rbx + rbp*4], ecx
     inc ebp
-    Q4_DW 1
-    Q4_DW 1
-    Q4_DW 0
-    Q4_DW 0
-
-    ; DISPATCH_DIRECT(num_wg, 1, 1, initiator=0x8045 Wave32)
-    Q4_DW 0xC0031500
+.same_bx:
+    Q4_DW 0xC0031502
     mov [rbx + rbp*4], edx
     inc ebp
     Q4_DW 1
     Q4_DW 1
-    Q4_DW 0x00008045
+    Q4_DW 0x00008005                    ; Wave32, no ORDERED_APPEND_EN (hrx-loom)
 
     mov rsi,rbx
     mov ecx,ebp
@@ -4700,6 +4734,7 @@ amd_qwen4_run:
 
     sfence
     call amd_hdp_flush
+    call q4_init_sh_state
 
     ; Parse GGUF shards, upload 21.7 GiB weights, build Q4_0 draft head + BF16 routers
     call q4_init_models

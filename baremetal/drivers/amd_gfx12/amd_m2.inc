@@ -114,6 +114,7 @@
 
 ; PM4 SH_REG offsets relative to PACKET3_SET_SH_REG_START (0x2C00, GC base0 = 0x1260)
 %define SH_COMPUTE_START_X          0x0204
+%define SH_COMPUTE_NUM_THREAD_X     0x0207
 %define SH_COMPUTE_PGM_LO           0x020C
 %define SH_COMPUTE_PGM_RSRC1        0x0212
 %define SH_COMPUTE_RESOURCE_LIMITS  0x0215

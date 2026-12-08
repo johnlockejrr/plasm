@@ -197,6 +197,8 @@ q4_cur_ka_va:       resq 1
 q4_ka_idx:          resq 1
 q4_cur_slot:        resd 1
 q4_queued_disps:    resd 1
+q4_last_kid:        resd 1
+q4_last_block_x:    resd 1
 q4_gdn_cur:         resq 1
 q4_conv_cur:        resq 1
 q4_ple_cur:         resq 1
@@ -277,6 +279,8 @@ q4_cur_ka_va:       resq 1
 q4_ka_idx:          resq 1
 q4_cur_slot:        resd 1
 q4_queued_disps:    resd 1
+q4_last_kid:        resd 1
+q4_last_block_x:    resd 1
 q4_conv_cur:        resd 1
 q4_gdn_cur:         resd 1
 q4_ple_cur:         resd 1
