@@ -1,12 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 570" width="960" height="570" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 710" width="1120" height="710" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
   <defs>
     <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#0b1020"/>
       <stop offset="100%" stop-color="#111827"/>
-    </linearGradient>
-    <linearGradient id="barBmDf" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#8b5cf6"/>
-      <stop offset="100%" stop-color="#ec4899"/>
     </linearGradient>
     <linearGradient id="bar1" x1="0%" y1="0%" x2="100%" y2="0%">
       <stop offset="0%" stop-color="#10b981"/>
@@ -16,75 +12,120 @@
       <stop offset="0%" stop-color="#0ea5e9"/>
       <stop offset="100%" stop-color="#38bdf8"/>
     </linearGradient>
-    <linearGradient id="bar3" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#e11d48"/>
-      <stop offset="100%" stop-color="#fb7185"/>
+    <linearGradient id="barBmDf" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#8b5cf6"/>
+      <stop offset="100%" stop-color="#ec4899"/>
     </linearGradient>
-    <linearGradient id="bar4" x1="0%" y1="0%" x2="100%" y2="0%">
+    <linearGradient id="barFp4" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#a855f7"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+    <linearGradient id="barExl3" x1="0%" y1="0%" x2="100%" y2="0%">
       <stop offset="0%" stop-color="#d97706"/>
       <stop offset="100%" stop-color="#fbbf24"/>
     </linearGradient>
-    <linearGradient id="bar5" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#6366f1"/>
+    <linearGradient id="barBmMtp" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#e11d48"/>
+      <stop offset="100%" stop-color="#fb7185"/>
+    </linearGradient>
+    <linearGradient id="barKfdMtp" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#4f46e5"/>
       <stop offset="100%" stop-color="#818cf8"/>
     </linearGradient>
   </defs>
 
-  <rect width="960" height="570" rx="14" fill="url(#bg)"/>
-  <text x="32" y="42" fill="#f8fafc" font-size="20" font-weight="700">Plasm (pl.asm) — Qwen4-35B-A3B Decode Throughput on AMD R9700</text>
-  <text x="32" y="64" fill="#94a3b8" font-size="12">AMD Radeon AI PRO R9700 (Navi 48 · gfx1201 · 32 GiB GDDR6 · 613 GB/s) — Live Silicon tok/s</text>
+  <!-- Background -->
+  <rect width="1120" height="710" rx="14" fill="url(#bg)"/>
 
-  <!-- Grid lines (x=280 is 0, x=880 is 500 tok/s -> 1.20 px per tok/s) -->
-  <line x1="280" y1="90" x2="280" y2="495" stroke="#334155" stroke-width="1.5"/>
-  <line x1="400" y1="90" x2="400" y2="495" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
-  <line x1="520" y1="90" x2="520" y2="495" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
-  <line x1="640" y1="90" x2="640" y2="495" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
-  <line x1="760" y1="90" x2="760" y2="495" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
-  <line x1="880" y1="90" x2="880" y2="495" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <!-- Title -->
+  <text x="32" y="42" fill="#f8fafc" font-size="21" font-weight="700">Plasm (pl.asm) — Qwen4-35B-A3B Decode Throughput &amp; Quantization Matrix</text>
+  <text x="32" y="65" fill="#94a3b8" font-size="12">AMD Radeon AI PRO R9700 (Navi 48 · gfx1201 · 32 GiB GDDR6 · 613 GB/s) + Threadripper PRO 9995WX (384 MiB L3) · Live Silicon tok/s</text>
+
+  <!-- Chart Grid: x=350 is 0 tok/s, x=1030 is 400 tok/s => 680 px = 400 tok/s => 1.70 px per tok/s -->
+  <line x1="350" y1="90" x2="350" y2="540" stroke="#334155" stroke-width="1.5"/>
+  <line x1="520" y1="90" x2="520" y2="540" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <line x1="690" y1="90" x2="690" y2="540" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <line x1="860" y1="90" x2="860" y2="540" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <line x1="1030" y1="90" x2="1030" y2="540" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+
+  <!-- Reference vertical lines: hrx-loom peak 191.0 (x=350+324.7=674.7), tensorfold RC3H 335.7 (x=350+570.7=920.7) -->
+  <line x1="674.7" y1="90" x2="674.7" y2="540" stroke="#f59e0b" stroke-width="1.2" stroke-dasharray="5,4" opacity="0.75"/>
+  <text x="670" y="102" fill="#fbbf24" font-size="10" font-weight="600" text-anchor="end">hrx-loom v0.3.0 peak (191.0)</text>
+
+  <line x1="920.7" y1="90" x2="920.7" y2="540" stroke="#f43f5e" stroke-width="1.2" stroke-dasharray="5,4" opacity="0.8"/>
+  <text x="916" y="102" fill="#fb7185" font-size="10" font-weight="600" text-anchor="end">tensorfold RC3H code (335.7)</text>
 
   <!-- X-axis labels -->
-  <text x="280" y="518" fill="#94a3b8" font-size="11" text-anchor="middle">0</text>
-  <text x="400" y="518" fill="#94a3b8" font-size="11" text-anchor="middle">100</text>
-  <text x="520" y="518" fill="#94a3b8" font-size="11" text-anchor="middle">200</text>
-  <text x="640" y="518" fill="#94a3b8" font-size="11" text-anchor="middle">300</text>
-  <text x="760" y="518" fill="#94a3b8" font-size="11" text-anchor="middle">400</text>
-  <text x="880" y="518" fill="#94a3b8" font-size="11" text-anchor="middle">500 tok/s</text>
+  <g fill="#94a3b8" font-size="11" text-anchor="middle">
+    <text x="350" y="560">0</text>
+    <text x="520" y="560">100</text>
+    <text x="690" y="560">200</text>
+    <text x="860" y="560">300</text>
+    <text x="1030" y="560">400 tok/s</text>
+  </g>
 
-  <!-- Row 1: DFlash2 CPU Drafter (367.81 tok/s -> 441.4 px) -->
-  <text x="266" y="122" fill="#f8fafc" font-size="13" font-weight="700" text-anchor="end">DFlash2 (CPU Drafter)</text>
-  <text x="266" y="138" fill="#94a3b8" font-size="10" text-anchor="end">Linux /dev/kfd + 9995WX L3 VNNI</text>
-  <rect x="280" y="104" width="441" height="36" rx="6" fill="url(#bar1)"/>
-  <text x="731" y="127" fill="#6ee7b7" font-size="14" font-weight="700">367.81</text>
+  <!-- Row 1: Linux /dev/kfd + DFlash2 CPU Drafter (367.81 tok/s -> 625.3 px) -->
+  <text x="336" y="131" fill="#f8fafc" font-size="13" font-weight="700" text-anchor="end">Linux /dev/kfd · DFlash2 (CPU Draft)</text>
+  <text x="336" y="147" fill="#94a3b8" font-size="10" text-anchor="end">UD-Q4_K_M→Q4_0 / Q8_0 HC + Q8_0 9995WX L3 VNNI</text>
+  <rect x="350" y="114" width="625" height="36" rx="6" fill="url(#bar1)"/>
+  <text x="985" y="137" fill="#6ee7b7" font-size="14" font-weight="700">367.81</text>
 
-  <!-- Row 2: DFlash2 GPU Drafter (347.82 tok/s -> 417.4 px) -->
-  <text x="266" y="188" fill="#f8fafc" font-size="13" font-weight="700" text-anchor="end">DFlash2 (GPU Drafter)</text>
-  <text x="266" y="204" fill="#94a3b8" font-size="10" text-anchor="end">Linux /dev/kfd · Pure gfx1201 ELF</text>
-  <rect x="280" y="170" width="417" height="36" rx="6" fill="url(#bar2)"/>
-  <text x="707" y="193" fill="#7dd3fc" font-size="14" font-weight="700">347.82</text>
+  <!-- Row 2: Linux /dev/kfd + DFlash2 GPU Drafter (347.82 tok/s -> 591.3 px) -->
+  <text x="336" y="191" fill="#f8fafc" font-size="13" font-weight="700" text-anchor="end">Linux /dev/kfd · DFlash2 (GPU Draft)</text>
+  <text x="336" y="207" fill="#94a3b8" font-size="10" text-anchor="end">UD-Q4_K_M→Q4_0 / Q8_0 HC + Q8_0 gfx1201 ELF</text>
+  <rect x="350" y="174" width="591" height="36" rx="6" fill="url(#bar2)"/>
+  <text x="951" y="197" fill="#7dd3fc" font-size="14" font-weight="700">347.82</text>
 
-  <!-- Row 3: Bare-Metal UEFI + DFlash2 Live (315.57 tok/s -> 378.7 px) -->
-  <text x="266" y="254" fill="#f472b6" font-size="13" font-weight="700" text-anchor="end">Bare-Metal UEFI (DFlash2)</text>
-  <text x="266" y="270" fill="#94a3b8" font-size="10" text-anchor="end">Inline-Q8 MoE + Hybrid PL · Zero Linux</text>
-  <rect x="280" y="236" width="379" height="36" rx="6" fill="url(#barBmDf)"/>
-  <text x="669" y="259" fill="#f472b6" font-size="14" font-weight="700">315.57</text>
+  <!-- Row 3: Bare-Metal UEFI + DFlash2 Q8_0 (315.57 tok/s -> 536.5 px) -->
+  <text x="336" y="251" fill="#f472b6" font-size="13" font-weight="700" text-anchor="end">Bare-Metal UEFI · DFlash2 (Q8_0)</text>
+  <text x="336" y="267" fill="#94a3b8" font-size="10" text-anchor="end">UD-Q4_K_M→Q4_0 + 2-bit Head + Q8_0 · 13.2ms ver</text>
+  <rect x="350" y="234" width="537" height="36" rx="6" fill="url(#barBmDf)"/>
+  <text x="897" y="257" fill="#f472b6" font-size="14" font-weight="700">315.57</text>
 
-  <!-- Row 4: EXL3 QTIP 4-bit Trellis (266.11 tok/s -> 319.3 px) -->
-  <text x="266" y="320" fill="#f8fafc" font-size="13" font-weight="700" text-anchor="end">EXL3 4.36bpw (DFlash2)</text>
-  <text x="266" y="336" fill="#94a3b8" font-size="10" text-anchor="end">Split-K/U + 256-WG LM Head · /dev/kfd</text>
-  <rect x="280" y="302" width="319" height="36" rx="6" fill="url(#bar4)"/>
-  <text x="609" y="325" fill="#fcd34d" font-size="14" font-weight="700">266.11</text>
+  <!-- Row 4: Bare-Metal UEFI + DFlash2 FP4(g16) WMMA (276.94 tok/s -> 470.8 px) -->
+  <text x="336" y="311" fill="#e9d5ff" font-size="13" font-weight="700" text-anchor="end">Bare-Metal UEFI · DFlash2 (FP4 WMMA)</text>
+  <text x="336" y="327" fill="#94a3b8" font-size="10" text-anchor="end">UD-Q4_K_M→Q4_0 + 2-bit Head + FP4(g16)→FP8 WMMA</text>
+  <rect x="350" y="294" width="471" height="36" rx="6" fill="url(#barFp4)"/>
+  <text x="831" y="317" fill="#d8b4fe" font-size="14" font-weight="700">276.94</text>
 
-  <!-- Row 5: Bare-Metal UEFI MTP=3 (214.19 tok/s -> 257.0 px) -->
-  <text x="266" y="386" fill="#f8fafc" font-size="13" font-weight="700" text-anchor="end">Bare-Metal UEFI (MTP=3)</text>
-  <text x="266" y="402" fill="#94a3b8" font-size="10" text-anchor="end">BOOTX64_QWEN4.EFI · Zero Linux</text>
-  <rect x="280" y="368" width="257" height="36" rx="6" fill="url(#bar3)"/>
-  <text x="547" y="391" fill="#fda4af" font-size="14" font-weight="700">214.19</text>
+  <!-- Row 5: Linux /dev/kfd + EXL3 4.36bpw + DFlash2 (266.11 tok/s -> 452.4 px) -->
+  <text x="336" y="371" fill="#f8fafc" font-size="13" font-weight="700" text-anchor="end">Linux /dev/kfd · EXL3 4.36bpw + DF2</text>
+  <text x="336" y="387" fill="#94a3b8" font-size="10" text-anchor="end">EXL3 K=4/5 MoE, K=8 Dense + 2-bit Head + Q8_0 DF2</text>
+  <rect x="350" y="354" width="452" height="36" rx="6" fill="url(#barExl3)"/>
+  <text x="812" y="377" fill="#fcd34d" font-size="14" font-weight="700">266.11</text>
 
-  <!-- Row 6: Linux /dev/kfd MTP=3 (170.21 tok/s -> 204.3 px) -->
-  <text x="266" y="452" fill="#f8fafc" font-size="13" font-weight="700" text-anchor="end">Linux /dev/kfd (MTP=3)</text>
-  <text x="266" y="468" fill="#94a3b8" font-size="10" text-anchor="end">qwen4_kfd · Pure Zero-libc ELF</text>
-  <rect x="280" y="434" width="204" height="36" rx="6" fill="url(#bar5)"/>
-  <text x="494" y="457" fill="#a5b4fc" font-size="14" font-weight="700">170.21</text>
+  <!-- Row 6: Bare-Metal UEFI MTP=3 (214.19 tok/s -> 364.1 px) -->
+  <text x="336" y="431" fill="#f8fafc" font-size="13" font-weight="700" text-anchor="end">Bare-Metal UEFI · MTP=3 (No DF2)</text>
+  <text x="336" y="447" fill="#94a3b8" font-size="10" text-anchor="end">UD-Q4_K_M→Q4_0 / Q8_0 HC / Q5_K MTP · 11.7ms/step</text>
+  <rect x="350" y="414" width="364" height="36" rx="6" fill="url(#barBmMtp)"/>
+  <text x="724" y="437" fill="#fda4af" font-size="14" font-weight="700">214.19</text>
 
-  <text x="32" y="548" fill="#64748b" font-size="11">Plasm (Phase-Locked ASM) · Native x86-64 &amp; AMD RDNA4 (gfx1201) Wave32 ISA · All bars live measured on R9700 silicon</text>
+  <!-- Row 7: Linux /dev/kfd MTP=3 (170.21 tok/s -> 289.4 px) -->
+  <text x="336" y="491" fill="#f8fafc" font-size="13" font-weight="700" text-anchor="end">Linux /dev/kfd · MTP=3 (No DF2)</text>
+  <text x="336" y="507" fill="#94a3b8" font-size="10" text-anchor="end">UD-Q4_K_M→Q4_0 / Q8_0 HC / Q5_K MTP · Zero-libc</text>
+  <rect x="350" y="474" width="289" height="36" rx="6" fill="url(#barKfdMtp)"/>
+  <text x="649" y="497" fill="#a5b4fc" font-size="14" font-weight="700">170.21</text>
+
+  <!-- Quantization Breakdown Footer Cards -->
+  <g transform="translate(32, 582)">
+    <rect x="0" y="0" width="340" height="92" rx="8" fill="#141c2c" stroke="#1f2937"/>
+    <text x="14" y="22" fill="#34d399" font-size="12" font-weight="700">GGUF UD-Q4_K_M (Load-Time Repacked)</text>
+    <text x="14" y="41" fill="#cbd5e1" font-size="10.5">• Dense GDN/QSA &amp; LM Head: Q8_0 → Q4_0 (DP4A)</text>
+    <text x="14" y="58" fill="#cbd5e1" font-size="10.5">• MoE: Q4_K/Q5_K/IQ4_XS GU · Q5_K/Q6_K DN</text>
+    <text x="14" y="75" fill="#94a3b8" font-size="10.5">• HC: Q8_0 · PLE: IQ4_NL · Head: 135 MB 2-bit</text>
+
+    <rect x="358" y="0" width="340" height="92" rx="8" fill="#141c2c" stroke="#1f2937"/>
+    <text x="372" y="22" fill="#fbbf24" font-size="12" font-weight="700">EXL3 4.36bpw-v3 (QTIP Trellis)</text>
+    <text x="372" y="41" fill="#cbd5e1" font-size="10.5">• MoE: K=4 (32 mid L) &amp; K=5 (8 edge L) trellis</text>
+    <text x="372" y="58" fill="#cbd5e1" font-size="10.5">• Dense GDN/QSA &amp; LM Head: K=8 MUL1 + H_128</text>
+    <text x="372" y="75" fill="#94a3b8" font-size="10.5">• HC: F16→Q8_0 · 0.0206 KL / 95.91% top-1 BF16</text>
+
+    <rect x="716" y="0" width="340" height="92" rx="8" fill="#141c2c" stroke="#1f2937"/>
+    <text x="730" y="22" fill="#f472b6" font-size="12" font-weight="700">Speculative Drafters (B=8 / B=4)</text>
+    <text x="730" y="41" fill="#cbd5e1" font-size="10.5">• DFlash2 Q8_0: 272 MiB (0.9983 cos vs BF16)</text>
+    <text x="730" y="58" fill="#cbd5e1" font-size="10.5">• DFlash2 FP4(g16)→FP8 WMMA: 160 MiB (0.9956)</text>
+    <text x="730" y="75" fill="#94a3b8" font-size="10.5">• Hybrid 0.58µs Prompt-Lookup · Native Q5_K MTP</text>
+  </g>
+
+  <text x="32" y="694" fill="#64748b" font-size="10.5">Plasm (Phase-Locked ASM) · Pure x86-64 NASM &amp; Hand-Assembled AMD RDNA4 (gfx1201) · Zero ROCm / Zero libc on static &amp; UEFI targets</text>
 </svg>
