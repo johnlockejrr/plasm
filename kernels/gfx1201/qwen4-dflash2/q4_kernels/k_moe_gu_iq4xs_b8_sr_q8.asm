@@ -11,7 +11,7 @@ bits 64
 %include "../../../../toolchain/rdna4_gfx12.inc"
 %include "q8_1_inline.inc"
 
-RDNA4_KERNEL_DESC 256, 64, 0, 48, 1024, 0x80
+RDNA4_KERNEL_DESC 256, 64, 1024, 48, 0, 0x80
 times (256 - 64) db 0
 
 %macro IQ4_UNPACK4_TO 3             ; qs_v, is_hi (0 or 1), dst_v

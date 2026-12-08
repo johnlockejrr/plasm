@@ -16,7 +16,7 @@ bits 64
 %include "../../../../toolchain/rdna4_gfx12.inc"
 %include "q8_1_inline.inc"
 
-RDNA4_KERNEL_DESC 256, 64, 0, 48, 1024, 0x80
+RDNA4_KERNEL_DESC 256, 64, 1024, 48, 0, 0x80
 times (256 - 64) db 0
 
 ; Unpack Q4_K header (v20..v23) -> v20=d*sc0, v21=dmin*m0, v22=d*sc1, v23=dmin*m1

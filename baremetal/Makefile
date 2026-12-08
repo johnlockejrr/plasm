@@ -46,13 +46,14 @@ DF_Q4_KERNELS := \
 	k_gemv_f32_b8 k_gemv_bf16_b8 k_gemv_bf16_b8_fast \
 	k_conv4_silu_b8 k_delta128_b8_fast k_gqa_gate_fast \
 	k_hc_up_mix_b8 k_ple_conv_add_b8 k_shexp_gu_q4_0_b8 k_router_dedup_b8 \
-	k_moe_gu_q4k_b8_sr k_moe_gu_q5k_b8_sr k_moe_gu_iq4xs_b8_sr \
-	k_moe_dn_q5k_b8 k_moe_dn_q6k_b8 k_lmhead_q4_0_b8_r128
+	k_moe_gu_q4k_b8_sr_q8 k_moe_gu_q5k_b8_sr_q8 k_moe_gu_iq4xs_b8_sr_q8 \
+	k_moe_dn_q5k_b8_pipe k_moe_dn_q6k_b8_pipe k_lmhead_q4_0_b8_r128
 
 DF_KERNELS := \
 	k_df_quant_q8_1 k_df_swiglu k_df_rmsnorm k_df_dyn_conv \
 	k_df_qk_norm_rope k_df_causal_gqa k_df_gemv_q8_b8 \
-	k_df_lmhead_q4_0_b7_topk16_r128 k_df_topk16_s2_r128
+	k_df_lmhead_q4_0_b7_topk16_r128 k_df_topk16_s2_r128 \
+	k_df_wmma_fp4_b8 k_df_causal_gqa_splitkv k_df_gqa_reduce
 
 DF_EXL3_KERNELS := \
 	k_head_screen_2bit_b8 k_head_pick_top4x64 k_head_verify_rows_q4_0_b8
@@ -112,7 +113,7 @@ $(BUILD)/BOOTX64_QWEN4.EFI: $(EFI_SRCS) drivers/amd_gfx12/amd_qwen4.inc $(Q4_BIN
 	$(NASM) -Wall -Werror -w-unknown-warning -w-reloc-rel-dword -DQWEN4_ENGINE -f bin -o $@ efi/entry.asm
 	@echo "Built $@ ($$(stat -c%s $@) bytes)"
 
-$(BUILD)/BOOTX64_QWEN4_DFLASH2.EFI: $(EFI_SRCS) drivers/amd_gfx12/amd_qwen4_dflash2.inc $(DF_ALL_BINS) | $(BUILD)
+$(BUILD)/BOOTX64_QWEN4_DFLASH2.EFI: $(EFI_SRCS) drivers/amd_gfx12/amd_qwen4_dflash2.inc drivers/amd_gfx12/prompt_lookup.inc $(DF_ALL_BINS) | $(BUILD)
 	$(NASM) -Wall -Werror -w-unknown-warning -w-reloc-rel-dword -DQWEN4_DFLASH2 -f bin -o $@ efi/entry.asm
 	@echo "Built $@ ($$(stat -c%s $@) bytes)"
 

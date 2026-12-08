@@ -229,8 +229,9 @@ q4_tok_im_end:      resd 1
 q4_tok_think:       resd 1
 q4_tok_think_end:   resd 1
 df_ring_end:        resd 1
-                    resd 1
+df_quant_type:      resd 1
 df_steps:           resq 1
+df_pl_hits:         resq 1
 df_ticks_draft:     resq 1
 df_ticks_absorb:    resq 1
 df_ticks_verify:    resq 1

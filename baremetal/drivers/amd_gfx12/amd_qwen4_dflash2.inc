@@ -73,12 +73,12 @@
 %define Q4_VRAM_WEIGHTS_OFF     0x9C000000  ; ~21.70 GiB Shard 1 weights (end ~24.14 GiB < 26 GiB!)
 
 ; --- Offsets inside Q4_VRAM_ARENA_OFF (4 MiB) ---
-; Kernels 0..59 each get an 8 KiB slot at (kid * 0x2000) -> 0x00000..0x77FFF (480 KiB < 512 KiB)
-%define Q4_SLOT_HOST_EMB        0x080000    ; float[8 * 2048] (64 KiB)
-%define Q4_SLOT_HOST_PLE        0x090000    ; float[8 * 2048] (64 KiB)
-%define Q4_SLOT_HOST_ARGMAX     0x0A0000    ; u32[8]
-%define DF_SLOT_HOST_TOPK_VAL   0x0A1000    ; float[7 * 16] (448 B)
-%define DF_SLOT_HOST_TOPK_IDX   0x0A2000    ; u32[7 * 16]   (448 B)
+; Kernels 0..65 get 8 KiB slots (or 12 KiB for 3 MoE GU inline-Q8 kernels) -> 0x00000..0x87FFF (< 768 KiB)
+%define Q4_SLOT_HOST_EMB        0x0C0000    ; float[8 * 2048] (64 KiB)
+%define Q4_SLOT_HOST_PLE        0x0D0000    ; float[8 * 2048] (64 KiB)
+%define Q4_SLOT_HOST_ARGMAX     0x0E0000    ; u32[8]
+%define DF_SLOT_HOST_TOPK_VAL   0x0E1000    ; float[7 * 16] (448 B)
+%define DF_SLOT_HOST_TOPK_IDX   0x0E2000    ; u32[7 * 16]   (448 B)
 %define Q4_SLOT_KERNARG         0x100000    ; 2 MiB (16384 x 128B kernarg ring)
 
 ; --- Kernel Table Indices (0..59) ---
@@ -145,6 +145,9 @@
 %define Q4_KID_HEAD_SCREEN_2BIT     60
 %define Q4_KID_HEAD_PICK_TOP4X64    61
 %define Q4_KID_HEAD_VERIFY_Q4_0_B8  62
+%define DF_KID_WMMA_FP4_B8          63
+%define DF_KID_GQA_SPLITKV          64
+%define DF_KID_GQA_REDUCE           65
 
 ; --- Offsets inside Q4_VRAM_STATE_OFF (768 MiB, exact match to qwen4_consts.inc) ---
 %define Q4_ST_SLOT_STRIDE       0x04000000  ; 64 MiB per checkpoint slot (9 slots: 0..8)
@@ -226,6 +229,11 @@
 %define DF_ST_THN_Q8            0x1600000   ; 32 KiB
 %define DF_ST_TOPK_PVAL         0x1640000   ; 7 * 1940 * 16 * 4 = 849 KiB (< 1 MiB)
 %define DF_ST_TOPK_PIDX         0x1740000   ; 7 * 1940 * 16 * 4 = 849 KiB (< 1 MiB)
+%define DF_ST_XIN_F32           0x1840000   ; 64 KiB (FP32 dyn_conv out for FP4 WMMA)
+%define DF_ST_ATT_F32           0x1850000   ; 64 KiB (FP32 GQA out for FP4 WMMA)
+%define DF_ST_MLP_F32           0x1860000   ; 192 KiB (FP32 SwiGLU out for FP4 WMMA)
+%define DF_ST_GQA_PACC          0x1900000   ; 2 MiB (Split-KV partial_acc, up to 32 splits)
+%define DF_ST_GQA_PML           0x1B00000   ; 64 KiB (Split-KV partial_ml)
 
 ; --- Structs ---
 struc Q4Layer
@@ -963,8 +971,17 @@ q4_init_models:
 .up_done:
     call nl
 
-    ; 2b. Upload DFlash2 Q8_0 weights (272 MiB) -> BAR0 WC VRAM at DF_VRAM_WEIGHTS_OFF
+    ; 2b. Upload DFlash2 weights (FP4_G16 160 MiB or Q8_0 272 MiB) -> BAR0 WC VRAM
+    mov rax,[df_w_pa]
+    mov eax,[rax+0x0C]                  ; quant_type: 4 = FP4(g16) WMMA, 8 = Q8_0
+    mov [df_quant_type],eax
+    cmp eax,4
+    je .df_up_fp4
     say k_df_uploading
+    jmp .df_up_go
+.df_up_fp4:
+    say k_df_uploading_fp4
+.df_up_go:
     mov rdi,[df_weights_cpu]
     mov rsi,[df_w_pa]
     mov rcx,[df_w_size]
@@ -2816,7 +2833,7 @@ q4_run_moe_gu_b8_by_type:
 .q5k:   mov edi,Q4_KID_MOE_GU_Q5K_B8_SR
         jmp .go
 .iq4xs: mov edi,Q4_KID_MOE_GU_IQ4XS_B8_SR
-.go:    mov ecx,32
+.go:    mov ecx,256
         jmp q4_dispatch_b
 
 q4_run_moe_dn_b8_by_type:
@@ -4069,9 +4086,9 @@ q4_verify_b8_body:
     mov r10d,640
     call q4_run_gemv_q4_0_b8
 
-    ; Overlap k_moe_gu_b8_sr (barrier=0!) with ffn_down_shexp
+    ; Overlap k_moe_gu_b8_sr_q8 (inline Q8_1, barrier=0!) with ffn_down_shexp
     call q4_ka_alloc
-    lea rdx,[rbx+Q4_ACT_EXP_GATE]
+    lea rdx,[rbx+Q4_ACT_EXP_G_Q8]
     mov [r9+0x00],rdx
     mov rdx,[r15+Q4Layer.ffn_gate_exps]
     mov [r9+0x08],rdx
@@ -4089,15 +4106,9 @@ q4_verify_b8_body:
     mov edx,[r15+Q4Layer.stride_gate_exp]
     mov [r9+0x3C],edx
     mov eax,[r15+Q4Layer.t_gate_exps]
-    mov edx,(8 * Q4_N_EXPERT_USED * Q4_N_FF_EXP)
+    mov edx,(64 * 16)                   ; 1024 WGs x 256 threads (1024 B LDS)
     xor r8d,r8d
     call q4_run_moe_gu_b8_by_type
-
-    lea rdi,[rbx+Q4_ACT_EXP_G_Q8]
-    lea rsi,[rbx+Q4_ACT_EXP_GATE]
-    mov edx,(8 * Q4_N_EXPERT_USED * Q4_N_FF_EXP)
-    mov r9d,1
-    call q4_run_quant_q8_1
 
     call q4_ka_alloc
     lea rdx,[rbx+Q4_ACT_MOE_OUT]
@@ -4344,7 +4355,7 @@ q4_bake_verify_ibs:
     ret
 
 ; ============================================================================
-; 7. DFlash2 Engine: df_enq_gemv_b8, df_absorb_n, df_draft_b8
+; 7. DFlash2 Engine: df_enq_lin_b8 (FP4 WMMA / Q8_0 GEMV), df_absorb_n, df_draft_b8
 ; ============================================================================
 
 ; df_enq_gemv_b8(rdi=y, rsi=W, rdx=x_q8, ecx=M, r8d=K, r9d=barrier)
@@ -4369,6 +4380,37 @@ df_enq_gemv_b8:
     mov r8d,r10d
     jmp q4_dispatch_b
 
+; df_enq_wmma_fp4_b8(rdi=y_f32, rsi=W_fp4, rdx=x_f32, ecx=N, r8d=K, r9d=barrier)
+df_enq_wmma_fp4_b8:
+    mov r10d,r9d
+    call q4_ka_alloc
+    mov [r9+0x00],rdi
+    mov [r9+0x08],rsi
+    mov [r9+0x10],rdx
+    mov [r9+0x18],ecx
+    mov [r9+0x1C],r8d
+    mov dword [r9+0x20],8               ; B = 8
+    mov eax,ecx
+    shl eax,2
+    mov [r9+0x24],eax                   ; y_stride = N * 4
+    mov eax,r8d
+    shl eax,2
+    mov [r9+0x28],eax                   ; x_stride = K * 4
+    mov dword [r9+0x2C],0               ; flags = 0 (FP32-in)
+    mov edx,ecx
+    shr edx,6                           ; num_wg = N / 64
+    mov edi,DF_KID_WMMA_FP4_B8
+    mov ecx,128
+    mov r8d,r10d
+    jmp q4_dispatch_b
+
+; df_enq_lin_b8(rdi=y_f32, rsi=W, rdx=x_f32, r11=x_q8, ecx=N, r8d=K, r9d=barrier)
+df_enq_lin_b8:
+    cmp dword [df_quant_type],4
+    je df_enq_wmma_fp4_b8
+    mov rdx,r11
+    jmp df_enq_gemv_b8
+
 ; df_absorb_n(edi = pos0, esi = n_toks in 1..8, edx = do_sync)
 df_absorb_n:
     push rbx
@@ -4383,9 +4425,11 @@ df_absorb_n:
     mov r13d,esi                        ; n_toks (1..8)
     mov rbx,[df_state_va]
     mov r14,[df_w_pa]                   ; host WB RAM ptr for header/layer table
-    mov rbp,[df_weights_va]             ; GPU VA base of dflash2_q8_0.bin
+    mov rbp,[df_weights_va]             ; GPU VA base of dflash2 weights
 
-    ; 0. Quantize n_toks * 10240 floats -> DF_ST_TAPS_Q8
+    ; 0. Quantize n_toks * 10240 floats -> DF_ST_TAPS_Q8 (only for Q8_0 weights; FP4 reads FP32 directly!)
+    cmp dword [df_quant_type],4
+    je .abs_skip_q8
     call q4_ka_alloc
     lea rdx,[rbx+DF_ST_TAPS_Q8]
     mov [r9+0x00],rdx
@@ -4400,18 +4444,20 @@ df_absorb_n:
     mov ecx,32
     mov r8d,1
     call q4_dispatch_b
+.abs_skip_q8:
 
     ; 1. th = taps @ fc^T ([8, 10240] -> [8, 2048])
     lea rdi,[rbx+DF_ST_TH]
     mov rsi,[r14+0x40]
     add rsi,rbp
-    lea rdx,[rbx+DF_ST_TAPS_Q8]
+    lea rdx,[rbx+DF_ST_TAPS_CTX]
+    lea r11,[rbx+DF_ST_TAPS_Q8]
     mov ecx,2048
     mov r8d,10240
     mov r9d,1
-    call df_enq_gemv_b8
+    call df_enq_lin_b8
 
-    ; 2. thn = rmsnorm(th, hidden_norm) + fused Q8_1 -> DF_ST_THN_Q8
+    ; 2. thn = rmsnorm(th, hidden_norm) (+ optional Q8_1 for Q8_0 mode)
     call q4_ka_alloc
     lea rax,[rbx+DF_ST_THN]
     mov [r9+0x00],rax
@@ -4420,7 +4466,11 @@ df_absorb_n:
     mov rax,[r14+0x48]
     add rax,rbp
     mov [r9+0x10],rax
+    xor eax,eax
+    cmp dword [df_quant_type],4
+    je .abs_no_thn_q8
     lea rax,[rbx+DF_ST_THN_Q8]
+.abs_no_thn_q8:
     mov [r9+0x18],rax
     mov dword [r9+0x20],8
     mov dword [r9+0x24],Q4_RMS_EPS_F32
@@ -4436,21 +4486,23 @@ df_absorb_n:
     lea rdi,[rbx+DF_ST_K]
     mov rsi,[rax+0x20]
     add rsi,rbp
-    lea rdx,[rbx+DF_ST_THN_Q8]
+    lea rdx,[rbx+DF_ST_THN]
+    lea r11,[rbx+DF_ST_THN_Q8]
     mov ecx,256
     mov r8d,2048
     mov r9d,1
-    call df_enq_gemv_b8
+    call df_enq_lin_b8
 
     mov rax,[rsp]
     lea rdi,[rbx+DF_ST_V]
     mov rsi,[rax+0x28]
     add rsi,rbp
-    lea rdx,[rbx+DF_ST_THN_Q8]
+    lea rdx,[rbx+DF_ST_THN]
+    lea r11,[rbx+DF_ST_THN_Q8]
     mov ecx,256
     mov r8d,2048
     xor r9d,r9d
-    call df_enq_gemv_b8
+    call df_enq_lin_b8
 
     pop rax
     call q4_ka_alloc
@@ -4563,7 +4615,7 @@ df_draft_b8:
     add rax,r14                         ; host RAM ptr to LayerTable[r15]
     push rax                            ; [rsp] = LayerTable[i], [rsp+8] = ring_begin
 
-    ; 2.1 rmsnorm(h, input_norm) + Q8_1
+    ; 2.1 rmsnorm(h, input_norm) (+ optional Q8_1)
     call q4_ka_alloc
     lea rdx,[rbx+DF_ST_X]
     mov [r9+0x00],rdx
@@ -4572,7 +4624,11 @@ df_draft_b8:
     mov rdx,[rax+0x00]
     add rdx,rbp
     mov [r9+0x10],rdx
+    xor edx,edx
+    cmp dword [df_quant_type],4
+    je .df_no_xq8_1
     lea rdx,[rbx+DF_ST_X_Q8]
+.df_no_xq8_1:
     mov [r9+0x18],rdx
     mov dword [r9+0x20],8
     mov dword [r9+0x24],Q4_RMS_EPS_F32
@@ -4583,16 +4639,27 @@ df_draft_b8:
     lea rdi,[rbx+DF_ST_DYN]
     mov rsi,[rax+0x10]
     add rsi,rbp
-    lea rdx,[rbx+DF_ST_X_Q8]
+    lea rdx,[rbx+DF_ST_X]
+    lea r11,[rbx+DF_ST_X_Q8]
     mov ecx,512
     mov r8d,2048
     mov r9d,1
-    call df_enq_gemv_b8
+    call df_enq_lin_b8
 
-    ; 2.3 xin_q8 = dyn_conv(x, dyn_a, attn_conv_base, side=0)
+    ; 2.3 xin = dyn_conv(x, dyn_a, attn_conv_base, side=0) -> FP32 (FP4) or Q8_1 (Q8_0)
     mov rax,[rsp]
     call q4_ka_alloc
+    cmp dword [df_quant_type],4
+    je .df_dc1_fp4
     mov qword [r9+0x00],0
+    lea rdx,[rbx+DF_ST_XIN_Q8]
+    mov [r9+0x28],rdx
+    jmp .df_dc1_go
+.df_dc1_fp4:
+    lea rdx,[rbx+DF_ST_XIN_F32]
+    mov [r9+0x00],rdx
+    mov qword [r9+0x28],0
+.df_dc1_go:
     lea rdx,[rbx+DF_ST_X]
     mov [r9+0x08],rdx
     lea rdx,[rbx+DF_ST_DYN]
@@ -4601,8 +4668,6 @@ df_draft_b8:
     add rdx,rbp
     mov [r9+0x18],rdx
     mov qword [r9+0x20],0
-    lea rdx,[rbx+DF_ST_XIN_Q8]
-    mov [r9+0x28],rdx
     mov dword [r9+0x30],0
     mov dword [r9+0x34],8
     Q4_ENQ DF_KID_DYN_CONV, 64, 256, 1
@@ -4612,31 +4677,34 @@ df_draft_b8:
     lea rdi,[rbx+DF_ST_Q]
     mov rsi,[rax+0x18]
     add rsi,rbp
-    lea rdx,[rbx+DF_ST_XIN_Q8]
+    lea rdx,[rbx+DF_ST_XIN_F32]
+    lea r11,[rbx+DF_ST_XIN_Q8]
     mov ecx,2048
     mov r8d,2048
     mov r9d,1
-    call df_enq_gemv_b8
+    call df_enq_lin_b8
 
     mov rax,[rsp]
     lea rdi,[rbx+DF_ST_K]
     mov rsi,[rax+0x20]
     add rsi,rbp
-    lea rdx,[rbx+DF_ST_XIN_Q8]
+    lea rdx,[rbx+DF_ST_XIN_F32]
+    lea r11,[rbx+DF_ST_XIN_Q8]
     mov ecx,256
     mov r8d,2048
     xor r9d,r9d
-    call df_enq_gemv_b8
+    call df_enq_lin_b8
 
     mov rax,[rsp]
     lea rdi,[rbx+DF_ST_V]
     mov rsi,[rax+0x28]
     add rsi,rbp
-    lea rdx,[rbx+DF_ST_XIN_Q8]
+    lea rdx,[rbx+DF_ST_XIN_F32]
+    lea r11,[rbx+DF_ST_XIN_Q8]
     mov ecx,256
     mov r8d,2048
     xor r9d,r9d
-    call df_enq_gemv_b8
+    call df_enq_lin_b8
 
     ; 2.5 QK-Norm + NeoX RoPE (mode=0)
     mov rax,[rsp]
@@ -4660,11 +4728,25 @@ df_draft_b8:
     mov dword [r9+0x44],0
     Q4_ENQ DF_KID_QK_ROPE, (8 * 18), 128, 1
 
-    ; 2.6 Causal Sliding-Window GQA -> DF_ST_ATT_Q8
+    ; 2.6 Causal Sliding-Window GQA -> DF_ST_ATT_F32 (FP4) or DF_ST_ATT_Q8 (Q8_0)
+    ;     Use GQA-8 Split-KV + Reduce when L_ctx > 64; single-pass k_df_causal_gqa when L_ctx <= 64
+    mov eax,r13d
+    sub eax,[rsp+8]                     ; L_ctx = ring_end - ring_begin
+    cmp eax,64
+    ja .df_gqa_splitkv
+
     call q4_ka_alloc
+    cmp dword [df_quant_type],4
+    je .df_gqa1_fp4
     mov qword [r9+0x00],0
     lea rdx,[rbx+DF_ST_ATT_Q8]
     mov [r9+0x08],rdx
+    jmp .df_gqa1_go
+.df_gqa1_fp4:
+    lea rdx,[rbx+DF_ST_ATT_F32]
+    mov [r9+0x00],rdx
+    mov qword [r9+0x08],0
+.df_gqa1_go:
     lea rdx,[rbx+DF_ST_Q]
     mov [r9+0x10],rdx
     lea rdx,[rbx+DF_ST_K]
@@ -4683,17 +4765,89 @@ df_draft_b8:
     mov [r9+0x38],eax
     mov [r9+0x3C],r13d                  ; ring_end
     Q4_ENQ DF_KID_CAUSAL_GQA, (8 * 16), 128, 1
+    jmp .df_gqa_done
 
+.df_gqa_splitkv:
+    ; Select split_shift in {2,3,4,5} -> 4, 8, 16, 32 splits
+    mov ecx,2
+    cmp eax,128
+    jbe .df_sp_ok
+    mov ecx,3
+    cmp eax,256
+    jbe .df_sp_ok
+    mov ecx,4
+    cmp eax,1024
+    jbe .df_sp_ok
+    mov ecx,5
+.df_sp_ok:
+    push rcx                            ; [rsp]=split_shift, [rsp+8]=LayerTable, [rsp+16]=ring_begin
+    call q4_ka_alloc
+    lea rdx,[rbx+DF_ST_GQA_PACC]
+    mov [r9+0x00],rdx
+    lea rdx,[rbx+DF_ST_GQA_PML]
+    mov [r9+0x08],rdx
+    lea rdx,[rbx+DF_ST_Q]
+    mov [r9+0x10],rdx
+    lea rdx,[rbx+DF_ST_K]
+    mov [r9+0x18],rdx
+    lea rdx,[rbx+DF_ST_V]
+    mov [r9+0x20],rdx
+    mov rcx,r15
+    shl rcx,21
+    lea rdx,[rbx+DF_ST_K_RING]
+    add rdx,rcx
+    mov [r9+0x28],rdx
+    lea rdx,[rbx+DF_ST_V_RING]
+    add rdx,rcx
+    mov [r9+0x30],rdx
+    mov eax,[rsp+16]                    ; ring_begin
+    mov [r9+0x38],eax
+    mov [r9+0x3C],r13d                  ; ring_end
+    mov ecx,[rsp]                       ; split_shift
+    mov [r9+0x40],ecx
+    mov dword [r9+0x44],0
+    mov edx,16                          ; B * 2 = 16
+    shl edx,cl                          ; num_wg = 16 << split_shift
+    mov edi,DF_KID_GQA_SPLITKV
+    mov ecx,64
+    mov r8d,1
+    call q4_dispatch_b
+
+    pop rcx                             ; split_shift
+    call q4_ka_alloc
+    cmp dword [df_quant_type],4
+    je .df_red_fp4
+    mov qword [r9+0x00],0
+    lea rdx,[rbx+DF_ST_ATT_Q8]
+    mov [r9+0x08],rdx
+    jmp .df_red_go
+.df_red_fp4:
+    lea rdx,[rbx+DF_ST_ATT_F32]
+    mov [r9+0x00],rdx
+    mov qword [r9+0x08],0
+.df_red_go:
+    lea rdx,[rbx+DF_ST_GQA_PACC]
+    mov [r9+0x10],rdx
+    lea rdx,[rbx+DF_ST_GQA_PML]
+    mov [r9+0x18],rdx
+    mov eax,1
+    shl eax,cl                          ; n_splits = 1 << split_shift
+    mov [r9+0x20],eax
+    mov dword [r9+0x24],0
+    Q4_ENQ DF_KID_GQA_REDUCE, (8 * 16), 128, 1
+
+.df_gqa_done:
     ; 2.7 attn_out = att @ o_proj^T
     mov rax,[rsp]
     lea rdi,[rbx+DF_ST_ATTN_OUT]
     mov rsi,[rax+0x40]
     add rsi,rbp
-    lea rdx,[rbx+DF_ST_ATT_Q8]
+    lea rdx,[rbx+DF_ST_ATT_F32]
+    lea r11,[rbx+DF_ST_ATT_Q8]
     mov ecx,2048
     mov r8d,2048
     mov r9d,1
-    call df_enq_gemv_b8
+    call df_enq_lin_b8
 
     ; 2.8 h2 = h + dyn_conv(attn_out, dyn_a, attn_conv_base, side=1)
     mov rax,[rsp]
@@ -4714,7 +4868,7 @@ df_draft_b8:
     mov dword [r9+0x34],8
     Q4_ENQ DF_KID_DYN_CONV, 64, 256, 1
 
-    ; 2.9 rmsnorm(h2, post_norm) + Q8_1
+    ; 2.9 rmsnorm(h2, post_norm) (+ optional Q8_1)
     mov rax,[rsp]
     call q4_ka_alloc
     lea rdx,[rbx+DF_ST_X]
@@ -4724,7 +4878,11 @@ df_draft_b8:
     mov rdx,[rax+0x48]
     add rdx,rbp
     mov [r9+0x10],rdx
+    xor edx,edx
+    cmp dword [df_quant_type],4
+    je .df_no_xq8_2
     lea rdx,[rbx+DF_ST_X_Q8]
+.df_no_xq8_2:
     mov [r9+0x18],rdx
     mov dword [r9+0x20],8
     mov dword [r9+0x24],Q4_RMS_EPS_F32
@@ -4735,16 +4893,27 @@ df_draft_b8:
     lea rdi,[rbx+DF_ST_DYN]
     mov rsi,[rax+0x58]
     add rsi,rbp
-    lea rdx,[rbx+DF_ST_X_Q8]
+    lea rdx,[rbx+DF_ST_X]
+    lea r11,[rbx+DF_ST_X_Q8]
     mov ecx,512
     mov r8d,2048
     mov r9d,1
-    call df_enq_gemv_b8
+    call df_enq_lin_b8
 
-    ; 2.11 xin_q8 = dyn_conv(x, dyn_m, mlp_conv_base, side=0)
+    ; 2.11 xin = dyn_conv(x, dyn_m, mlp_conv_base, side=0) -> FP32 (FP4) or Q8_1 (Q8_0)
     mov rax,[rsp]
     call q4_ka_alloc
+    cmp dword [df_quant_type],4
+    je .df_dc2_fp4
     mov qword [r9+0x00],0
+    lea rdx,[rbx+DF_ST_XIN_Q8]
+    mov [r9+0x28],rdx
+    jmp .df_dc2_go
+.df_dc2_fp4:
+    lea rdx,[rbx+DF_ST_XIN_F32]
+    mov [r9+0x00],rdx
+    mov qword [r9+0x28],0
+.df_dc2_go:
     lea rdx,[rbx+DF_ST_X]
     mov [r9+0x08],rdx
     lea rdx,[rbx+DF_ST_DYN]
@@ -4753,8 +4922,6 @@ df_draft_b8:
     add rdx,rbp
     mov [r9+0x18],rdx
     mov qword [r9+0x20],0
-    lea rdx,[rbx+DF_ST_XIN_Q8]
-    mov [r9+0x28],rdx
     mov dword [r9+0x30],0
     mov dword [r9+0x34],8
     Q4_ENQ DF_KID_DYN_CONV, 64, 256, 1
@@ -4764,33 +4931,43 @@ df_draft_b8:
     lea rdi,[rbx+DF_ST_GATE]
     mov rsi,[rax+0x60]
     add rsi,rbp
-    lea rdx,[rbx+DF_ST_XIN_Q8]
+    lea rdx,[rbx+DF_ST_XIN_F32]
+    lea r11,[rbx+DF_ST_XIN_Q8]
     mov ecx,6144
     mov r8d,2048
     mov r9d,1
-    call df_enq_gemv_b8
+    call df_enq_lin_b8
 
     mov rax,[rsp]
     lea rdi,[rbx+DF_ST_UP]
     mov rsi,[rax+0x68]
     add rsi,rbp
-    lea rdx,[rbx+DF_ST_XIN_Q8]
+    lea rdx,[rbx+DF_ST_XIN_F32]
+    lea r11,[rbx+DF_ST_XIN_Q8]
     mov ecx,6144
     mov r8d,2048
     xor r9d,r9d
-    call df_enq_gemv_b8
+    call df_enq_lin_b8
 
-    ; 2.13 SwiGLU + Q8_1
+    ; 2.13 SwiGLU -> FP32 (FP4) or Q8_1 (Q8_0)
     call q4_ka_alloc
+    cmp dword [df_quant_type],4
+    je .df_sw_fp4
     mov qword [r9+0x00],0
+    lea rdx,[rbx+DF_ST_MLP_Q8]
+    mov [r9+0x20],rdx
+    jmp .df_sw_go
+.df_sw_fp4:
+    lea rdx,[rbx+DF_ST_MLP_F32]
+    mov [r9+0x00],rdx
+    mov qword [r9+0x20],0
+.df_sw_go:
     lea rdx,[rbx+DF_ST_GATE]
     mov [r9+0x08],rdx
     lea rdx,[rbx+DF_ST_UP]
     mov [r9+0x10],rdx
     mov dword [r9+0x18],(8 * 6144)
     mov dword [r9+0x1C],0
-    lea rdx,[rbx+DF_ST_MLP_Q8]
-    mov [r9+0x20],rdx
     Q4_ENQ DF_KID_SWIGLU, 192, 256, 1
 
     ; 2.14 down = act @ down_proj^T
@@ -4798,11 +4975,12 @@ df_draft_b8:
     lea rdi,[rbx+DF_ST_DOWN]
     mov rsi,[rax+0x70]
     add rsi,rbp
-    lea rdx,[rbx+DF_ST_MLP_Q8]
+    lea rdx,[rbx+DF_ST_MLP_F32]
+    lea r11,[rbx+DF_ST_MLP_Q8]
     mov ecx,2048
     mov r8d,6144
     mov r9d,1
-    call df_enq_gemv_b8
+    call df_enq_lin_b8
 
     ; 2.15 h = h2 + dyn_conv(down, dyn_m, mlp_conv_base, side=1)
     pop rax
@@ -4848,11 +5026,12 @@ df_draft_b8:
     lea rdi,[rbx+DF_ST_HP]
     mov rsi,[r14+0x58]
     add rsi,rbp
-    lea rdx,[rbx+DF_ST_X_Q8]
+    lea rdx,[rbx+DF_ST_X]
+    lea r11,[rbx+DF_ST_X_Q8]
     mov ecx,256
     mov r8d,2048
     mov r9d,1
-    call df_enq_gemv_b8
+    call df_enq_lin_b8
 
     call q4_ka_alloc
     lea rdx,[rbx+DF_ST_TOPK_PVAL]
@@ -4976,8 +5155,9 @@ df_draft_b8:
     ret
 
 ; ============================================================================
-; 8. Kernel Loader, 3-Prompt DFlash2 Benchmark Runner & Top-Level Entry
+; 8. Prompt-Lookup Drafter, Kernel Loader, 4-Prompt Benchmark & Top-Level Entry
 ; ============================================================================
+%include "drivers/amd_gfx12/prompt_lookup.inc"
 
 q4_load_one_kernel:
     push rbx
@@ -5042,6 +5222,7 @@ q4_run_prompt:
     lea rdx,[rax+Q4_ST_PLE_CONV]
     mov [q4_ple_cur],rdx
     mov qword [df_steps],0
+    mov qword [df_pl_hits],0
     mov qword [df_ticks_draft],0
     mov qword [df_ticks_absorb],0
     mov qword [df_ticks_verify],0
@@ -5126,12 +5307,42 @@ q4_run_prompt:
     cmp r12,[rsp+16]
     jae .dec_done
 
-    ; --- Phase A: Fused (Stage H + Pending Absorb + DFlash2 B=8 Draft) in 1 PM4 Batch! ---
+    ; --- Phase A: Hybrid 0.58us Prompt-Lookup -> fallback to DFlash2 B=8 Draft ---
     mov eax,[rsp+8]
     call q4_pm_sample
     add [rsp+0],rcx
     mov [rsp+8],eax
 
+    ; Try 4-gram / 3-gram suffix match on q4_tok_hist[0 .. r14] (hist_len = r14 + 1)
+    lea rdi,[q4_tok_hist]
+    lea esi,[r14d+1]
+    lea rdx,[df_blk_toks+4]
+    mov ecx,7
+    call pl_draft_tokens
+    cmp eax,7
+    jne .df_neural_draft
+
+    ; Prompt-Lookup HIT! Skip GPU df_stage_h + df_draft_b8 completely!
+    mov [df_blk_toks+0],r15d
+    inc qword [df_pl_hits]
+
+    mov esi,[rsp+36]
+    test esi,esi
+    jz .pl_no_abs
+    mov edi,[rsp+32]
+    mov edx,1                           ; do_sync = 1 (keep DFlash2 KV ring fresh)
+    call df_absorb_n
+    mov dword [rsp+36],0
+
+    mov eax,[rsp+8]
+    call q4_pm_sample
+    add [rsp+0],rcx
+    add [df_ticks_absorb],rcx
+    mov [rsp+8],eax
+.pl_no_abs:
+    jmp .draft_done
+
+.df_neural_draft:
     mov edi,r15d
     call df_stage_h
 
@@ -5160,6 +5371,7 @@ q4_run_prompt:
     add [df_ticks_draft],rcx
     mov [rsp+8],eax
 
+.draft_done:
     inc qword [df_steps]
 
     ; --- Phase B: Single-Read B=8 Verify ---
@@ -5271,6 +5483,9 @@ q4_run_prompt:
 .no_tps:
     say k_q4_stat_steps
     mov rax,[df_steps]
+    call q4_print_dec
+    say k_df_stat_pl
+    mov rax,[df_pl_hits]
     call q4_print_dec
     say k_q4_stat_acc
     mov rax,r12
@@ -5389,12 +5604,22 @@ amd_qwen4_run:
     mov dword [q4_ka_idx],0
     mov dword [q4_ib_rec_mode],0
 
-%macro Q4_LOAD_K 2                      ; kid, blob_label (slot = kid * 0x2000)
+%assign _q4_koff 0
+%macro Q4_LOAD_K 2                      ; kid, blob_label (8 KiB slot)
     mov edi,%1
-    mov esi,((%1) * 0x2000)
+    mov esi,_q4_koff
     lea rdx,[%2]
     mov ecx,%2_SZ
     call q4_load_one_kernel
+    %assign _q4_koff (_q4_koff + 0x2000)
+%endmacro
+%macro Q4_LOAD_K_12K 2                  ; kid, blob_label (12 KiB slot for >8 KiB inline-Q8 MoE GU)
+    mov edi,%1
+    mov esi,_q4_koff
+    lea rdx,[%2]
+    mov ecx,%2_SZ
+    call q4_load_one_kernel
+    %assign _q4_koff (_q4_koff + 0x3000)
 %endmacro
 
     Q4_LOAD_K Q4_KID_GEMV_Q8,            q4_bk_gemv_q8
@@ -5442,9 +5667,9 @@ amd_qwen4_run:
     Q4_LOAD_K Q4_KID_PLE_CONV_ADD_B8,    q4_bk_ple_conv_b8
     Q4_LOAD_K Q4_KID_SHEXP_GU_Q4_0_B8,   q4_bk_shexp_gu_b8
     Q4_LOAD_K Q4_KID_ROUTER_DEDUP_B8,    q4_bk_router_dedup_b8
-    Q4_LOAD_K Q4_KID_MOE_GU_Q4K_B8_SR,   q4_bk_moe_gu_q4k_b8_sr
-    Q4_LOAD_K Q4_KID_MOE_GU_Q5K_B8_SR,   q4_bk_moe_gu_q5k_b8_sr
-    Q4_LOAD_K Q4_KID_MOE_GU_IQ4XS_B8_SR, q4_bk_moe_gu_iq4xs_b8_sr
+    Q4_LOAD_K_12K Q4_KID_MOE_GU_Q4K_B8_SR,   q4_bk_moe_gu_q4k_b8_sr
+    Q4_LOAD_K_12K Q4_KID_MOE_GU_Q5K_B8_SR,   q4_bk_moe_gu_q5k_b8_sr
+    Q4_LOAD_K_12K Q4_KID_MOE_GU_IQ4XS_B8_SR, q4_bk_moe_gu_iq4xs_b8_sr
     Q4_LOAD_K Q4_KID_MOE_DN_Q5K_B8,      q4_bk_moe_dn_q5k_b8
     Q4_LOAD_K Q4_KID_MOE_DN_Q6K_B8,      q4_bk_moe_dn_q6k_b8
     Q4_LOAD_K Q4_KID_LMHEAD_B8_R128,     q4_bk_lmhead_b8_r128
@@ -5460,6 +5685,9 @@ amd_qwen4_run:
     Q4_LOAD_K Q4_KID_HEAD_SCREEN_2BIT,   q4_bk_head_screen_2bit
     Q4_LOAD_K Q4_KID_HEAD_PICK_TOP4X64,  q4_bk_head_pick_top4x64
     Q4_LOAD_K Q4_KID_HEAD_VERIFY_Q4_0_B8,q4_bk_head_verify_q4_0_b8
+    Q4_LOAD_K DF_KID_WMMA_FP4_B8,        df_bk_wmma_fp4_b8
+    Q4_LOAD_K DF_KID_GQA_SPLITKV,        df_bk_gqa_splitkv
+    Q4_LOAD_K DF_KID_GQA_REDUCE,         df_bk_gqa_reduce
 
     sfence
     call amd_hdp_flush
@@ -5483,6 +5711,11 @@ amd_qwen4_run:
 
     ; Benchmark 3: Python thread-safe LRU cache (128 tok)
     lea rdi,[k_df_p3_prompt]
+    mov esi,128
+    call q4_run_prompt
+
+    ; Benchmark 4: Python Code Edit (Hybrid Prompt-Lookup + DFlash2, 128 tok)
+    lea rdi,[k_df_p4_prompt]
     mov esi,128
     call q4_run_prompt
 
@@ -5574,6 +5807,14 @@ s_q4_nl_only:       db 10,0
 k_df_p1_prompt:     db 'Explain in two short sentences what a GPU is.',0
 k_df_p2_prompt:     db 'A ball is dropped from a height of 10 meters. Ignoring air resistance, how long does it take to hit the ground and what is its velocity on impact?',0
 k_df_p3_prompt:     db 'Write a Python implementation of a thread-safe LRU cache with O(1) get and put. Output only Python code, no explanation.',0
+k_df_p4_prompt:     db 'Refactor this function to add type hints and docstrings, keeping the exact logic:',10
+                    db 'def fib(n):',10
+                    db '    if n <= 1:',10
+                    db '        return n',10
+                    db '    a, b = 0, 1',10
+                    db '    for _ in range(2, n + 1):',10
+                    db '        a, b = b, a + b',10
+                    db '    return b',10,0
 
 k_q4_load_s1:       db 'QWEN4-DF2: Loading Shard 1 GGUF via UEFI BlockIO: ',0
 k_q4_load_s2:       db 'QWEN4-DF2: Loading Shard 2 Engram via UEFI BlockIO: ',0
@@ -5584,6 +5825,7 @@ k_q4_shards_ok:     db 'QWEN4-DF2: All 4 drives (Shard1+Shard2+DFlash2-Q8+Codebo
 k_q4_banner:        db '=== QWEN4-35B-A3B + DFLASH2 (B=8) ZERO-LINUX BARE-METAL RDNA4 ENGINE ===',13,10,0
 k_q4_uploading:     db 'QWEN4-DF2: Uploading Shard 1 weights to 32 GiB GDDR6 BAR0 WC VRAM: ',0
 k_df_uploading:     db 'QWEN4-DF2: Uploading DFlash2 Q8_0 weights (272 MiB) to VRAM...',13,10,0
+k_df_uploading_fp4: db 'QWEN4-DF2: Uploading DFlash2 FP4(g16) WMMA weights (160 MiB) to VRAM...',13,10,0
 k_q4_uploaded:      db 'QWEN4-DF2: VRAM upload complete! Repacking Q4_0 trunk + BF16 routers...',13,10,0
 k_q4_build_w2bit:   db 'QWEN4-DF2: Building 135.1 MB Lloyd-Max 2-bit head_screen shadow (W_2bit): ',0
 k_q4_ib_baked:      db 'QWEN4-DF2: Pre-baked 9x Verify B=8 IBs (PACKET3_INDIRECT_BUFFER): ',0
@@ -5597,6 +5839,7 @@ k_q4_stat_tok:      db 'QWEN4-DF2: Decoded tokens=',0
 k_q4_stat_tps:      db ' speed=',0
 k_q4_stat_unit:     db ' tok/s',0
 k_q4_stat_steps:    db ' steps=',0
+k_df_stat_pl:       db ' pl=',0
 k_q4_stat_acc:      db ' AL=',0
 k_q4_stat_ms:       db ' ms/step=',0
 k_q4_stat_msu:      db ' ms',0
@@ -5666,11 +5909,11 @@ Q4_INCBIN_K q4_bk_hc_up_mix_b8,      "build/qwen4_df_k/k_hc_up_mix_b8.bin"
 Q4_INCBIN_K q4_bk_ple_conv_b8,       "build/qwen4_df_k/k_ple_conv_add_b8.bin"
 Q4_INCBIN_K q4_bk_shexp_gu_b8,       "build/qwen4_df_k/k_shexp_gu_q4_0_b8.bin"
 Q4_INCBIN_K q4_bk_router_dedup_b8,   "build/qwen4_df_k/k_router_dedup_b8.bin"
-Q4_INCBIN_K q4_bk_moe_gu_q4k_b8_sr,  "build/qwen4_df_k/k_moe_gu_q4k_b8_sr.bin"
-Q4_INCBIN_K q4_bk_moe_gu_q5k_b8_sr,  "build/qwen4_df_k/k_moe_gu_q5k_b8_sr.bin"
-Q4_INCBIN_K q4_bk_moe_gu_iq4xs_b8_sr,"build/qwen4_df_k/k_moe_gu_iq4xs_b8_sr.bin"
-Q4_INCBIN_K q4_bk_moe_dn_q5k_b8,     "build/qwen4_df_k/k_moe_dn_q5k_b8.bin"
-Q4_INCBIN_K q4_bk_moe_dn_q6k_b8,     "build/qwen4_df_k/k_moe_dn_q6k_b8.bin"
+Q4_INCBIN_K q4_bk_moe_gu_q4k_b8_sr,  "build/qwen4_df_k/k_moe_gu_q4k_b8_sr_q8.bin"
+Q4_INCBIN_K q4_bk_moe_gu_q5k_b8_sr,  "build/qwen4_df_k/k_moe_gu_q5k_b8_sr_q8.bin"
+Q4_INCBIN_K q4_bk_moe_gu_iq4xs_b8_sr,"build/qwen4_df_k/k_moe_gu_iq4xs_b8_sr_q8.bin"
+Q4_INCBIN_K q4_bk_moe_dn_q5k_b8,     "build/qwen4_df_k/k_moe_dn_q5k_b8_pipe.bin"
+Q4_INCBIN_K q4_bk_moe_dn_q6k_b8,     "build/qwen4_df_k/k_moe_dn_q6k_b8_pipe.bin"
 Q4_INCBIN_K q4_bk_lmhead_b8_r128,    "build/qwen4_df_k/k_lmhead_q4_0_b8_r128.bin"
 Q4_INCBIN_K df_bk_quant_q8,          "build/qwen4_df_k/k_df_quant_q8_1.bin"
 Q4_INCBIN_K df_bk_swiglu,            "build/qwen4_df_k/k_df_swiglu.bin"
@@ -5684,3 +5927,6 @@ Q4_INCBIN_K df_bk_topk16_s2_r128,    "build/qwen4_df_k/k_df_topk16_s2_r128.bin"
 Q4_INCBIN_K q4_bk_head_screen_2bit,  "build/qwen4_df_k/k_head_screen_2bit_b8.bin"
 Q4_INCBIN_K q4_bk_head_pick_top4x64, "build/qwen4_df_k/k_head_pick_top4x64.bin"
 Q4_INCBIN_K q4_bk_head_verify_q4_0_b8,"build/qwen4_df_k/k_head_verify_rows_q4_0_b8.bin"
+Q4_INCBIN_K df_bk_wmma_fp4_b8,       "build/qwen4_df_k/k_df_wmma_fp4_b8.bin"
+Q4_INCBIN_K df_bk_gqa_splitkv,       "build/qwen4_df_k/k_df_causal_gqa_splitkv.bin"
+Q4_INCBIN_K df_bk_gqa_reduce,        "build/qwen4_df_k/k_df_gqa_reduce.bin"
