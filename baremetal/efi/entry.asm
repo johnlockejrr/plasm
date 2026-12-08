@@ -105,8 +105,11 @@ efi_main:
     jmp efi_fatal
 
 .ebs_ok:
-    ; 5. Take over CPU: GDT, IDT, SSE/AVX, PAT WC on BAR0, 4-level identity PT
+    ; 5. Take over CPU: GDT, IDT, SSE/AVX, PAT WC on BAR0, 4-level identity PT + private 64 KiB stack
     call runtime_init_cpu_and_paging
+    lea rsp,[rt_stack_top]
+    and rsp,~15
+    sub rsp,8                       ; align for SysV ABI call
 
     ; 6. Run AMD RDNA4 bring-up + inference pipeline:
     ;    gpu_probe -> amd_m1_init -> amd_m2_init -> amd_qwen4_run / amd_m3_run

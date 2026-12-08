@@ -128,6 +128,9 @@ amd_fw_size:        resq 1
 alignb 16
 rt_gdtr:            resb 16
 rt_idtr:            resb 16
+alignb 16
+rt_stack:           resb 65536
+rt_stack_top:
 alignb 4096
 rt_idt:             resb 256 * 16
 rt_pml4_pa:         resq 1
@@ -147,10 +150,12 @@ alignb 64
 amd_psp_wptr:       resd 1
 amd_psp_fence_seq:  resd 1
 amd_psp_tmr_size:   resq 1
-amd_psp_cmd_buf:    resb 1024
+alignb 4096
+amd_psp_cmd_buf:    resb 4096
 alignb 4096
 amd_gpuvm_ctx:      resq 8
-amd_gpuvm_arena:    resb 64 * 4096
+alignb 4096
+amd_gpuvm_arena:    resb 128 * 4096
 alignb 64
 amd_m2_wptr:        resq 1
 amd_m2_fence_seq:   resq 1
