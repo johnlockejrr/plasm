@@ -185,7 +185,7 @@ pci_discover_amd:
     xor edx,edx
     mov ecx,1
     lea r8,[pci_tmp_id]
-    mov rax,[r12+40]
+    mov rax,[r12+48]                ; Pci.Read (+0x30)
     call efi_call
     test rax,rax
     js .dev_next
@@ -203,7 +203,7 @@ pci_discover_amd:
     lea rdx,[pci_tmp_bus]
     lea rcx,[pci_tmp_dev]
     lea r8,[pci_tmp_fn]
-    mov rax,[r12+104]
+    mov rax,[r12+112]               ; GetLocation (+0x70)
     call efi_call
     test rax,rax
     js .dev_next
@@ -266,7 +266,47 @@ pci_discover_amd:
     mov [gpu_ecam],rdx
 
 .read_bars:
-    ; Sequential GetBarAttributes for BAR0..BAR5 (OVMF-safe)
+    ; Read PCI config BAR0..BAR5 (offset 0x10..0x24) to decode 64-bit vs 32-bit slot bases
+    mov rdi,r12
+    mov esi,2                       ; Uint32
+    mov edx,0x10                    ; BAR0 config offset
+    mov ecx,6                       ; 6 dwords
+    lea r8,[pci_cfg_bars]
+    mov rax,[r12+48]                ; Pci.Read (+0x30)
+    call efi_call
+    test rax,rax
+    js .bar_done
+
+    ; Populate pci_list[slot] bases from PCI config BAR0..BAR5 (100% PIC!)
+    lea r9,[pci_cfg_bars]
+    xor ecx,ecx
+.cfg_bar_lp:
+    cmp ecx,6
+    jae .bar_sizes
+    mov eax,[r9 + rcx*4]
+    test eax,1                      ; skip I/O BARs
+    jnz .cfg_bar_next
+    mov edx,eax
+    and edx,0x6                     ; type bits [2:1]: 0x4 = 64-bit MMIO
+    and eax,~0xF                    ; mask low 4 flag bits
+    cmp edx,0x4
+    jne .cfg_bar_32
+    cmp ecx,5
+    jae .cfg_bar_32
+    mov edx,[r9 + rcx*4 + 4]
+    shl rdx,32
+    or rax,rdx
+    mov [r13 + 8 + rcx*8],rax
+    add ecx,2
+    jmp .cfg_bar_lp
+.cfg_bar_32:
+    mov [r13 + 8 + rcx*8],rax
+.cfg_bar_next:
+    inc ecx
+    jmp .cfg_bar_lp
+
+.bar_sizes:
+    ; Sequential GetBarAttributes(0..5) and match AddrRangeMin against PCI config slot bases (OVMF-safe!)
     xor r15d,r15d
 .bar_lp:
     cmp r15d,6
@@ -276,7 +316,7 @@ pci_discover_amd:
     mov esi,r15d
     xor edx,edx                     ; Supports = NULL
     lea rcx,[pci_bar_res]
-    mov rax,[r12+120]               ; GetBarAttributes
+    mov rax,[r12+128]               ; GetBarAttributes (+0x80)
     call efi_call
     test rax,rax
     js .bar_next
@@ -290,8 +330,18 @@ pci_discover_amd:
     jne .bar_free
     mov rax,[rdx+14]                ; AddrRangeMin (base)
     mov rcx,[rdx+38]                ; AddrLen (size)
-    mov [r13+8+r15*8],rax
-    mov [r14+8+r15*8],rcx
+    ; Match base against slots 0..5 in pci_list
+    xor esi,esi
+.match_bar:
+    cmp esi,6
+    jae .bar_free
+    cmp [r13 + 8 + rsi*8],rax
+    jne .match_next
+    mov [r14 + 8 + rsi*8],rcx
+    jmp .bar_free
+.match_next:
+    inc esi
+    jmp .match_bar
 .bar_free:
     mov rdi,[pci_bar_res]
     boot_call 72                    ; FreePool

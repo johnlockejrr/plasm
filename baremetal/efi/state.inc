@@ -95,6 +95,7 @@ pm1a_slp_typ:       resw 1
 pci_hnd_cnt:        resq 1
 pci_hnd_buf:        resq 1
 pci_bar_res:        resq 1
+pci_cfg_bars:       resd 6
 pci_tmp_id:         resd 1
 pci_tmp_seg:        resq 1
 pci_tmp_bus:        resq 1
