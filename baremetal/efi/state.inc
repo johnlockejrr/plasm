@@ -211,9 +211,19 @@ q4_ple_conv:        resq 1
 q4_ple_table_host:  resq 1
 q4_tok_embd_host:   resq 1
 q4_output_w:        resq 1
+q4_w2bit_va:        resq 1
 q4_out_hc_norm:     resq 1
 q4_out_hc_up:       resq 1
 q4_out_hc_down:     resq 1
+q4_ib_rec_mode:     resd 1
+q4_ib_rec_slot:     resd 1
+q4_ib_patch_idx:    resd 1
+q4_ib_pm4_dw:       resd 1
+q4_ib_ka_idx:       resd 1
+                    resd 1
+q4_ib_pm4_cpu:      resq 1
+q4_ib_ka_cpu:       resq 1
+q4_ib_ka_va:        resq 1
 q4_tok_im_start:    resd 1
 q4_tok_im_end:      resd 1
 q4_tok_think:       resd 1
@@ -230,6 +240,9 @@ q4_ple_off:         resq 16
 q4_ple_voc:         resq 16
 q4_b8_bases:        resq 16
 q4_b8_slots:        resd 16
+q4_ib_dw_cnt:       resd 16
+q4_ib_pos_ptrs:     resq 9 * 16
+q4_ib_seq_ptrs:     resq 9 * 16
 df_blk_toks:        resd 16
 q4_byte_ids:        resd 256
 q4_rev_bytes:       resb 512

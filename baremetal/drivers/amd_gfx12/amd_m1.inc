@@ -33,11 +33,24 @@
 %define REG_MP1_C2PMSG_82           0x0092      ; param
 %define REG_MP1_C2PMSG_90           0x009a      ; response (1 = OK)
 
-; SMU 14.0.2/14.0.3 PPSMC message opcodes
-%define PPSMC_MSG_EnableAllSmuFeat  0x06
-%define PPSMC_MSG_SetDriverDramHi   0x0E
-%define PPSMC_MSG_SetDriverDramLo   0x0F
-%define PPSMC_MSG_DisallowGfxOff    0x29
+; SMU 14.0.2/14.0.3 PPSMC message opcodes (smu_v14_0_2_ppsmc.h)
+%define PPSMC_MSG_EnableAllSmuFeat      0x06
+%define PPSMC_MSG_SetDriverDramHi       0x0E
+%define PPSMC_MSG_SetDriverDramLo       0x0F
+%define PPSMC_MSG_TransferTableSmu2Dram 0x12
+%define PPSMC_MSG_SetSoftMinByFreq      0x19
+%define PPSMC_MSG_SetHardMinByFreq      0x1B
+%define PPSMC_MSG_GetMaxDpmFreq         0x1E
+%define PPSMC_MSG_GetDpmFreqByIndex     0x1F
+%define PPSMC_MSG_SetWorkloadMask       0x24
+%define PPSMC_MSG_DisallowGfxOff        0x29
+
+; SMU 14.0.2/14.0.3 PPCLK domain IDs & metrics table ID (smu14_driver_if_v14_0.h)
+%define SMU_PPCLK_GFXCLK                0
+%define SMU_PPCLK_UCLK                  2
+%define SMU_PPCLK_FCLK                  3
+%define SMU_TABLE_SMU_METRICS           5
+%define SMU_WORKLOAD_COMPUTE_MASK       (1 << 5)
 
 ; THM 14.0.2 register dword offsets (seg 0, thm_14_0_2_offset.h)
 %define REG_THM_TCON_CUR_TMP        0x0000
@@ -472,15 +485,165 @@ amd_smu_send_msg:
     mov edx,REG_MP1_C2PMSG_90
     call amd_rreg32_ip
     test eax,eax
-    jnz .ret
+    jnz .got_rsp
     test ebx,ebx
-    jz .ret
+    jz .no_rsp
     mov edi,1
     call amd_delay_ms
     dec ebx
     jmp .wait_rsp
 
+.got_rsp:
+    xor edx,edx
+    cmp eax,1
+    jne .ret
+    push rax
+    mov edi,AMD_IP_MP1
+    mov esi,1
+    mov edx,REG_MP1_C2PMSG_82
+    call amd_rreg32_ip
+    mov edx,eax                 ; out_param in edx
+    pop rax                     ; eax = 1 (PPSMC_Result_OK)
+    jmp .ret
+.no_rsp:
+    xor edx,edx
 .ret:
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; amd_smu_check_clocks() - Query live SCLK/MCLK/FCLK + max DPM via SMU 14.0.3
+; and unlock COMPUTE workload profile + peak DPM clocks!
+; ----------------------------------------------------------------------------
+amd_smu_check_clocks:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+
+    cmp byte [amd_ip_present+AMD_IP_MP1],0
+    je .done
+
+    ; Ensure SMU driver DRAM address points to AMD_VRAM_SMU_DRAM_OFF
+    mov rax,[amd_fb_start]
+    add rax,AMD_VRAM_SMU_DRAM_OFF
+    mov rbx,rax
+    shr rax,32
+    mov esi,eax
+    mov edi,PPSMC_MSG_SetDriverDramHi
+    call amd_smu_send_msg
+    mov esi,ebx
+    mov edi,PPSMC_MSG_SetDriverDramLo
+    call amd_smu_send_msg
+
+    ; Query GetMaxDpmFreq for GFXCLK (SCLK) and UCLK (MCLK)
+    xor r12d,r12d               ; max_sclk
+    xor r13d,r13d               ; max_uclk
+    mov edi,PPSMC_MSG_GetMaxDpmFreq
+    mov esi,(SMU_PPCLK_GFXCLK << 16)
+    call amd_smu_send_msg
+    cmp eax,1
+    jne .no_max_sclk
+    and edx,0xFFFF
+    mov r12d,edx
+.no_max_sclk:
+    mov edi,PPSMC_MSG_GetMaxDpmFreq
+    mov esi,(SMU_PPCLK_UCLK << 16)
+    call amd_smu_send_msg
+    cmp eax,1
+    jne .no_max_uclk
+    and edx,0xFFFF
+    mov r13d,edx
+.no_max_uclk:
+
+    ; Transfer SmuMetrics_t -> VRAM and read pre-DPM live clocks
+    mov edi,PPSMC_MSG_TransferTableSmu2Dram
+    mov esi,SMU_TABLE_SMU_METRICS
+    call amd_smu_send_msg
+    mov rbx,[gpu_bar0]
+    add rbx,AMD_VRAM_SMU_DRAM_OFF
+    mov r14d,[rbx + SMU_PPCLK_GFXCLK*4]
+    mov r15d,[rbx + SMU_PPCLK_UCLK*4]
+    mov eax,[rbx + SMU_PPCLK_FCLK*4]
+    push rax
+
+    say k_m1a_clk_pre
+    mov eax,r14d
+    call amd_print_dec
+    say k_m1a_clk_max
+    mov eax,r12d
+    call amd_print_dec
+    say k_m1a_clk_mclk
+    mov eax,r15d
+    call amd_print_dec
+    say k_m1a_clk_max
+    mov eax,r13d
+    call amd_print_dec
+    say k_m1a_clk_fclk
+    pop rax
+    mov eax,eax
+    call amd_print_dec
+    say k_m1a_clk_mhz
+
+    ; Unlock COMPUTE workload mask + peak DPM (UCLK HardMin + GFXCLK SoftMin)
+    mov edi,PPSMC_MSG_SetWorkloadMask
+    mov esi,SMU_WORKLOAD_COMPUTE_MASK
+    call amd_smu_send_msg
+
+    test r13d,r13d
+    jz .skip_uclk_min
+    mov esi,(SMU_PPCLK_UCLK << 16)
+    or esi,r13d
+    mov edi,PPSMC_MSG_SetHardMinByFreq
+    call amd_smu_send_msg
+.skip_uclk_min:
+
+    test r12d,r12d
+    jz .skip_sclk_min
+    mov esi,(SMU_PPCLK_GFXCLK << 16)
+    or esi,r12d
+    mov edi,PPSMC_MSG_SetSoftMinByFreq
+    call amd_smu_send_msg
+    cmp eax,1
+    je .skip_sclk_min
+    mov esi,(SMU_PPCLK_GFXCLK << 16)
+    or esi,r12d
+    mov edi,PPSMC_MSG_SetHardMinByFreq
+    call amd_smu_send_msg
+.skip_sclk_min:
+
+    mov edi,10
+    call amd_delay_ms
+
+    ; Re-sample live clocks after peak DPM unlock
+    mov edi,PPSMC_MSG_TransferTableSmu2Dram
+    mov esi,SMU_TABLE_SMU_METRICS
+    call amd_smu_send_msg
+    mov rbx,[gpu_bar0]
+    add rbx,AMD_VRAM_SMU_DRAM_OFF
+    mov r14d,[rbx + SMU_PPCLK_GFXCLK*4]
+    mov r15d,[rbx + SMU_PPCLK_UCLK*4]
+    mov eax,[rbx + SMU_PPCLK_FCLK*4]
+    push rax
+
+    say k_m1a_clk_post
+    mov eax,r14d
+    call amd_print_dec
+    say k_m1a_clk_mclk2
+    mov eax,r15d
+    call amd_print_dec
+    say k_m1a_clk_fclk
+    pop rax
+    mov eax,eax
+    call amd_print_dec
+    say k_m1a_clk_end
+
+.done:
+    pop r15
+    pop r14
     pop r13
     pop r12
     pop rbx
@@ -1197,6 +1360,8 @@ amd_m1_init:
     call amd_field_reg
     call nl
 
+    call amd_smu_check_clocks
+
     ; --- 6. Poll RLC_RLCS_BOOTLOAD_STATUS bit 31 (up to 5000 ms) ---
     mov ebx,5000
 .poll_bl:
@@ -1279,6 +1444,7 @@ amd_m1_init:
 
 .m1_warm_ok:
     say k_m1a_warm
+    call amd_smu_check_clocks
 .m1_pass:
     mov dword [amd_m1_status],1
     say k_m1a_pass
@@ -1333,6 +1499,14 @@ k_m1a_al_ok:    db '  PSP AUTOLOAD_RLC status=',0
 k_m1a_al_to:    db '  PSP AUTOLOAD_RLC timeout',13,10,0
 k_m1a_smu_en:   db '  SMU EnableAllSmuFeatures(0) rsp=',0
 k_m1a_gfxoff:   db ' DisallowGfxOff rsp=',0
+k_m1a_clk_pre:  db '  SMU Clocks (pre):  SCLK=',0
+k_m1a_clk_post: db '  SMU Clocks (post): SCLK=',0
+k_m1a_clk_max:  db 'MHz (max=',0
+k_m1a_clk_mclk: db ') MCLK=',0
+k_m1a_clk_mclk2:db 'MHz MCLK=',0
+k_m1a_clk_fclk: db 'MHz FCLK=',0
+k_m1a_clk_mhz:  db 'MHz',13,10,0
+k_m1a_clk_end:  db 'MHz (COMPUTE DPM)',13,10,0
 k_m1a_bl_st:    db '  RLC_BOOTLOAD_STATUS=',0
 k_m1a_rst:      db ' RESET_CTRL=',0
 k_m1a_core:     db ' CORE_CTRL=',0

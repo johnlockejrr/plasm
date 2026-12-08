@@ -57,15 +57,20 @@
 %define Q4_HT_MASK              524287
 %define Q4_FIB_MULT_64          0x9E3779B97F4A7C15
 %define Q4_MAX_BATCH_DISPS      1400        ; full B=8 verify (~912 disps) fits in 1 kick!
+%define Q4_USE_PREBAKED_IB      1           ; 1 = Pre-baked PACKET3_INDIRECT_BUFFER replay
 
 ; --- VRAM Layout inside 26 GiB Flat Huge-Page Window (VA = M2_VA_BASE + off) ---
-%define Q4_VRAM_ARENA_OFF       0x02000000  ; 4 MiB: 60 kernels + host exchange + 2 MiB kernarg ring
+%define Q4_VRAM_ARENA_OFF       0x02000000  ; 4 MiB: 63 kernels + host exchange + 2 MiB kernarg ring
+%define Q4_VRAM_IB_OFF          0x02400000  ; 4 MiB: 9x pre-baked Verify B=8 IBs (128K PM4 + 256K KA / slot)
+%define Q4_IB_SLOT_STRIDE       0x00060000  ; 384 KiB per slot (9 slots = 3.375 MiB)
+%define Q4_IB_KA_OFFSET         0x00020000  ; 128 KiB PM4 IB followed by 256 KiB static kernarg table
 %define Q4_VRAM_STATE_OFF       0x04000000  ; 768 MiB: 9x 64 MiB checkpoint slots + 88 MiB KV + B=8 acts
 %define DF_VRAM_STATE_OFF       0x34000000  ; 32 MiB: 20 MiB DFlash2 KV ring + taps + scratch + topk partials
 %define DF_VRAM_WEIGHTS_OFF     0x36000000  ; 288 MiB: dflash2_q8_0.bin (272 MiB)
 %define Q4_VRAM_ROUTERS_OFF     0x48000000  ; 48 MiB: 40x BF16 MoE routers (40 MiB)
 %define Q4_VRAM_Q4_TRUNK_OFF    0x4B000000  ; 1152 MiB: Q4_0 trunk + full 248K output.weight (1077 MiB)
-%define Q4_VRAM_WEIGHTS_OFF     0x93000000  ; ~21.70 GiB Shard 1 weights (end ~24.00 GiB < 26 GiB!)
+%define Q4_VRAM_W2BIT_OFF       0x93000000  ; 144 MiB: 135.1 MB Lloyd-Max 2-bit head_screen shadow (1940 x 69632B)
+%define Q4_VRAM_WEIGHTS_OFF     0x9C000000  ; ~21.70 GiB Shard 1 weights (end ~24.14 GiB < 26 GiB!)
 
 ; --- Offsets inside Q4_VRAM_ARENA_OFF (4 MiB) ---
 ; Kernels 0..59 each get an 8 KiB slot at (kid * 0x2000) -> 0x00000..0x77FFF (480 KiB < 512 KiB)
@@ -137,6 +142,9 @@
 %define DF_KID_GEMV_Q8_B8           57
 %define DF_KID_LMHEAD_B7_TOPK16     58
 %define DF_KID_TOPK16_S2_R128       59
+%define Q4_KID_HEAD_SCREEN_2BIT     60
+%define Q4_KID_HEAD_PICK_TOP4X64    61
+%define Q4_KID_HEAD_VERIFY_Q4_0_B8  62
 
 ; --- Offsets inside Q4_VRAM_STATE_OFF (768 MiB, exact match to qwen4_consts.inc) ---
 %define Q4_ST_SLOT_STRIDE       0x04000000  ; 64 MiB per checkpoint slot (9 slots: 0..8)
@@ -189,6 +197,8 @@
 %define Q4_ACT_LOGITS           0x2A500000  ; float[248320] (prefill B=1)
 %define Q4_ACT_ARGMAX_VAL       0x2AD00000  ; float[8 * 2048]
 %define Q4_ACT_ARGMAX_IDX       0x2AD10000  ; u32[8 * 2048]
+%define Q4_ACT_HOT_ROWS         0x2AD20000  ; u32[8 * 256] (8 KiB)
+%define Q4_ACT_HEAD_OVAL        0x2AD24000  ; float[8] (32 B)
 
 ; --- Offsets inside DF_VRAM_STATE_OFF (32 MiB) ---
 %define DF_ST_K_RING            0x0000000   ; 5 * 2 MiB = 10 MiB
@@ -1155,10 +1165,24 @@ q4_init_models:
     mov rsi,[q4_output_w]
     sub rsi,[q4_weights_va]
     add rsi,[q4_s1_data]
+    push rsi
     mov rdi,r14
     mov [q4_output_w],r15
     mov rcx,(Q4_N_VOCAB * 64)
     call q4_repack_q8_to_q4
+
+    ; 6b. Build 135.1 MB Lloyd-Max 2-bit head_screen shadow (W_2bit) into VRAM
+    say k_q4_build_w2bit
+    pop rsi
+    mov rdi,[gpu_bar0]
+    mov rax,Q4_VRAM_W2BIT_OFF
+    add rdi,rax
+    mov rax,M2_VA_BASE
+    mov rdx,Q4_VRAM_W2BIT_OFF
+    add rax,rdx
+    mov [q4_w2bit_va],rax
+    call q4_build_w2bit_from_q8
+    call nl
 
     ; 7. Convert 40 MoE routers (F32 -> BF16, 40 MiB) into BAR0 WC VRAM
     mov r14,[gpu_bar0]
@@ -1287,6 +1311,221 @@ q4_repack_q8_to_q4:
     add rdi,18
     dec rcx
     jnz .q4_blk
+    ret
+
+; ----------------------------------------------------------------------------
+; q4_build_w2bit_from_q8(rsi = host_q8_0_output_w, rdi = vram_w2bit_bar0)
+; Builds chunk-transposed 4-level symmetric Lloyd-Max 2-bit W_2bit shadow
+; (1940 chunks x 69,632 B = 135.1 MB; 16 groups x 4,352 B/group) using AVX1+F16C.
+; Exact bit-for-bit match to k_head_screen_2bit_b8.asm & pack_exl3.py!
+; ----------------------------------------------------------------------------
+q4_build_w2bit_from_q8:
+    push rbp
+    mov rbp,rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    and rsp,-32
+    sub rsp,640                         ; [rsp+0..511]=wg[128], [rsp+512..639]=codes[128]
+
+    vbroadcastss ymm10,[q4_f_1_5]       ; 1.5f
+    vxorps ymm11,ymm11,ymm11            ; 0.0f
+    vbroadcastss ymm12,[q4_f_3_0]       ; 3.0f
+
+    mov r13,rdi                         ; r13 = c_base (chunk base in BAR0)
+    xor r12d,r12d                       ; r12 = nb (0..1939)
+.nb_lp:
+    xor r14d,r14d                       ; r14 = r_in (0..127)
+.r_lp:
+    xor r15d,r15d                       ; r15 = g (0..15)
+.g_lp:
+    ; 1. Dequantize 4 Q8_0 blocks (128 floats) into [rsp+0..511] & accumulate ss in ymm15
+    vxorps ymm15,ymm15,ymm15
+    xor ebx,ebx                         ; b = 0..3
+.dq_blk:
+    movzx eax,word [rsi]
+    vmovd xmm0,eax
+    vcvtph2ps xmm0,xmm0
+    vbroadcastss ymm0,xmm0              ; ymm0 = d
+    mov rdx,rbx
+    shl rdx,7                           ; b * 128 bytes
+%assign _k 0
+%rep 4
+    vpmovsxbd xmm1,[rsi + 2 + _k*8]
+    vcvtdq2ps xmm1,xmm1
+    vpmovsxbd xmm2,[rsi + 2 + _k*8 + 4]
+    vcvtdq2ps xmm2,xmm2
+    vinsertf128 ymm1,ymm1,xmm2,1
+    vmulps ymm1,ymm1,ymm0
+    vmovaps [rsp + rdx + _k*32],ymm1
+    vmulps ymm2,ymm1,ymm1
+    vaddps ymm15,ymm15,ymm2
+%assign _k (_k + 1)
+%endrep
+    add rsi,34
+    inc ebx
+    cmp ebx,4
+    jb .dq_blk
+
+    ; Horizontal sum ymm15 -> xmm0 = ss
+    vextractf128 xmm1,ymm15,1
+    vaddps xmm0,xmm15,xmm1
+    vhaddps xmm0,xmm0,xmm0
+    vhaddps xmm0,xmm0,xmm0
+    vmulss xmm0,xmm0,[q4_f_inv_128]
+    vsqrtss xmm0,xmm0,xmm0
+    vmulss xmm0,xmm0,[q4_f_09957]       ; s = 0.9957f * sqrt(ss / 128)
+
+    ; 2. 4 iterations of symmetric 4-level Lloyd-Max refinement
+    mov ecx,4
+.lm_it:
+    vucomiss xmm0,xmm11
+    jbe .lm_done
+    vmovss xmm1,[q4_f_1_0]
+    vdivss xmm1,xmm1,xmm0
+    vbroadcastss ymm1,xmm1              ; inv = 1/s
+    vxorps ymm8,ymm8,ymm8               ; num = 0
+    vxorps ymm9,ymm9,ymm9               ; den = 0
+    xor edx,edx
+.lm_vec:
+    vmovaps ymm2,[rsp+rdx]
+    vmulps ymm3,ymm2,ymm1
+    vaddps ymm3,ymm3,ymm10
+    vroundps ymm3,ymm3,0
+    vmaxps ymm3,ymm3,ymm11
+    vminps ymm3,ymm3,ymm12
+    vsubps ymm3,ymm3,ymm10              ; l = c - 1.5f
+    vmulps ymm4,ymm2,ymm3
+    vaddps ymm8,ymm8,ymm4               ; num += wg * l
+    vmulps ymm4,ymm3,ymm3
+    vaddps ymm9,ymm9,ymm4               ; den += l * l
+    add edx,32
+    cmp edx,512
+    jb .lm_vec
+
+    vextractf128 xmm4,ymm8,1
+    vaddps xmm2,xmm8,xmm4
+    vhaddps xmm2,xmm2,xmm2
+    vhaddps xmm2,xmm2,xmm2              ; num
+    vextractf128 xmm4,ymm9,1
+    vaddps xmm3,xmm9,xmm4
+    vhaddps xmm3,xmm3,xmm3
+    vhaddps xmm3,xmm3,xmm3              ; den
+
+    vucomiss xmm2,xmm11
+    jbe .lm_done
+    vucomiss xmm3,xmm11
+    jbe .lm_done
+    vdivss xmm0,xmm2,xmm3               ; s = num / den
+    dec ecx
+    jnz .lm_it
+.lm_done:
+
+    ; 3. Store FP16 scale to g_base[r_in] and compute inv = 1/f16(s)
+    vcvtps2ph xmm1,xmm0,0
+    vmovd eax,xmm1
+    imul rbx,r15,4352
+    add rbx,r13                         ; rbx = g_base
+    mov [rbx + r14*2],ax
+
+    vcvtph2ps xmm0,xmm1
+    vxorps xmm1,xmm1,xmm1
+    vucomiss xmm0,xmm11
+    jbe .inv_ok
+    vmovss xmm1,[q4_f_1_0]
+    vdivss xmm1,xmm1,xmm0
+.inv_ok:
+    vbroadcastss ymm1,xmm1
+
+    ; 4. Quantize 128 floats -> 128 u8 codes in [rsp+512..639]
+    xor edx,edx
+.q_vec:
+    mov rax,rdx
+    shl rax,5
+    vmovaps ymm2,[rsp+rax]
+    vmulps ymm2,ymm2,ymm1
+    vaddps ymm2,ymm2,ymm10
+    vroundps ymm2,ymm2,0
+    vmaxps ymm2,ymm2,ymm11
+    vminps ymm2,ymm2,ymm12
+    vcvtps2dq ymm2,ymm2
+    vextractf128 xmm3,ymm2,1
+    vpackusdw xmm2,xmm2,xmm3
+    vpackuswb xmm2,xmm2,xmm2
+    vmovq [rsp + 512 + rdx*8],xmm2
+    inc edx
+    cmp edx,16
+    jb .q_vec
+
+    ; 5. Pack codes[0..63] -> clo[4] @ +256+r_in*16, codes[64..127] -> chi[4] @ +2304+r_in*16
+    mov rax,r14
+    shl rax,4                           ; r_in * 16
+    lea rdx,[rbx + 256 + rax]
+%assign _w 0
+%rep 4
+    mov eax,[rsp + 512 + _w*16 + 0]
+    mov ecx,[rsp + 512 + _w*16 + 4]
+    shl ecx,2
+    or eax,ecx
+    mov ecx,[rsp + 512 + _w*16 + 8]
+    shl ecx,4
+    or eax,ecx
+    mov ecx,[rsp + 512 + _w*16 + 12]
+    shl ecx,6
+    or eax,ecx
+    mov [rdx + _w*4],eax
+%assign _w (_w + 1)
+%endrep
+
+    mov rax,r14
+    shl rax,4
+    lea rdx,[rbx + 2304 + rax]
+%assign _w 0
+%rep 4
+    mov eax,[rsp + 576 + _w*16 + 0]
+    mov ecx,[rsp + 576 + _w*16 + 4]
+    shl ecx,2
+    or eax,ecx
+    mov ecx,[rsp + 576 + _w*16 + 8]
+    shl ecx,4
+    or eax,ecx
+    mov ecx,[rsp + 576 + _w*16 + 12]
+    shl ecx,6
+    or eax,ecx
+    mov [rdx + _w*4],eax
+%assign _w (_w + 1)
+%endrep
+
+    inc r15d
+    cmp r15d,16
+    jb .g_lp
+
+    inc r14d
+    cmp r14d,128
+    jb .r_lp
+
+    add r13,69632
+    inc r12d
+    test r12d,255
+    jnz .nb_chk
+    push rsi
+    mov al,'.'
+    call emit_serial_only
+    pop rsi
+.nb_chk:
+    cmp r12d,1940
+    jb .nb_lp
+
+    vzeroupper
+    lea rsp,[rbp-40]
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
     ret
 
 ; ============================================================================
@@ -2127,6 +2366,7 @@ q4_flush_ring:
 .fence_ok:
     mov dword [q4_queued_disps],0
     mov dword [q4_ka_idx],0
+    mov dword [q4_ib_rec_mode],0
     pop r11
     pop r10
     pop r8
@@ -2141,6 +2381,8 @@ q4_flush_ring:
     ret
 
 q4_ka_alloc:
+    cmp dword [q4_ib_rec_mode],0
+    jne .ib_ka
     cmp dword [q4_queued_disps],Q4_MAX_BATCH_DISPS
     jb .ok
     call q4_flush_ring
@@ -2154,6 +2396,18 @@ q4_ka_alloc:
     add r9,rax
     mov [q4_cur_ka_va],r9
     mov r9,[q4_arena_cpu]
+    add r9,rax
+    pop rax
+    ret
+.ib_ka:
+    push rax
+    mov eax,[q4_ib_ka_idx]
+    inc dword [q4_ib_ka_idx]
+    shl rax,7                           ; * 128 bytes
+    mov r9,[q4_ib_ka_va]
+    add r9,rax
+    mov [q4_cur_ka_va],r9
+    mov r9,[q4_ib_ka_cpu]
     add r9,rax
     pop rax
     ret
@@ -2303,9 +2557,29 @@ q4_dispatch_b:
     Q4_DW 1
     Q4_DW 0x00008005                    ; Wave32, no ORDERED_APPEND_EN (hrx-loom)
 
+    cmp dword [q4_ib_rec_mode],0
+    jne .ib_append
     mov rsi,rbx
     mov ecx,ebp
     call amd_m2_ring_append
+    jmp .disp_done
+.ib_append:
+    push rdi
+    push rsi
+    push rcx
+    mov edi,[q4_ib_pm4_dw]
+    mov r10,rdi
+    shl r10,2
+    add r10,[q4_ib_pm4_cpu]
+    mov rdi,r10
+    mov rsi,rbx
+    mov ecx,ebp
+    rep movsd
+    add [q4_ib_pm4_dw],ebp
+    pop rcx
+    pop rsi
+    pop rdi
+.disp_done:
     inc dword [q4_queued_disps]
     pop rbp
     pop rbx
@@ -3247,9 +3521,6 @@ q4_verify_b8:
     cmp r14d,8
     jb .b8_emb
 
-    sfence
-    call amd_hdp_flush
-
     ; Allocate 8 candidate checkpoint slots in the 9-slot ring (100% PIC!)
     mov ecx,[q4_cur_slot]
     xor r8d,r8d
@@ -3269,6 +3540,73 @@ q4_verify_b8:
     inc r8d
     cmp r8d,8
     jb .init_slots_b8
+
+%if Q4_USE_PREBAKED_IB
+    ; Patch 20 pos/seq_len dwords in pre-baked KA[cur_slot] + emit ONE PACKET3_INDIRECT_BUFFER!
+    mov eax,[q4_cur_slot]
+    shl rax,7                           ; slot * 16 * 8 = slot * 128 bytes
+    lea r8,[q4_ib_pos_ptrs]
+    add r8,rax
+    lea r9,[q4_ib_seq_ptrs]
+    add r9,rax
+    lea edx,[r13d+1]
+    xor ecx,ecx
+.patch_pos_lp:
+    mov r10,[r8+rcx*8]
+    mov [r10],r13d
+    mov r10,[r9+rcx*8]
+    mov [r10],edx
+    inc ecx
+    cmp ecx,10
+    jb .patch_pos_lp
+
+    sfence
+    call amd_hdp_flush
+
+    mov eax,[q4_cur_slot]
+    lea r8,[q4_ib_dw_cnt]
+    mov ecx,[r8+rax*4]                  ; ib_dw_cnt
+    or ecx,0x00800000                   ; | INDIRECT_BUFFER_VALID (1 << 23)
+    imul rax,rax,Q4_IB_SLOT_STRIDE
+    add rax,Q4_VRAM_IB_OFF
+    mov rdx,M2_VA_BASE
+    add rax,rdx                         ; ib_va
+
+    lea rdi,[amd_m2_pkt_buf]
+    mov dword [rdi+0*4], 0xC0023F00     ; PACKET3(PACKET3_INDIRECT_BUFFER, 2)
+    mov [rdi+1*4], eax                  ; ib_va_lo
+    shr rax,32
+    mov [rdi+2*4], eax                  ; ib_va_hi
+    mov [rdi+3*4], ecx                  ; ib_dw_cnt | (1 << 23)
+    mov rsi,rdi
+    mov ecx,4
+    call amd_m2_ring_append
+
+    mov dword [q4_queued_disps],1
+    mov dword [q4_last_kid],-1
+    mov dword [q4_last_block_x],0
+    call q4_flush_ring
+%else
+    sfence
+    call amd_hdp_flush
+    call q4_verify_b8_body
+    call q4_flush_ring
+%endif
+
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; q4_verify_b8_body(rbx = q4_state_va, r13d = base_pos)
+; Emits all ~913 B=8 verify dispatches (used by both q4_bake_verify_ibs and fallback)
+; ----------------------------------------------------------------------------
+q4_verify_b8_body:
+    push r14
+    push r15
 
     call q4_ka_alloc
     lea rdx,[rbx+Q4_ACT_RES_HC]
@@ -3584,6 +3922,16 @@ q4_verify_b8:
     mov rdx,[r15+Q4Layer.attn_k_norm]
     mov [r9+0x40],rdx
     mov [r9+0x48],r13d
+    cmp dword [q4_ib_rec_mode],0
+    je .b8_no_rec_pos
+    mov eax,[q4_ib_rec_slot]
+    shl rax,4
+    mov ecx,[q4_ib_patch_idx]
+    add rax,rcx
+    lea rdx,[r9+0x48]
+    lea r8,[q4_ib_pos_ptrs]
+    mov [r8+rax*8],rdx
+.b8_no_rec_pos:
     mov dword [r9+0x4C],Q4_ROPE_LOG2_THETA
     Q4_ENQ Q4_KID_QK_NORM_ROPE, (8 * 32), 256, 1
 
@@ -3600,6 +3948,17 @@ q4_verify_b8:
     mov [r9+0x20],rdx
     lea eax,[r13d+1]
     mov [r9+0x28],eax
+    cmp dword [q4_ib_rec_mode],0
+    je .b8_no_rec_seq
+    mov eax,[q4_ib_rec_slot]
+    shl rax,4
+    mov ecx,[q4_ib_patch_idx]
+    inc dword [q4_ib_patch_idx]
+    add rax,rcx
+    lea rdx,[r9+0x28]
+    lea r8,[q4_ib_seq_ptrs]
+    mov [r8+rax*8],rdx
+.b8_no_rec_seq:
     mov dword [r9+0x2C],Q4_ATTN_SCALE_F32
     mov qword [r9+0x30],0
     Q4_ENQ Q4_KID_GQA_GATE_FAST, (8 * 16), 32, 1
@@ -3815,13 +4174,14 @@ q4_verify_b8:
     mov ecx,256
     call q4_run_hc_mix_b8_after_norm
 
-    ; Single-read R=128 LM head (reads 286 MB Q4_0 output.weight ONCE for all 8 tokens!)
+    ; 2-Bit Lloyd-Max head_screen (135.1 MB) -> Top-256 picker -> Exact Q4_0 verify!
+    ; Stage 1: k_head_screen_2bit_b8 (1940 WGs x 128 threads, 32 VGPRs)
     call q4_ka_alloc
     lea rdx,[rbx+Q4_ACT_ARGMAX_VAL]
     mov [r9+0x00],rdx
     lea rdx,[rbx+Q4_ACT_ARGMAX_IDX]
     mov [r9+0x08],rdx
-    mov rdx,[q4_output_w]
+    mov rdx,[q4_w2bit_va]
     mov [r9+0x10],rdx
     lea rdx,[rbx+Q4_ACT_CUR_Q8]
     mov [r9+0x18],rdx
@@ -3829,21 +4189,152 @@ q4_verify_b8:
     mov dword [r9+0x24],1940
     mov dword [r9+0x28],2560
     mov dword [r9+0x2C],0
-    Q4_ENQ Q4_KID_LMHEAD_B8_R128, 1940, 64, 1
+    Q4_ENQ Q4_KID_HEAD_SCREEN_2BIT, 1940, 128, 1
 
+    ; Stage 2: k_head_pick_top4x64 (8 WGs x 64 threads, zero LDS, 256 candidates/tok)
     call q4_ka_alloc
-    mov rdx,[q4_arena_va]
-    add rdx,Q4_SLOT_HOST_ARGMAX
-    mov [r9+0x00],rdx
     lea rdx,[rbx+Q4_ACT_ARGMAX_VAL]
-    mov [r9+0x08],rdx
+    mov [r9+0x00],rdx
     lea rdx,[rbx+Q4_ACT_ARGMAX_IDX]
+    mov [r9+0x08],rdx
+    lea rdx,[rbx+Q4_ACT_HOT_ROWS]
     mov [r9+0x10],rdx
     mov dword [r9+0x18],1940
     mov dword [r9+0x1C],0
-    Q4_ENQ Q4_KID_ARGMAX_PARTIALS, 8, 256, 1
+    Q4_ENQ Q4_KID_HEAD_PICK_TOP4X64, 8, 64, 1
 
-    call q4_flush_ring
+    ; Stage 3: k_head_verify_rows_q4_0_b8 (8 WGs x 64 threads, exact Q4_0 on 256 rows)
+    call q4_ka_alloc
+    lea rdx,[rbx+Q4_ACT_HEAD_OVAL]
+    mov [r9+0x00],rdx
+    mov rdx,[q4_arena_va]
+    add rdx,Q4_SLOT_HOST_ARGMAX
+    mov [r9+0x08],rdx
+    mov rdx,[q4_output_w]
+    mov [r9+0x10],rdx
+    lea rdx,[rbx+Q4_ACT_CUR_Q8]
+    mov [r9+0x18],rdx
+    lea rdx,[rbx+Q4_ACT_HOT_ROWS]
+    mov [r9+0x20],rdx
+    mov dword [r9+0x28],256
+    mov dword [r9+0x2C],2560
+    mov qword [r9+0x30],0
+    Q4_ENQ Q4_KID_HEAD_VERIFY_Q4_0_B8, 8, 64, 1
+
+    pop r15
+    pop r14
+    ret
+
+; ----------------------------------------------------------------------------
+; q4_bake_verify_ibs() - Pre-bake all 9 static Verify B=8 Indirect Buffers +
+; 9 static Kernarg tables in VRAM (Q4_VRAM_IB_OFF, 384 KiB/slot) and record
+; the 20 pos/seq_len patch pointers per slot!
+; ----------------------------------------------------------------------------
+q4_bake_verify_ibs:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+
+    mov rbx,[q4_state_va]
+    xor r12d,r12d                       ; slot = 0..8
+.bake_lp:
+    mov [q4_cur_slot],r12d
+    mov [q4_ib_rec_slot],r12d
+    mov dword [q4_ib_rec_mode],1
+    mov dword [q4_ib_patch_idx],0
+    mov dword [q4_ib_pm4_dw],0
+    mov dword [q4_ib_ka_idx],0
+    mov dword [q4_queued_disps],0
+    mov dword [q4_last_kid],-1
+    mov dword [q4_last_block_x],0
+
+    ; Set recurrent state pointers for cur_slot = r12d
+    mov rax,r12
+    shl rax,26
+    add rax,rbx
+    mov [q4_gdn_cur],rax
+    lea rdx,[rax+Q4_ST_GDN_CONV]
+    mov [q4_conv_cur],rdx
+    lea rdx,[rax+Q4_ST_PLE_CONV]
+    mov [q4_ple_cur],rdx
+
+    ; Populate q4_b8_slots[0..7] & q4_b8_bases[0..7] for cur_slot = r12d
+    mov ecx,r12d
+    xor r8d,r8d
+    lea r9,[q4_b8_slots]
+    lea r10,[q4_b8_bases]
+.bk_slots:
+    inc ecx
+    cmp ecx,Q4_ST_N_SLOTS
+    jb .bk_sl_ok
+    xor ecx,ecx
+.bk_sl_ok:
+    mov [r9+r8*4],ecx
+    mov rax,rcx
+    shl rax,26
+    add rax,rbx
+    mov [r10+r8*8],rax
+    inc r8d
+    cmp r8d,8
+    jb .bk_slots
+
+    ; Setup IB[slot] PM4 & KA VRAM pointers
+    mov rax,r12
+    imul rax,rax,Q4_IB_SLOT_STRIDE
+    add rax,Q4_VRAM_IB_OFF
+    mov rdx,[gpu_bar0]
+    add rdx,rax
+    mov [q4_ib_pm4_cpu],rdx
+    lea rcx,[rdx+Q4_IB_KA_OFFSET]
+    mov [q4_ib_ka_cpu],rcx
+    mov rdx,M2_VA_BASE
+    add rdx,rax
+    add rdx,Q4_IB_KA_OFFSET
+    mov [q4_ib_ka_va],rdx
+
+    xor r13d,r13d                       ; base_pos = 0 (patched at runtime)
+    call q4_verify_b8_body
+
+    ; Pad IB[slot] up to multiple of 8 dwords with 1-dw TYPE-3 NOP (0xFFFF1000)
+    mov eax,[q4_ib_pm4_dw]
+    mov rdx,[q4_ib_pm4_cpu]
+.pad8:
+    test eax,7
+    jz .pad_done
+    mov dword [rdx+rax*4], 0xFFFF1000
+    inc eax
+    jmp .pad8
+.pad_done:
+    mov [q4_ib_pm4_dw],eax
+    lea r8,[q4_ib_dw_cnt]
+    mov [r8+r12*4],eax
+
+    inc r12d
+    cmp r12d,Q4_ST_N_SLOTS
+    jb .bake_lp
+
+    mov dword [q4_ib_rec_mode],0
+    mov dword [q4_queued_disps],0
+    mov dword [q4_ka_idx],0
+    mov dword [q4_ib_rec_mode],0
+    mov dword [q4_last_kid],-1
+    mov dword [q4_last_block_x],0
+    sfence
+    call amd_hdp_flush
+
+    say k_q4_ib_baked
+    mov eax,[q4_ib_dw_cnt]
+    push rax
+    call q4_print_dec
+    say k_q4_ib_dw_u
+    pop rax
+    shl rax,2                           ; bytes
+    add rax,1023
+    shr rax,10                          ; KiB
+    call q4_print_dec
+    say k_q4_ib_kib_u
 
     pop r15
     pop r14
@@ -4896,6 +5387,7 @@ amd_qwen4_run:
 
     mov dword [q4_queued_disps],0
     mov dword [q4_ka_idx],0
+    mov dword [q4_ib_rec_mode],0
 
 %macro Q4_LOAD_K 2                      ; kid, blob_label (slot = kid * 0x2000)
     mov edi,%1
@@ -4965,12 +5457,18 @@ amd_qwen4_run:
     Q4_LOAD_K DF_KID_GEMV_Q8_B8,         df_bk_gemv_q8_b8
     Q4_LOAD_K DF_KID_LMHEAD_B7_TOPK16,   df_bk_lmhead_b7_topk16
     Q4_LOAD_K DF_KID_TOPK16_S2_R128,     df_bk_topk16_s2_r128
+    Q4_LOAD_K Q4_KID_HEAD_SCREEN_2BIT,   q4_bk_head_screen_2bit
+    Q4_LOAD_K Q4_KID_HEAD_PICK_TOP4X64,  q4_bk_head_pick_top4x64
+    Q4_LOAD_K Q4_KID_HEAD_VERIFY_Q4_0_B8,q4_bk_head_verify_q4_0_b8
 
     sfence
     call amd_hdp_flush
     call q4_init_sh_state
 
     call q4_init_models
+%if Q4_USE_PREBAKED_IB
+    call q4_bake_verify_ibs
+%endif
     call q4_tok_init
 
     ; Benchmark 1: GPU explanation (56 tok)
@@ -5012,6 +5510,11 @@ q4_kvalues_iq4nl:   db -127, -104, -83, -65, -49, -35, -22, -10
 align 4, db 0
 q4_f_7_0:           dd 0x40E00000
 q4_f_inv_7:         dd 0x3E124925
+q4_f_1_0:           dd 1.0
+q4_f_1_5:           dd 1.5
+q4_f_3_0:           dd 3.0
+q4_f_inv_128:       dd 0.0078125
+q4_f_09957:         dd 0.9957
 
 k_q4_ple_mult:      db 'qwen4exp.ple.layer_multipliers',0
 k_q4_ple_off:       db 'qwen4exp.ple.head_offsets',0
@@ -5082,6 +5585,10 @@ k_q4_banner:        db '=== QWEN4-35B-A3B + DFLASH2 (B=8) ZERO-LINUX BARE-METAL 
 k_q4_uploading:     db 'QWEN4-DF2: Uploading Shard 1 weights to 32 GiB GDDR6 BAR0 WC VRAM: ',0
 k_df_uploading:     db 'QWEN4-DF2: Uploading DFlash2 Q8_0 weights (272 MiB) to VRAM...',13,10,0
 k_q4_uploaded:      db 'QWEN4-DF2: VRAM upload complete! Repacking Q4_0 trunk + BF16 routers...',13,10,0
+k_q4_build_w2bit:   db 'QWEN4-DF2: Building 135.1 MB Lloyd-Max 2-bit head_screen shadow (W_2bit): ',0
+k_q4_ib_baked:      db 'QWEN4-DF2: Pre-baked 9x Verify B=8 IBs (PACKET3_INDIRECT_BUFFER): ',0
+k_q4_ib_dw_u:       db ' dw (',0
+k_q4_ib_kib_u:      db ' KiB/slot, 20 patch pts)',13,10,0
 k_q4_prompt_hdr:    db 'Prompt: ',0
 k_q4_prefill:       db 'QWEN4-DF2: Prefilling prompt tokens + absorbing DFlash2 taps...',13,10,0
 k_q4_gen_hdr:       db '--- Qwen4-35B-A3B + DFlash2 Output ---',13,10,0
@@ -5174,3 +5681,6 @@ Q4_INCBIN_K df_bk_causal_gqa,        "build/qwen4_df_k/k_df_causal_gqa.bin"
 Q4_INCBIN_K df_bk_gemv_q8_b8,        "build/qwen4_df_k/k_df_gemv_q8_b8.bin"
 Q4_INCBIN_K df_bk_lmhead_b7_topk16,  "build/qwen4_df_k/k_df_lmhead_q4_0_b7_topk16_r128.bin"
 Q4_INCBIN_K df_bk_topk16_s2_r128,    "build/qwen4_df_k/k_df_topk16_s2_r128.bin"
+Q4_INCBIN_K q4_bk_head_screen_2bit,  "build/qwen4_df_k/k_head_screen_2bit_b8.bin"
+Q4_INCBIN_K q4_bk_head_pick_top4x64, "build/qwen4_df_k/k_head_pick_top4x64.bin"
+Q4_INCBIN_K q4_bk_head_verify_q4_0_b8,"build/qwen4_df_k/k_head_verify_rows_q4_0_b8.bin"

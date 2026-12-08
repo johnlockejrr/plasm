@@ -9,6 +9,7 @@ Q4_KDIR  := ../kernels/gfx1201/qwen4/kernels
 Q4_KOUT  := $(BUILD)/qwen4_k
 DF_Q4DIR := ../kernels/gfx1201/qwen4-dflash2/q4_kernels
 DF_KDIR  := ../kernels/gfx1201/qwen4-dflash2/kernels
+EXL3_KDIR := ../kernels/gfx1201/qwen4-exl3/kernels
 DF_KOUT  := $(BUILD)/qwen4_df_k
 RDNA_PY  := ../toolchain/rdna.py
 RDNA_INC := ../toolchain/rdna4_gfx12.inc
@@ -53,9 +54,13 @@ DF_KERNELS := \
 	k_df_qk_norm_rope k_df_causal_gqa k_df_gemv_q8_b8 \
 	k_df_lmhead_q4_0_b7_topk16_r128 k_df_topk16_s2_r128
 
-DF_Q4_BINS := $(addprefix $(DF_KOUT)/,$(addsuffix .bin,$(DF_Q4_KERNELS)))
-DF_K_BINS  := $(addprefix $(DF_KOUT)/,$(addsuffix .bin,$(DF_KERNELS)))
-DF_ALL_BINS := $(DF_Q4_BINS) $(DF_K_BINS)
+DF_EXL3_KERNELS := \
+	k_head_screen_2bit_b8 k_head_pick_top4x64 k_head_verify_rows_q4_0_b8
+
+DF_Q4_BINS   := $(addprefix $(DF_KOUT)/,$(addsuffix .bin,$(DF_Q4_KERNELS)))
+DF_K_BINS    := $(addprefix $(DF_KOUT)/,$(addsuffix .bin,$(DF_KERNELS)))
+DF_EXL3_BINS := $(addprefix $(DF_KOUT)/,$(addsuffix .bin,$(DF_EXL3_KERNELS)))
+DF_ALL_BINS  := $(DF_Q4_BINS) $(DF_K_BINS) $(DF_EXL3_BINS)
 
 EFI_SRCS := \
 	efi/entry.asm efi/pe32plus.inc efi/console.inc efi/runtime.inc \
@@ -79,6 +84,9 @@ $(DF_Q4_BINS): $(DF_KOUT)/%.bin: $(DF_Q4DIR)/%.asm $(RDNA_INC) | $(DF_KOUT)
 
 $(DF_K_BINS): $(DF_KOUT)/%.bin: $(DF_KDIR)/%.asm $(RDNA_INC) | $(DF_KOUT)
 	$(NASM) -I $(DF_KDIR)/ -f bin -o $@ $<
+
+$(DF_EXL3_BINS): $(DF_KOUT)/%.bin: $(EXL3_KDIR)/%.asm $(RDNA_INC) | $(DF_KOUT)
+	$(NASM) -I $(EXL3_KDIR)/ -f bin -o $@ $<
 
 verify-q4-kernels: $(Q4_BINS)
 	@pass=0; total=0; \
