@@ -62,11 +62,11 @@
   <rect x="280" y="170" width="417" height="36" rx="6" fill="url(#bar2)"/>
   <text x="707" y="193" fill="#7dd3fc" font-size="14" font-weight="700">347.82</text>
 
-  <!-- Row 3: Bare-Metal UEFI + DFlash2 Live (308.12 tok/s -> 369.7 px) -->
+  <!-- Row 3: Bare-Metal UEFI + DFlash2 Live (313.81 tok/s -> 376.6 px) -->
   <text x="266" y="254" fill="#f472b6" font-size="13" font-weight="700" text-anchor="end">Bare-Metal UEFI (DFlash2)</text>
-  <text x="266" y="270" fill="#94a3b8" font-size="10" text-anchor="end">BOOTX64_QWEN4_DFLASH2.EFI · Zero Linux</text>
-  <rect x="280" y="236" width="370" height="36" rx="6" fill="url(#barBmDf)"/>
-  <text x="660" y="259" fill="#f472b6" font-size="14" font-weight="700">308.12</text>
+  <text x="266" y="270" fill="#94a3b8" font-size="10" text-anchor="end">IB Replay + 2-bit Head · Zero Linux</text>
+  <rect x="280" y="236" width="377" height="36" rx="6" fill="url(#barBmDf)"/>
+  <text x="667" y="259" fill="#f472b6" font-size="14" font-weight="700">313.81</text>
 
   <!-- Row 4: EXL3 QTIP 4-bit Trellis (266.11 tok/s -> 319.3 px) -->
   <text x="266" y="320" fill="#f8fafc" font-size="13" font-weight="700" text-anchor="end">EXL3 4.36bpw (DFlash2)</text>

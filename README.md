@@ -14,7 +14,7 @@ Plasm executes directly on AMD RDNA4 GPUs (Radeon AI PRO R9700 / RX 9070 XT) and
 | :--- | :--- | :--- | :--- | ---: |
 | `qwen4_dflash2_kfd_cpu` | Linux `/dev/kfd` + AVX-512 CPU Drafter | GGUF UD-Q4_K_M | DFlash2 (`B=16`) | **367.81 tok/s** |
 | `qwen4_dflash2_kfd` | Linux `/dev/kfd` (Pure GPU) | GGUF UD-Q4_K_M | DFlash2 (`B=16`) | **347.82 tok/s** |
-| `BOOTX64_QWEN4_DFLASH2.EFI` | **Bare-Metal UEFI** (No OS · `13.5–13.7 ms` verify) | GGUF UD-Q4_K_M | DFlash2 (`B=8`) | **308.12 tok/s** |
+| `BOOTX64_QWEN4_DFLASH2.EFI` | **Bare-Metal UEFI** (IB Replay + 2-bit Head · `13.16–13.43 ms` verify) | GGUF UD-Q4_K_M | DFlash2 (`B=8`) | **313.81 tok/s** |
 | `BOOTX64_QWEN4.EFI` | **Bare-Metal UEFI** (No OS) | GGUF UD-Q4_K_M | MTP=3 (`B=4`) | **214.19 tok/s** |
 | `qwen4_exl3_kfd_cpu` / `qwen4_exl3_kfd` | Linux `/dev/kfd` (Split-K/U + 256-WG exact LM head) | EXL3 4.36 bpw | DFlash2 (`--draft cpu` / `gpu`) | **266.11 / 253.96 tok/s** |
 
@@ -54,7 +54,7 @@ plasm/
 ### Bare-Metal UEFI (`BOOTX64_QWEN4_DFLASH2.EFI` & `BOOTX64_QWEN4.EFI`)
 ```bash
 cd baremetal
-make -j qwen4-dflash2-efi  # Assembles & rdna.py-verifies all 60 Wave32 kernels + builds build/BOOTX64_QWEN4_DFLASH2.EFI
+make -j qwen4-dflash2-efi  # Assembles & rdna.py-verifies all 63 Wave32 kernels + builds build/BOOTX64_QWEN4_DFLASH2.EFI
 make -j qwen4-efi          # Assembles & rdna.py-verifies all 55 Wave32 kernels + builds build/BOOTX64_QWEN4.EFI
 make test-gpuvm            # Offline 4-level GFX12 GPUVM unit test
 ```
