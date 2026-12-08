@@ -368,9 +368,18 @@ rt_map_2m_range:
     pop rbx
     ret
 
-; Minimal exception handler: print message and shut down cleanly
+; Minimal exception handler: print faulting RIP/RSP and shut down cleanly
 rt_exc_handler:
+    mov r12,[rsp]
+    mov r13,rsp
     say k_rt_exc
+    say k_rt_exc_rip
+    mov rax,r12
+    call hex
+    say k_rt_exc_rsp
+    mov rax,r13
+    call hex
+    call nl
     jmp acpi_shutdown
 
 ; ----------------------------------------------------------------------------
@@ -407,4 +416,6 @@ rt_gdt_end:
 
 k_efi_fatal:    db 'PLASM EFI FATAL status=',0
 k_model_bad:    db 'PLASM FATAL: invalid MODEL.DAT header',13,10,0
-k_rt_exc:       db 13,10,'PLASM FATAL: CPU exception',13,10,0
+k_rt_exc:       db 13,10,'PLASM FATAL: CPU exception',0
+k_rt_exc_rip:   db ' RIP=',0
+k_rt_exc_rsp:   db ' RSP=',0

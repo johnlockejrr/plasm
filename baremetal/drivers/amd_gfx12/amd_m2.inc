@@ -909,30 +909,30 @@ amd_m2_setup_compute_gpuvm:
     or rax,rbx
     mov [r12 + M2_VRAM_PTB_OFF + 2*8],rax
 
-%ifdef QWEN4_ENGINE
-    ; Map 24+ GiB of contiguous flat VRAM (0x0200_0000 .. 0x6_3FFF_FFFF) via
-    ; 25 x 4 KiB PDB0 pages at M2_VRAM_PTB_POOL_OFF using 2 MiB huge-page leaves
+%ifdef HAVE_QWEN4
+    ; Map 26 GiB of contiguous flat VRAM (0x0200_0000 .. 0x6_7FFF_FFFF) via
+    ; 26 x 4 KiB PDB0 pages at M2_VRAM_PTB_POOL_OFF using 2 MiB huge-page leaves
     ; (AMDGPU_PDE_PTE_GFX12 | FRAG(9) | MTYPE_NC(0) | VALID|EXEC|READ|WRITE).
     ;   - PDB0[0][0]       -> M2_VRAM_PTB_OFF (4 KiB leaves for k_smoke)
     ;   - PDB0[0][16..511] -> 496 x 2 MiB huge pages (0x0200_0000 .. 0x3FFF_FFFF)
-    ;   - PDB0[1..24][0..511] -> 24 * 512 x 2 MiB huge pages (0x4000_0000 .. 0x6_3FFF_FFFF)
+    ;   - PDB0[1..25][0..511] -> 25 * 512 x 2 MiB huge pages (0x4000_0000 .. 0x6_7FFF_FFFF)
     push rdx
     push rsi
     push rdi
     push r8
-    ; Zero 25 x 4 KiB PDB0 pool
+    ; Zero 26 x 4 KiB PDB0 pool
     lea rdi,[r12 + M2_VRAM_PTB_POOL_OFF]
     xor eax,eax
-    mov ecx,(25 * 4096) / 8
+    mov ecx,(26 * 4096) / 8
     rep stosq
 
     ; r8 = 2 MiB huge-page leaf flags (rbx | FRAG(9))
     mov r8,rbx
     or r8,(9 << AMD_PTE_FRAG_SHIFT)
 
-    xor edx,edx                         ; g = 0..24 (GiB index)
+    xor edx,edx                         ; g = 0..25 (GiB index)
 .q4_gib_lp:
-    cmp edx,25
+    cmp edx,26
     jae .q4_gib_done
     mov rsi,rdx
     shl rsi,12
@@ -1209,7 +1209,7 @@ amd_m2_init:
     call amd_field_reg
     call nl
 
-%ifdef QWEN4_ENGINE
+%ifdef HAVE_QWEN4
     ; Proceed directly into Bare-Metal Qwen4-35B-A3B Inference if GGUF shards loaded!
     call amd_qwen4_run
 %else
@@ -1259,8 +1259,8 @@ amd_m2_k_smoke:
     dd 0xee068000, 0x00800000, 0x00000000
     dd 0xbfb00000
 
-%ifdef QWEN4_ENGINE
-k_m2a_banner:    db 'M2-AMD: Starting Direct MEC HQD (256K Ring + 24 GiB Huge-Page GPUVM) + k_smoke...',13,10,0
+%ifdef HAVE_QWEN4
+k_m2a_banner:    db 'M2-AMD: Starting Direct MEC HQD (256K Ring + 26 GiB Huge-Page GPUVM) + k_smoke...',13,10,0
 %else
 k_m2a_banner:    db 'M2-AMD: Starting Direct MEC HQD (64K Ring + 2 GiB GPUVM) + k_smoke...',13,10,0
 %endif

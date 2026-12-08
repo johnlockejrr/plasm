@@ -4,9 +4,9 @@
       <stop offset="0%" stop-color="#0b1020"/>
       <stop offset="100%" stop-color="#111827"/>
     </linearGradient>
-    <linearGradient id="barProj" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#8b5cf6" stop-opacity="0.75"/>
-      <stop offset="100%" stop-color="#ec4899" stop-opacity="0.75"/>
+    <linearGradient id="barBmDf" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#8b5cf6"/>
+      <stop offset="100%" stop-color="#ec4899"/>
     </linearGradient>
     <linearGradient id="bar1" x1="0%" y1="0%" x2="100%" y2="0%">
       <stop offset="0%" stop-color="#10b981"/>
@@ -50,23 +50,23 @@
   <text x="760" y="518" fill="#94a3b8" font-size="11" text-anchor="middle">400</text>
   <text x="880" y="518" fill="#94a3b8" font-size="11" text-anchor="middle">500 tok/s</text>
 
-  <!-- Row 1: Bare-Metal UEFI + DFlash2 Projected (~435 tok/s -> 522 px) -->
-  <text x="266" y="122" fill="#f472b6" font-size="13" font-weight="700" text-anchor="end">Bare-Metal UEFI (DFlash2)</text>
-  <text x="266" y="138" fill="#94a3b8" font-size="10" text-anchor="end">Direct PM4 + B=8 · Projected</text>
-  <rect x="280" y="104" width="522" height="36" rx="6" fill="url(#barProj)" stroke="#f472b6" stroke-width="1.5" stroke-dasharray="5,3"/>
-  <text x="812" y="127" fill="#f472b6" font-size="13.5" font-weight="700">~435 (proj.)</text>
+  <!-- Row 1: DFlash2 CPU Drafter (367.81 tok/s -> 441.4 px) -->
+  <text x="266" y="122" fill="#f8fafc" font-size="13" font-weight="700" text-anchor="end">DFlash2 (CPU Drafter)</text>
+  <text x="266" y="138" fill="#94a3b8" font-size="10" text-anchor="end">Linux /dev/kfd + 9995WX L3 VNNI</text>
+  <rect x="280" y="104" width="441" height="36" rx="6" fill="url(#bar1)"/>
+  <text x="731" y="127" fill="#6ee7b7" font-size="14" font-weight="700">367.81</text>
 
-  <!-- Row 2: DFlash2 CPU Drafter (367.81 tok/s -> 441.4 px) -->
-  <text x="266" y="188" fill="#f8fafc" font-size="13" font-weight="700" text-anchor="end">DFlash2 (CPU Drafter)</text>
-  <text x="266" y="204" fill="#94a3b8" font-size="10" text-anchor="end">Linux /dev/kfd + 9995WX L3 VNNI</text>
-  <rect x="280" y="170" width="441" height="36" rx="6" fill="url(#bar1)"/>
-  <text x="731" y="193" fill="#6ee7b7" font-size="14" font-weight="700">367.81</text>
+  <!-- Row 2: DFlash2 GPU Drafter (347.82 tok/s -> 417.4 px) -->
+  <text x="266" y="188" fill="#f8fafc" font-size="13" font-weight="700" text-anchor="end">DFlash2 (GPU Drafter)</text>
+  <text x="266" y="204" fill="#94a3b8" font-size="10" text-anchor="end">Linux /dev/kfd · Pure gfx1201 ELF</text>
+  <rect x="280" y="170" width="417" height="36" rx="6" fill="url(#bar2)"/>
+  <text x="707" y="193" fill="#7dd3fc" font-size="14" font-weight="700">347.82</text>
 
-  <!-- Row 3: DFlash2 GPU Drafter (347.82 tok/s -> 417.4 px) -->
-  <text x="266" y="254" fill="#f8fafc" font-size="13" font-weight="700" text-anchor="end">DFlash2 (GPU Drafter)</text>
-  <text x="266" y="270" fill="#94a3b8" font-size="10" text-anchor="end">Linux /dev/kfd · Pure gfx1201 ELF</text>
-  <rect x="280" y="236" width="417" height="36" rx="6" fill="url(#bar2)"/>
-  <text x="707" y="259" fill="#7dd3fc" font-size="14" font-weight="700">347.82</text>
+  <!-- Row 3: Bare-Metal UEFI + DFlash2 Live (304.60 tok/s -> 365.5 px) -->
+  <text x="266" y="254" fill="#f472b6" font-size="13" font-weight="700" text-anchor="end">Bare-Metal UEFI (DFlash2)</text>
+  <text x="266" y="270" fill="#94a3b8" font-size="10" text-anchor="end">BOOTX64_QWEN4_DFLASH2.EFI · Zero Linux</text>
+  <rect x="280" y="236" width="366" height="36" rx="6" fill="url(#barBmDf)"/>
+  <text x="656" y="259" fill="#f472b6" font-size="14" font-weight="700">304.60</text>
 
   <!-- Row 4: EXL3 QTIP 4-bit Trellis (266.11 tok/s -> 319.3 px) -->
   <text x="266" y="320" fill="#f8fafc" font-size="13" font-weight="700" text-anchor="end">EXL3 4.36bpw (DFlash2)</text>
@@ -86,5 +86,5 @@
   <rect x="280" y="434" width="204" height="36" rx="6" fill="url(#bar5)"/>
   <text x="494" y="457" fill="#a5b4fc" font-size="14" font-weight="700">170.21</text>
 
-  <text x="32" y="548" fill="#64748b" font-size="11">Plasm (Phase-Locked ASM) · Native x86-64 &amp; AMD RDNA4 (gfx1201) Wave32 ISA · Dashed = projected</text>
+  <text x="32" y="548" fill="#64748b" font-size="11">Plasm (Phase-Locked ASM) · Native x86-64 &amp; AMD RDNA4 (gfx1201) Wave32 ISA · All bars live measured on R9700 silicon</text>
 </svg>

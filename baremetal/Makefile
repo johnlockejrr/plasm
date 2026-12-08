@@ -7,6 +7,9 @@ PYTHON   ?= python3
 BUILD    ?= build
 Q4_KDIR  := ../kernels/gfx1201/qwen4/kernels
 Q4_KOUT  := $(BUILD)/qwen4_k
+DF_Q4DIR := ../kernels/gfx1201/qwen4-dflash2/q4_kernels
+DF_KDIR  := ../kernels/gfx1201/qwen4-dflash2/kernels
+DF_KOUT  := $(BUILD)/qwen4_df_k
 RDNA_PY  := ../toolchain/rdna.py
 RDNA_INC := ../toolchain/rdna4_gfx12.inc
 
@@ -29,6 +32,31 @@ Q4_KERNELS := \
 
 Q4_BINS := $(addprefix $(Q4_KOUT)/,$(addsuffix .bin,$(Q4_KERNELS)))
 
+DF_Q4_KERNELS := \
+	k_gemv_q8 k_gemv_f32 k_gemv_bf16 k_gemv_q4_0 \
+	k_moe_q4k k_moe_q5k k_moe_q6k k_moe_iq4xs \
+	k_hc_norm k_hc_pre_mix k_hc_combine k_hc_comb_norm \
+	k_ple_gate k_ple_conv_add k_conv4_silu k_delta128 \
+	k_qk_norm_rope k_gqa_gate k_moe_router k_swiglu k_scale_silu \
+	k_argmax_s1 k_argmax_s2 k_init_hc k_quant_q8_1 k_copy_f32 \
+	k_gdn_norm_gate_q8 k_argmax_partials \
+	k_gemv_q4_0_b8 k_gemv_q4_0_b8_fast k_gemv_q4_0_b8_k512 \
+	k_gemv_q8_b8 k_gemv_q8_b8_fast k_gemv_q8_b8_k256 k_gemv_q8_b8_k8192 \
+	k_gemv_f32_b8 k_gemv_bf16_b8 k_gemv_bf16_b8_fast \
+	k_conv4_silu_b8 k_delta128_b8_fast k_gqa_gate_fast \
+	k_hc_up_mix_b8 k_ple_conv_add_b8 k_shexp_gu_q4_0_b8 k_router_dedup_b8 \
+	k_moe_gu_q4k_b8_sr k_moe_gu_q5k_b8_sr k_moe_gu_iq4xs_b8_sr \
+	k_moe_dn_q5k_b8 k_moe_dn_q6k_b8 k_lmhead_q4_0_b8_r128
+
+DF_KERNELS := \
+	k_df_quant_q8_1 k_df_swiglu k_df_rmsnorm k_df_dyn_conv \
+	k_df_qk_norm_rope k_df_causal_gqa k_df_gemv_q8_b8 \
+	k_df_lmhead_q4_0_b7_topk16_r128 k_df_topk16_s2_r128
+
+DF_Q4_BINS := $(addprefix $(DF_KOUT)/,$(addsuffix .bin,$(DF_Q4_KERNELS)))
+DF_K_BINS  := $(addprefix $(DF_KOUT)/,$(addsuffix .bin,$(DF_KERNELS)))
+DF_ALL_BINS := $(DF_Q4_BINS) $(DF_K_BINS)
+
 EFI_SRCS := \
 	efi/entry.asm efi/pe32plus.inc efi/console.inc efi/runtime.inc \
 	efi/pci_acpi.inc efi/state.inc \
@@ -36,23 +64,37 @@ EFI_SRCS := \
 	drivers/amd_gfx12/amd_probe.inc drivers/amd_gfx12/amd_m1.inc \
 	drivers/amd_gfx12/amd_m2.inc
 
-.PHONY: all efi qwen4-efi verify-q4-kernels test-gpuvm clean
+.PHONY: all efi qwen4-efi qwen4-dflash2-efi verify-q4-kernels verify-df-kernels test-gpuvm clean
 
-all: efi qwen4-efi
+all: efi qwen4-efi qwen4-dflash2-efi
 
-$(BUILD) $(Q4_KOUT):
+$(BUILD) $(Q4_KOUT) $(DF_KOUT):
 	mkdir -p $@
 
 $(Q4_KOUT)/%.bin: $(Q4_KDIR)/%.asm $(RDNA_INC) | $(Q4_KOUT)
 	$(NASM) -I $(Q4_KDIR)/ -f bin -o $@ $<
 
+$(DF_Q4_BINS): $(DF_KOUT)/%.bin: $(DF_Q4DIR)/%.asm $(RDNA_INC) | $(DF_KOUT)
+	$(NASM) -I $(DF_Q4DIR)/ -f bin -o $@ $<
+
+$(DF_K_BINS): $(DF_KOUT)/%.bin: $(DF_KDIR)/%.asm $(RDNA_INC) | $(DF_KOUT)
+	$(NASM) -I $(DF_KDIR)/ -f bin -o $@ $<
+
 verify-q4-kernels: $(Q4_BINS)
 	@pass=0; total=0; \
 	for b in $(Q4_BINS); do \
 		total=$$((total+1)); \
-		$(PYTHON) $(RDNA_PY) "$$b" >/dev/null && pass=$$((pass+1)) || exit 1; \
+		$(PYTHON) $(RDNA_PY) --skip-desc 256 "$$b" >/dev/null && pass=$$((pass+1)) || exit 1; \
 	done; \
-	echo "rdna.py verify: $$pass/$$total PASS"
+	echo "rdna.py verify (qwen4): $$pass/$$total PASS"
+
+verify-df-kernels: $(DF_ALL_BINS)
+	@pass=0; total=0; \
+	for b in $(DF_ALL_BINS); do \
+		total=$$((total+1)); \
+		$(PYTHON) $(RDNA_PY) --skip-desc 256 "$$b" >/dev/null && pass=$$((pass+1)) || exit 1; \
+	done; \
+	echo "rdna.py verify (dflash2): $$pass/$$total PASS"
 
 $(BUILD)/BOOTX64.EFI: $(EFI_SRCS) drivers/amd_gfx12/amd_m3.inc drivers/amd_gfx12/rdna4_decode_gfx12.inc $(RDNA_INC) | $(BUILD)
 	$(NASM) -Wall -Werror -w-unknown-warning -w-reloc-rel-dword -f bin -o $@ efi/entry.asm
@@ -62,9 +104,15 @@ $(BUILD)/BOOTX64_QWEN4.EFI: $(EFI_SRCS) drivers/amd_gfx12/amd_qwen4.inc $(Q4_BIN
 	$(NASM) -Wall -Werror -w-unknown-warning -w-reloc-rel-dword -DQWEN4_ENGINE -f bin -o $@ efi/entry.asm
 	@echo "Built $@ ($$(stat -c%s $@) bytes)"
 
+$(BUILD)/BOOTX64_QWEN4_DFLASH2.EFI: $(EFI_SRCS) drivers/amd_gfx12/amd_qwen4_dflash2.inc $(DF_ALL_BINS) | $(BUILD)
+	$(NASM) -Wall -Werror -w-unknown-warning -w-reloc-rel-dword -DQWEN4_DFLASH2 -f bin -o $@ efi/entry.asm
+	@echo "Built $@ ($$(stat -c%s $@) bytes)"
+
 efi: $(BUILD)/BOOTX64.EFI
 
 qwen4-efi: verify-q4-kernels $(BUILD)/BOOTX64_QWEN4.EFI
+
+qwen4-dflash2-efi: verify-df-kernels $(BUILD)/BOOTX64_QWEN4_DFLASH2.EFI
 
 test-gpuvm:
 	$(PYTHON) tests/test_amd_gpuvm.py

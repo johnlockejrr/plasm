@@ -19,6 +19,12 @@ bits 64
 default rel
 
 %define GUEST 1
+%ifdef QWEN4_ENGINE
+%define HAVE_QWEN4 1
+%endif
+%ifdef QWEN4_DFLASH2
+%define HAVE_QWEN4 1
+%endif
 
 %macro say 1
     lea rdi,[%1]
@@ -79,7 +85,7 @@ efi_main:
 
     ; 3. Load firmware bundle (::/AMDFW.DAT) + model weights pre-ExitBootServices
     call load_amdfw_bundle
-%ifdef QWEN4_ENGINE
+%ifdef HAVE_QWEN4
     call amd_qwen4_load_shards_uefi
 %endif
 
@@ -120,7 +126,9 @@ efi_main:
     jmp acpi_shutdown
 
 k_plasm_banner:
-%ifdef QWEN4_ENGINE
+%ifdef QWEN4_DFLASH2
+    db 13,10,'=== Plasm (pl.asm) Bare-Metal RDNA4 (gfx1201) Qwen4-35B-A3B + DFlash2 (B=8) ===',13,10,0
+%elifdef QWEN4_ENGINE
     db 13,10,'=== Plasm (pl.asm) Bare-Metal RDNA4 (gfx1201) Qwen4-35B-A3B ===',13,10,0
 %else
     db 13,10,'=== Plasm (pl.asm) Bare-Metal RDNA4 (gfx1201) Qwen3-0.6B ===',13,10,0
@@ -139,7 +147,9 @@ k_plasm_done:
 %include "drivers/amd_gfx12/amd_probe.inc"
 %include "drivers/amd_gfx12/amd_m1.inc"
 %include "drivers/amd_gfx12/amd_m2.inc"
-%ifdef QWEN4_ENGINE
+%ifdef QWEN4_DFLASH2
+%include "drivers/amd_gfx12/amd_qwen4_dflash2.inc"
+%elifdef QWEN4_ENGINE
 %include "drivers/amd_gfx12/amd_qwen4.inc"
 %else
 %include "drivers/amd_gfx12/rdna4_decode_gfx12.inc"

@@ -10,7 +10,7 @@ k_bytes:            db ' bytes=',0
 k_crc:              db ' crc=',0
 k_m3_smoke_prompt:  db 'What is 2+2?',0
 
-%ifndef QWEN4_ENGINE
+%ifndef HAVE_QWEN4
 k_ui_you:           db 13,10,'User: ',0
 k_ui_qwen:          db 13,10,'Plasm: ',0
 k_ui_stat0:         db 13,10,'[',0
@@ -161,7 +161,95 @@ amd_m2_wptr:        resq 1
 amd_m2_fence_seq:   resq 1
 amd_m2_pkt_buf:     resd 64
 
-%ifdef QWEN4_ENGINE
+%ifdef QWEN4_DFLASH2
+; Bare-Metal Qwen4-35B-A3B + DFlash2 (B=8) Engine State (amd_qwen4_dflash2.inc)
+alignb 64
+q4_bio_cnt:         resq 1
+q4_bio_handles:     resq 1
+q4_s1_pa:           resq 1
+q4_s1_size:         resq 1
+q4_s2_pa:           resq 1
+q4_s2_size:         resq 1
+df_w_pa:            resq 1
+df_w_size:          resq 1
+df_cb_pa:           resq 1
+df_cb_size:         resq 1
+q4_s1_data:         resq 1
+q4_cur_dst:         resq 1
+q4_rem_bytes:       resq 1
+q4_cur_lba:         resq 1
+q4_done_mb:         resq 1
+q4_tot_bytes:       resq 1
+q4_chunk_act:       resq 1
+q4_chunk_blks:      resq 1
+q4_tensor_count:    resq 1
+q4_meta_count:      resq 1
+q4_vsize:           resq 1
+q4_arena_cpu:       resq 1
+q4_arena_va:        resq 1
+q4_state_va:        resq 1
+q4_weights_va:      resq 1
+df_state_va:        resq 1
+df_state_cpu:       resq 1
+df_weights_va:      resq 1
+df_weights_cpu:     resq 1
+q4_cur_ka_va:       resq 1
+q4_ka_idx:          resq 1
+q4_cur_slot:        resd 1
+q4_queued_disps:    resd 1
+q4_gdn_cur:         resq 1
+q4_conv_cur:        resq 1
+q4_ple_cur:         resq 1
+q4_ple_key:         resq 1
+q4_ple_val:         resq 1
+q4_ple_nk:          resq 1
+q4_ple_nq:          resq 1
+q4_ple_nc:          resq 1
+q4_ple_conv:        resq 1
+q4_ple_table_host:  resq 1
+q4_tok_embd_host:   resq 1
+q4_output_w:        resq 1
+q4_out_hc_norm:     resq 1
+q4_out_hc_up:       resq 1
+q4_out_hc_down:     resq 1
+q4_tok_im_start:    resd 1
+q4_tok_im_end:      resd 1
+q4_tok_think:       resd 1
+q4_tok_think_end:   resd 1
+df_ring_end:        resd 1
+                    resd 1
+df_steps:           resq 1
+df_ticks_draft:     resq 1
+df_ticks_absorb:    resq 1
+df_ticks_verify:    resq 1
+alignb 64
+q4_ple_mult:        resq 4
+q4_ple_off:         resq 16
+q4_ple_voc:         resq 16
+q4_b8_bases:        resq 16
+q4_b8_slots:        resd 16
+df_blk_toks:        resd 16
+q4_byte_ids:        resd 256
+q4_rev_bytes:       resb 512
+q4_piece_ids:       resd 4096
+q4_tok_hist:        resd 4096
+q4_k_meta:          resq 128 * 4
+alignb 16
+df_pvec:            resd 256
+df_mask_emb:        resb 8192
+alignb 4096
+q4_sb_buf:          resb 4096
+q4_name_buf:        resb 512
+q4_merge_buf:       resb 512
+alignb 64
+q4_tensors:         resb 1024 * Q4GGTensor_size
+q4_layers:          resb 48 * Q4Layer_size
+q4_meta_tbl:        resb 128 * 64
+alignb 4096
+q4_vtable:          resd 524288
+q4_vstrings:        resq 262144
+q4_mtable:          resq 524288 * 2
+%elifdef QWEN4_ENGINE
 ; Bare-Metal Qwen4-35B-A3B Engine State (amd_qwen4.inc)
 alignb 64
 q4_bio_cnt:         resq 1

@@ -98,6 +98,8 @@ def main():
     model_path = None
     qwen4_s1 = None
     qwen4_s2 = None
+    dflash2_w = None
+    dflash2_cb = None
     efi_path = None
     commands = []
     i = 0
@@ -111,18 +113,28 @@ def main():
         elif argv[i] == "--qwen4-s2" and i + 1 < len(argv):
             qwen4_s2 = Path(argv[i + 1])
             i += 2
+        elif argv[i] == "--dflash2-w" and i + 1 < len(argv):
+            dflash2_w = Path(argv[i + 1])
+            i += 2
+        elif argv[i] == "--dflash2-cb" and i + 1 < len(argv):
+            dflash2_cb = Path(argv[i + 1])
+            i += 2
         elif argv[i] == "--efi" and i + 1 < len(argv):
             efi_path = Path(argv[i + 1])
             i += 2
         else:
             commands.append(argv[i])
             i += 1
-    is_qwen4 = (qwen4_s1 is not None or qwen4_s2 is not None)
+    is_dflash2 = (dflash2_w is not None or dflash2_cb is not None)
+    is_qwen4 = (qwen4_s1 is not None or qwen4_s2 is not None or is_dflash2)
     if is_qwen4:
         assert qwen4_s1 is not None and qwen4_s1.exists(), f"missing --qwen4-s1 {qwen4_s1}"
         assert qwen4_s2 is not None and qwen4_s2.exists(), f"missing --qwen4-s2 {qwen4_s2}"
+        if is_dflash2:
+            assert dflash2_w is not None and dflash2_w.exists(), f"missing --dflash2-w {dflash2_w}"
+            assert dflash2_cb is not None and dflash2_cb.exists(), f"missing --dflash2-cb {dflash2_cb}"
         if efi_path is None:
-            efi_path = BUILD / "BOOTX64_QWEN4.EFI"
+            efi_path = BUILD / ("BOOTX64_QWEN4_DFLASH2.EFI" if is_dflash2 else "BOOTX64_QWEN4.EFI")
     if not commands:
         commands = ["shutdown"] if is_qwen4 else ["pat", "selftest", "shutdown"]
 
@@ -143,7 +155,12 @@ def main():
                 "-drive", f"if=virtio,format=raw,readonly=on,file={qwen4_s1}",
                 "-drive", f"if=virtio,format=raw,readonly=on,file={qwen4_s2}",
             ]
-        ram_size = "44G" if is_qwen4 else "4G"
+            if is_dflash2:
+                extra_drives += [
+                    "-drive", f"if=virtio,format=raw,readonly=on,file={dflash2_w}",
+                    "-drive", f"if=virtio,format=raw,readonly=on,file={dflash2_cb}",
+                ]
+        ram_size = "46G" if is_dflash2 else ("44G" if is_qwen4 else "4G")
         args = [
             "sudo", "qemu-system-x86_64",
             "-machine", "q35,accel=kvm",
