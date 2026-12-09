@@ -417,9 +417,9 @@ run_exl3_dense_common:
     ;   split_k = min(k_blocks, max(1, 64 / n_blocks))
     mov ecx,r15d
     shr ecx,7                   ; ecx = n_blocks (4, 16, 32, 64)
-    mov eax,128
+    mov eax,256
     xor edx,edx
-    div ecx                     ; eax = 128 / n_blocks (32, 8, 4, 2)
+    div ecx                     ; eax = 256 / n_blocks (64, 16, 8, 4)
     test eax,eax
     jnz .sk_nz
     mov eax,1
@@ -2286,7 +2286,7 @@ qwen4_verify_b8:
     mov r9d,1
     call enq_exl3_red_split
 
-    ; EXL3 MoE Down-Reduce (K=4 or K=5, n_tok=8, Split-U S=8 -> 128 WGs!)
+    ; EXL3 MoE Down-Reduce (K=4 or K=5, n_tok=8, Split-U S=16 -> 256 WGs!)
     ALLOC_KA r9
     lea rdx,[rbx+ACT_MOE_PARTIALS]
     mov [r9+0x00],rdx
@@ -2309,7 +2309,7 @@ qwen4_verify_b8:
     mov eax,[r15+Exl3Layer.stride_trellis]
     mov [r9+0x48],eax
     mov dword [r9+0x4C],8
-    mov dword [r9+0x50],8       ; split_u = 8
+    mov dword [r9+0x50],16      ; split_u = 16
     mov rdi,[g_code_vram]
     cmp dword [r15+Exl3Layer.moe_bits],5
     je .b8_dn_k5
@@ -2319,7 +2319,7 @@ qwen4_verify_b8:
     add rdi,KSLOT_EXL3_MOE_DN_K5_B8
 .b8_dn_go:
     mov rsi,r9
-    mov edx,(16*8*256)
+    mov edx,(16*16*256)
     mov ecx,256
     mov r8d,4096
     mov r9d,1
@@ -2331,7 +2331,7 @@ qwen4_verify_b8:
     mov [r9+0x00],rdx
     lea rdx,[rbx+ACT_MOE_PARTIALS]
     mov [r9+0x08],rdx
-    mov dword [r9+0x10],8
+    mov dword [r9+0x10],16
     mov dword [r9+0x14],8
     ENQ KSLOT_REDUCE_SPLIT_U, (8*2*256), 256, 0, 1
 

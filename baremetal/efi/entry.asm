@@ -24,6 +24,11 @@ default rel
 %endif
 %ifdef QWEN4_DFLASH2
 %define HAVE_QWEN4 1
+%define HAVE_SMP 1
+%endif
+%ifdef QWEN4_EXL3_INT8
+%define HAVE_QWEN4 1
+%define HAVE_SMP 1
 %endif
 
 %macro say 1
@@ -117,7 +122,7 @@ efi_main:
     and rsp,~15
     sub rsp,8                       ; align for SysV ABI call
 
-%ifdef QWEN4_DFLASH2
+%ifdef HAVE_SMP
     ; 5b. Wake all Zen 5 APs (up to 64 cores with AVX-512 XCR0=0xE7) for L3 CPU DFlash2 drafting
     call smp_init
     push rax
@@ -136,7 +141,9 @@ efi_main:
     jmp acpi_shutdown
 
 k_plasm_banner:
-%ifdef QWEN4_DFLASH2
+%ifdef QWEN4_EXL3_INT8
+    db 13,10,'=== Plasm (pl.asm) Bare-Metal RDNA4 (gfx1201) Qwen4-35B-A3B EXL3-INT8 + DFlash2 (B=8) ===',13,10,0
+%elifdef QWEN4_DFLASH2
     db 13,10,'=== Plasm (pl.asm) Bare-Metal RDNA4 (gfx1201) Qwen4-35B-A3B + DFlash2 (B=8) ===',13,10,0
 %elifdef QWEN4_ENGINE
     db 13,10,'=== Plasm (pl.asm) Bare-Metal RDNA4 (gfx1201) Qwen4-35B-A3B ===',13,10,0
@@ -145,7 +152,7 @@ k_plasm_banner:
 %endif
 k_plasm_done:
     db 'Plasm: inference complete, shutting down via ACPI S5.',13,10,0
-%ifdef QWEN4_DFLASH2
+%ifdef HAVE_SMP
 k_plasm_smp:
     db 'Plasm SMP: ',0
 k_plasm_smp_end:
@@ -156,7 +163,7 @@ k_plasm_smp_end:
 %include "efi/console.inc"
 %include "efi/runtime.inc"
 %include "efi/pci_acpi.inc"
-%ifdef QWEN4_DFLASH2
+%ifdef HAVE_SMP
 %include "efi/smp.inc"
 %endif
 
@@ -166,7 +173,9 @@ k_plasm_smp_end:
 %include "drivers/amd_gfx12/amd_probe.inc"
 %include "drivers/amd_gfx12/amd_m1.inc"
 %include "drivers/amd_gfx12/amd_m2.inc"
-%ifdef QWEN4_DFLASH2
+%ifdef QWEN4_EXL3_INT8
+%include "drivers/amd_gfx12/amd_qwen4_exl3_int8.inc"
+%elifdef QWEN4_DFLASH2
 %include "drivers/amd_gfx12/amd_qwen4_dflash2.inc"
 %elifdef QWEN4_ENGINE
 %include "drivers/amd_gfx12/amd_qwen4.inc"

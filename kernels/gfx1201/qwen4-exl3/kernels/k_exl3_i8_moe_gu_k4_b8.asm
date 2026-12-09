@@ -1,6 +1,7 @@
 ; ============================================================================
 ; qwen4-exl3/kernels/k_exl3_i8_moe_gu_k4_b8.asm - RDNA4 (gfx1201) Single-Read
-; Deduplicated MoE Gate+Up+SwiGLU (EXL3-INT8 K=4, mul24 = 0x00DCD12D, all 40L)
+; Deduplicated MoE Gate+Up+SwiGLU (EXL3-INT8 K=4, mul24 = 0x00DCD12D,
+; INT8 WMMA v_wmma_i32_16x16x16_iu8, all 40L)
 ;
 ; Kernarg (96B, identical ABI to k_exl3_moe_gu_k4_b8.asm):
 ;   +0x00: u64 out_f32           (f32[B, 8, 512], stride 16384/tok, 2048/slot)
@@ -27,45 +28,68 @@ bits 64
 RDNA4_KERNEL_DESC 256, 96, 4096, 48, 0, 0x80
 times (256 - 64) db 0
 
-%macro DECODE_PAIR_I8_K4 2
-    R4_V_LSHRREV_B32_E32 28, R_IMM(16), %2
-    R4_V_BFE_U32         29, R_VSRC(%2), R_IMM(12), R_IMM(16)
-    R4_V_MUL_U32_U24_E32 28, 24, 28
+; Decode Quad 0 -> v24 and extract Quad 1 states (v29,v28,v30,v31). After this, v_w0 & v_w1 are dead!
+; Uses: s24 = 0x00DCD12D, s40 = 515, s44 = 0x00000400, s45 = 0x05040100, s49 = 0xFFFF
+%macro DECODE_K4_HEAD 2             ; v_w0, v_w1
+    R4_V_ALIGNBIT_B32    28, R_VSRC(%1), R_VSRC(%2), R_IMM(12)
+    R4_V_ALIGNBIT_B32    30, R_VSRC(%1), R_VSRC(%2), R_IMM(4)
+    R4_V_LSHRREV_B32_E32 29, R_IMM(16), 28
+    R4_V_BFE_U32         28, R_VSRC(28), R_IMM(12), R_IMM(16)
+    R4_V_LSHRREV_B32_E32 30, R_IMM(16), 30
+    R4_V_LSHRREV_B32_E32 31, R_IMM(16), %2
     R4_V_MUL_U32_U24_E32 29, 24, 29
-    R4_V_SAD_U8          28, R_VSRC(28), R_IMM(0), R_VSRC(44)
-    R4_V_SAD_U8          29, R_VSRC(29), R_IMM(0), R_VSRC(44)
-    R4_V_LSHRREV_B32_E32 28, R_IMM(2), 28
+    R4_V_MUL_U32_U24_E32 28, 24, 28
+    R4_V_MUL_U32_U24_E32 30, 24, 30
+    R4_V_MUL_U32_U24_E32 31, 24, 31
+    R4_V_SAD_U8          29, R_VSRC(29), R_IMM(0), 40
+    R4_V_SAD_U8          28, R_VSRC(28), R_IMM(0), 40
+    R4_V_SAD_U8          30, R_VSRC(30), R_IMM(0), 40
+    R4_V_SAD_U8          31, R_VSRC(31), R_IMM(0), 40
     R4_V_LSHRREV_B32_E32 29, R_IMM(2), 29
-    R4_V_LSHL_OR_B32     %1, R_VSRC(29), R_IMM(16), R_VSRC(28)
-    R4_V_PK_ADD_F16      %1, R_VSRC(%1), R_VSRC(45)
+    R4_V_LSHRREV_B32_E32 28, R_IMM(2), 28
+    R4_V_LSHRREV_B32_E32 30, R_IMM(2), 30
+    R4_V_LSHRREV_B32_E32 31, R_IMM(2), 31
+    R4_V_PERM_B32        28, R_VSRC(28), R_VSRC(29), 44
+    R4_V_PERM_B32        30, R_VSRC(31), R_VSRC(30), 44
+    R4_V_PERM_B32        24, R_VSRC(30), R_VSRC(28), 45
+
+    R4_V_BFE_U32         29, R_VSRC(%2), R_IMM(12), R_IMM(16)
+    R4_V_BFE_U32         28, R_VSRC(%2), R_IMM(8),  R_IMM(16)
+    R4_V_BFE_U32         30, R_VSRC(%2), R_IMM(4),  R_IMM(16)
+    R4_V_AND_B32_E32     31, 49, %2
 %endmacro
 
-%macro DOT_TILE_1TOK 2
-    R4_V_DOT2_F32_F16    %1, R_VSRC(24), R_VSRC(%2 + 0), R_VSRC(%1)
-    R4_V_DOT2_F32_F16    %1, R_VSRC(25), R_VSRC(%2 + 1), R_VSRC(%1)
-    R4_V_DOT2_F32_F16    %1, R_VSRC(26), R_VSRC(%2 + 2), R_VSRC(%1)
-    R4_V_DOT2_F32_F16    %1, R_VSRC(27), R_VSRC(%2 + 3), R_VSRC(%1)
+%macro DECODE_K4_TAIL 0
+    R4_V_MUL_U32_U24_E32 29, 24, 29
+    R4_V_MUL_U32_U24_E32 28, 24, 28
+    R4_V_MUL_U32_U24_E32 30, 24, 30
+    R4_V_MUL_U32_U24_E32 31, 24, 31
+    R4_V_SAD_U8          29, R_VSRC(29), R_IMM(0), 40
+    R4_V_SAD_U8          28, R_VSRC(28), R_IMM(0), 40
+    R4_V_SAD_U8          30, R_VSRC(30), R_IMM(0), 40
+    R4_V_SAD_U8          31, R_VSRC(31), R_IMM(0), 40
+    R4_V_LSHRREV_B32_E32 29, R_IMM(2), 29
+    R4_V_LSHRREV_B32_E32 28, R_IMM(2), 28
+    R4_V_LSHRREV_B32_E32 30, R_IMM(2), 30
+    R4_V_LSHRREV_B32_E32 31, R_IMM(2), 31
+    R4_V_PERM_B32        28, R_VSRC(28), R_VSRC(29), 44
+    R4_V_PERM_B32        30, R_VSRC(31), R_VSRC(30), 44
+    R4_V_PERM_B32        25, R_VSRC(30), R_VSRC(28), 45
 %endmacro
 
 %macro FWHT_DPP_SCRATCH 2
-    R4_V_MOV_B32_DPP     28, 24, %1
-    R4_V_MOV_B32_DPP     29, 25, %1
-    R4_V_MOV_B32_DPP     30, 26, %1
-    R4_V_MOV_B32_DPP     31, 27, %1
-    R4_V_AND_B32_E32     34, R_IMM(%2), 1
-    R4_V_CMP_NE_U32_E32  R_IMM(0), 34
-    R4_V_ADD_F32_E32     32, R_VSRC(24), 28
-    R4_V_SUB_F32_E32     33, R_VSRC(28), 24
-    R4_V_CNDMASK_B32_E32 24, R_VSRC(32), 33
-    R4_V_ADD_F32_E32     32, R_VSRC(25), 29
-    R4_V_SUB_F32_E32     33, R_VSRC(29), 25
-    R4_V_CNDMASK_B32_E32 25, R_VSRC(32), 33
-    R4_V_ADD_F32_E32     32, R_VSRC(26), 30
-    R4_V_SUB_F32_E32     33, R_VSRC(30), 26
-    R4_V_CNDMASK_B32_E32 26, R_VSRC(32), 33
-    R4_V_ADD_F32_E32     32, R_VSRC(27), 31
-    R4_V_SUB_F32_E32     33, R_VSRC(31), 27
-    R4_V_CNDMASK_B32_E32 27, R_VSRC(32), 33
+    R4_V_LSHLREV_B32_E32 34, R_IMM(%2), 1
+%if %2 != 31
+    R4_V_AND_B32_E32     34, 47, 34
+%endif
+    R4_V_XOR_B32_E32     28, R_VSRC(34), 24
+    R4_V_XOR_B32_E32     29, R_VSRC(34), 25
+    R4_V_XOR_B32_E32     30, R_VSRC(34), 26
+    R4_V_XOR_B32_E32     31, R_VSRC(34), 27
+    R4_V_ADD_F32_DPP     24, 24, 28, %1
+    R4_V_ADD_F32_DPP     25, 25, 29, %1
+    R4_V_ADD_F32_DPP     26, 26, 30, %1
+    R4_V_ADD_F32_DPP     27, 27, 31, %1
 %endmacro
 
 %macro FWHT128_V24_27 0
@@ -77,29 +101,25 @@ times (256 - 64) db 0
     R4_V_ADD_F32_E32     25, R_VSRC(29), 31
     R4_V_SUB_F32_E32     26, R_VSRC(28), 30
     R4_V_SUB_F32_E32     27, R_VSRC(29), 31
-    FWHT_DPP_SCRATCH     0x00B1, 1
-    FWHT_DPP_SCRATCH     0x004E, 2
-    FWHT_DPP_SCRATCH     0x0164, 4
-    FWHT_DPP_SCRATCH     0x0168, 8
+    FWHT_DPP_SCRATCH     0x00B1, 31
+    FWHT_DPP_SCRATCH     0x004E, 30
+    FWHT_DPP_SCRATCH     0x0164, 29
+    FWHT_DPP_SCRATCH     0x0168, 28
     R4_DS_BPERMUTE_B32   28, 42, 24
     R4_DS_BPERMUTE_B32   29, 42, 25
     R4_DS_BPERMUTE_B32   30, 42, 26
     R4_DS_BPERMUTE_B32   31, 42, 27
+    R4_V_LSHLREV_B32_E32 34, R_IMM(27), 1
+    R4_V_AND_B32_E32     34, 47, 34
+    R4_V_XOR_B32_E32     24, R_VSRC(34), 24
+    R4_V_XOR_B32_E32     25, R_VSRC(34), 25
+    R4_V_XOR_B32_E32     26, R_VSRC(34), 26
+    R4_V_XOR_B32_E32     27, R_VSRC(34), 27
     R4_S_WAIT_DSCNT      0
-    R4_V_AND_B32_E32     34, R_IMM(16), 1
-    R4_V_CMP_NE_U32_E32  R_IMM(0), 34
-    R4_V_ADD_F32_E32     32, R_VSRC(24), 28
-    R4_V_SUB_F32_E32     33, R_VSRC(28), 24
-    R4_V_CNDMASK_B32_E32 24, R_VSRC(32), 33
-    R4_V_ADD_F32_E32     32, R_VSRC(25), 29
-    R4_V_SUB_F32_E32     33, R_VSRC(29), 25
-    R4_V_CNDMASK_B32_E32 25, R_VSRC(32), 33
-    R4_V_ADD_F32_E32     32, R_VSRC(26), 30
-    R4_V_SUB_F32_E32     33, R_VSRC(30), 26
-    R4_V_CNDMASK_B32_E32 26, R_VSRC(32), 33
-    R4_V_ADD_F32_E32     32, R_VSRC(27), 31
-    R4_V_SUB_F32_E32     33, R_VSRC(31), 27
-    R4_V_CNDMASK_B32_E32 27, R_VSRC(32), 33
+    R4_V_ADD_F32_E32     24, R_VSRC(28), 24
+    R4_V_ADD_F32_E32     25, R_VSRC(29), 25
+    R4_V_ADD_F32_E32     26, R_VSRC(30), 26
+    R4_V_ADD_F32_E32     27, R_VSRC(31), 27
 %endmacro
 
     ; --- Decode workgroup ID: u = tgid >> 2 (0..63), nb = tgid & 3 (0..3) ---
@@ -142,23 +162,50 @@ times (256 - 64) db 0
     R4_V_ADD_NC_U32_E32  4,  R_IMM(31), 1
     R4_V_AND_B32_E32     4,  R_IMM(31), 4
     R4_V_LSHLREV_B32_E32 4,  R_IMM(2), 4            ; v4 = ((lane + 31) & 31) * 4
-    R4_V_AND_B32_E32     5,  R_IMM(16), 1           ; v5 = (lane >> 4) * 16
-    R4_V_LSHLREV_B32_E32 6,  R_IMM(3), 1            ; v6 = lane * 8
-    R4_S_LSHL_B32        21, 16, R_IMM(8)
-    R4_V_ADD_NC_U32_E32  7,  21, 6                  ; v7 = wave * 256 + lane * 8
+
+    ; v5 = WMMA A LDS load base: (lane & 7) * 16 + (lane >> 4) * 8
+    R4_V_AND_B32_E32     5,  R_IMM(7), 1
+    R4_V_LSHLREV_B32_E32 5,  R_IMM(4), 5
+    R4_V_LSHRREV_B32_E32 28, R_IMM(4), 1
+    R4_V_LSHLREV_B32_E32 28, R_IMM(3), 28
+    R4_V_ADD_NC_U32_E32  5,  R_VSRC(5), 28
+
+    R4_V_LSHLREV_B32_E32 6,  R_IMM(3), 1            ; v6 = lane * 8 (suh/svh b64 off)
+
+    ; v7 = LDS qx store addr: (lane >> 2) * 128 + wave * 16 + (lane & 3) * 4
+    R4_V_LSHRREV_B32_E32 7,  R_IMM(2), 1
+    R4_V_LSHLREV_B32_E32 7,  R_IMM(7), 7
+    R4_S_LSHL_B32        21, 16, R_IMM(4)
+    R4_V_ADD_NC_U32_E32  7,  21, 7
+    R4_V_AND_B32_E32     28, R_IMM(3), 1
+    R4_V_LSHLREV_B32_E32 28, R_IMM(2), 28
+    R4_V_ADD_NC_U32_E32  7,  R_VSRC(7), 28
+
+    ; v44 = LDS scale store addr: 1024 + wave * 4
+    R4_S_LSHL_B32        21, 16, R_IMM(2)
+    R4_V_MOV_B32_LIT     28, 1024
+    R4_V_ADD_NC_U32_E32  44, 21, 28
+
     R4_V_LSHLREV_B32_E32 40, R_IMM(4), 1            ; v40 = lane * 16
     R4_V_XOR_B32_E32     42, R_IMM(16), 1
     R4_V_LSHLREV_B32_E32 42, R_IMM(2),  42          ; v42 = (lane ^ 16) * 4
 
     ; Constants
     R4_S_MOV_B32_LIT     24, 0x00DCD12D
-    R4_V_MOV_B32_LIT     44, 0x00019003
-    R4_V_MOV_B32_LIT     45, 0xE480E480
-
     R4_S_MOV_B32_LIT     22, 4096                   ; k_stride_bytes = 32 * 128
-    R4_S_MOV_B32_LIT     23, 0x3DB504F3             ; kHadScale = 1/sqrt(128)
     R4_S_MOV_B32_LIT     28, 256                    ; suh kb step
     R4_S_MOV_B32_LIT     29, 512                    ; x_f32 kb step
+    R4_S_MOV_B32_LIT     40, 515                    ; 3 + (128 << 2) -> direct i8 in low byte!
+    R4_S_MOV_B32_LIT     41, 0x7FFFFFFF             ; abs mask
+    R4_S_MOV_B32_LIT     42, 0x42FDFF7D             ; 126.999f
+    R4_S_MOV_B32_LIT     43, 0x2B8CBCCC             ; 1e-12f
+    R4_S_MOV_B32_LIT     44, 0x00000400             ; perm0
+    R4_S_MOV_B32_LIT     45, 0x05040100             ; perm1
+    R4_S_MOV_B32_LIT     46, 128                    ; LDS kt_sub stride
+    R4_S_MOV_B32_LIT     47, 0x80000000             ; FP32 sign bit mask
+    R4_S_MOV_B32_LIT     48, 2048                   ; LDS double-buffer flip mask
+    R4_S_MOV_B32_LIT     49, 0xFFFF                 ; 16-bit mask for st7
+    R4_V_MOV_B32_E32     45, R_IMM(0)               ; v45 = LDS double-buffer base (0 or 2048)
 
     R4_S_MUL_I32         30, 12, 18
     R4_S_LSHL_B32        21, 15, R_IMM(10)
@@ -196,7 +243,7 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      10, 10, 21
     R4_S_ADD_CO_CI_U32   11, 11, R_IMM(0)
 
-    ; Zero 8 accumulators: v8..v15
+    ; Zero 8 outer FP32 accumulators: v8..v15
 %assign _r 8
 %rep 8
     R4_V_MOV_B32_E32     _r, R_IMM(0)
@@ -211,7 +258,13 @@ times (256 - 64) db 0
 
     R4_GLOBAL_LOAD_B128  24, 40, 10, 0
     R4_GLOBAL_LOAD_B64   28, 6,  8,  0
-    R4_S_WAIT_LOADCNT    0
+    R4_GLOBAL_LOAD_B32   47, 3,  6,  0
+    R4_S_ADD_CO_U32      6,  6,  22
+    R4_S_ADD_CO_CI_U32   7,  7,  R_IMM(0)
+    R4_GLOBAL_LOAD_B32   43, 3,  6,  0
+    R4_S_ADD_CO_U32      6,  6,  22
+    R4_S_ADD_CO_CI_U32   7,  7,  R_IMM(0)
+    R4_S_WAIT_LOADCNT    2
 
     R4_V_LSHRREV_B32_E32 30, R_IMM(16), 28
     R4_V_LSHRREV_B32_E32 31, R_IMM(16), 29
@@ -227,13 +280,49 @@ times (256 - 64) db 0
 
     FWHT128_V24_27
 
-    R4_V_MUL_F32_E32     24, 23, 24
-    R4_V_MUL_F32_E32     25, 23, 25
-    R4_V_MUL_F32_E32     26, 23, 26
-    R4_V_MUL_F32_E32     27, 23, 27
-    R4_V_CVT_PK_RTZ_F16_F32_E32 28, R_VSRC(24), 25
-    R4_V_CVT_PK_RTZ_F16_F32_E32 29, R_VSRC(26), 27
-    R4_DS_STORE_B64      7, 28, 0
+    ; Wave-wide amax
+    R4_V_AND_B32_E32     28, 41, 24
+    R4_V_AND_B32_E32     29, 41, 25
+    R4_V_AND_B32_E32     30, 41, 26
+    R4_V_AND_B32_E32     31, 41, 27
+    R4_V_MAX_NUM_F32_E32 28, R_VSRC(28), 29
+    R4_V_MAX_NUM_F32_E32 30, R_VSRC(30), 31
+    R4_V_MAX_NUM_F32_E32 28, R_VSRC(28), 30
+    R4_V_MAX_NUM_F32_DPP 28, 28, 28, 0x00B1
+    R4_V_MAX_NUM_F32_DPP 28, 28, 28, 0x004E
+    R4_V_MAX_NUM_F32_DPP 28, 28, 28, 0x0164
+    R4_V_MAX_NUM_F32_DPP 28, 28, 28, 0x0168
+    R4_DS_BPERMUTE_B32   29, 42, 28
+    R4_S_WAIT_DSCNT      0
+    R4_V_MAX_NUM_F32_E32 28, R_VSRC(28), 29
+    R4_V_MAX_NUM_F32_E32 28, 43, 28
+
+    ; Store amax (lane 0 only)
+    R4_V_CMP_EQ_U32_E32  R_IMM(0), 1
+    R4_S_AND_SAVEEXEC_B32 23, S_VCC_LO
+    R4_DS_STORE_B32      44, 28, 0
+    R4_S_MOV_B32         S_EXEC_LO, 23
+
+    ; Quantize -> packed i8x4
+    R4_V_RCP_F32_E32     29, R_VSRC(28)
+    R4_V_MUL_F32_E32     29, 42, 29
+    R4_V_MUL_F32_E32     24, R_VSRC(29), 24
+    R4_V_MUL_F32_E32     25, R_VSRC(29), 25
+    R4_V_MUL_F32_E32     26, R_VSRC(29), 26
+    R4_V_MUL_F32_E32     27, R_VSRC(29), 27
+    R4_V_RNDNE_F32_E32   24, R_VSRC(24)
+    R4_V_RNDNE_F32_E32   25, R_VSRC(25)
+    R4_V_RNDNE_F32_E32   26, R_VSRC(26)
+    R4_V_RNDNE_F32_E32   27, R_VSRC(27)
+    R4_V_CVT_I32_F32_E32 24, R_VSRC(24)
+    R4_V_CVT_I32_F32_E32 25, R_VSRC(25)
+    R4_V_CVT_I32_F32_E32 26, R_VSRC(26)
+    R4_V_CVT_I32_F32_E32 27, R_VSRC(27)
+    R4_V_PERM_B32        30, R_VSRC(25), R_VSRC(24), 44
+    R4_V_PERM_B32        31, R_VSRC(27), R_VSRC(26), 44
+    R4_V_PERM_B32        30, R_VSRC(31), R_VSRC(30), 45
+    R4_DS_STORE_B32      7,  30, 0
+    R4_S_BRANCH          .after_rot
 
 .skip_rot:
     ; Prefetch first 2 trellis tiles (v47=kt0, v43=kt1)
@@ -243,6 +332,7 @@ times (256 - 64) db 0
     R4_GLOBAL_LOAD_B32   43, 3, 6, 0
     R4_S_ADD_CO_U32      6,  6,  22
     R4_S_ADD_CO_CI_U32   7,  7,  R_IMM(0)
+.after_rot:
     R4_S_WAIT_DSCNT      0
     R4_S_BARRIER
 
@@ -251,6 +341,13 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      10, 10, 29
     R4_S_ADD_CO_CI_U32   11, 11, R_IMM(0)
 
+    ; Zero inner INT32 WMMA accumulators v16..v23
+%assign _r 16
+%rep 8
+    R4_V_MOV_B32_E32     _r, R_IMM(0)
+%assign _r (_r + 1)
+%endrep
+
     R4_S_MOV_B32         27, R_IMM(0)
     R4_V_MOV_B32_E32     41, R_VSRC(5)
 
@@ -258,16 +355,10 @@ times (256 - 64) db 0
     ; --- Tile A (v47) ---
     R4_S_WAIT_LOADCNT    1
     R4_DS_BPERMUTE_B32   32, 4, 47
-    R4_S_WAIT_DSCNT      0
+    R4_DS_LOAD_B64       26, 41, 0
+    R4_S_WAIT_DSCNT      1
 
-    R4_V_ALIGNBIT_B32    33, R_VSRC(32), R_VSRC(47), R_IMM(12)
-    DECODE_PAIR_I8_K4    24, 33
-    R4_V_ALIGNBIT_B32    33, R_VSRC(32), R_VSRC(47), R_IMM(4)
-    DECODE_PAIR_I8_K4    25, 33
-    R4_V_LSHLREV_B32_E32 33, R_IMM(4),   47
-    DECODE_PAIR_I8_K4    26, 33
-    R4_V_LSHLREV_B32_E32 33, R_IMM(12),  47
-    DECODE_PAIR_I8_K4    27, 33
+    DECODE_K4_HEAD       32, 47
 
     R4_S_CMP_LT_U32      27, R_IMM(3)
     R4_S_CBRANCH_SCC0    .no_tpf_a
@@ -276,18 +367,10 @@ times (256 - 64) db 0
     R4_S_ADD_CO_CI_U32   7,  7,  R_IMM(0)
 .no_tpf_a:
 
-%assign _t 0
-%rep 8
-    R4_S_BITCMP1_B32     13, R_IMM(_t)
-    R4_S_CBRANCH_SCC0    .skip_dota_%[_t]
-    R4_DS_LOAD_B128      16, 41, (_t * 256)
+    DECODE_K4_TAIL
     R4_S_WAIT_DSCNT      0
-    DOT_TILE_1TOK        (8 + _t), 16
-.skip_dota_%[_t]:
-%assign _t (_t + 1)
-%endrep
-
-    R4_V_ADD_NC_U32_E32  41, R_IMM(32), 41
+    R4_V_WMMA_I32_16X16X16_I8 16, R_VSRC(26), R_VSRC(24), R_VSRC(16)
+    R4_V_ADD_NC_U32_E32  41, 46, 41
 
     ; --- Tile B (v43) ---
     R4_S_CMP_LT_U32      27, R_IMM(3)
@@ -298,16 +381,10 @@ times (256 - 64) db 0
     R4_S_WAIT_LOADCNT    0
 .wait_b_ok:
     R4_DS_BPERMUTE_B32   32, 4, 43
-    R4_S_WAIT_DSCNT      0
+    R4_DS_LOAD_B64       26, 41, 0
+    R4_S_WAIT_DSCNT      1
 
-    R4_V_ALIGNBIT_B32    33, R_VSRC(32), R_VSRC(43), R_IMM(12)
-    DECODE_PAIR_I8_K4    24, 33
-    R4_V_ALIGNBIT_B32    33, R_VSRC(32), R_VSRC(43), R_IMM(4)
-    DECODE_PAIR_I8_K4    25, 33
-    R4_V_LSHLREV_B32_E32 33, R_IMM(4),   43
-    DECODE_PAIR_I8_K4    26, 33
-    R4_V_LSHLREV_B32_E32 33, R_IMM(12),  43
-    DECODE_PAIR_I8_K4    27, 33
+    DECODE_K4_HEAD       32, 43
 
     R4_S_CMP_LT_U32      27, R_IMM(3)
     R4_S_CBRANCH_SCC0    .no_tpf_b
@@ -316,41 +393,45 @@ times (256 - 64) db 0
     R4_S_ADD_CO_CI_U32   7,  7,  R_IMM(0)
 .no_tpf_b:
 
-%assign _t 0
-%rep 8
-    R4_S_BITCMP1_B32     13, R_IMM(_t)
-    R4_S_CBRANCH_SCC0    .skip_dotb_%[_t]
-    R4_DS_LOAD_B128      16, 41, (_t * 256)
+    DECODE_K4_TAIL
     R4_S_WAIT_DSCNT      0
-    DOT_TILE_1TOK        (8 + _t), 16
-.skip_dotb_%[_t]:
-%assign _t (_t + 1)
-%endrep
+    R4_V_WMMA_I32_16X16X16_I8 16, R_VSRC(26), R_VSRC(24), R_VSRC(16)
+    R4_V_ADD_NC_U32_E32  41, 46, 41
 
-    R4_V_ADD_NC_U32_E32  41, R_IMM(32), 41
     R4_S_ADD_CO_U32      27, 27, R_IMM(1)
     R4_S_CMP_LT_U32      27, R_IMM(4)
     R4_S_CBRANCH_SCC1    .kt_loop
 
-    R4_S_BARRIER
+    ; Dequantize & accumulate 128-K int32 WMMA totals into outer FP32 v8..v15
+    R4_DS_LOAD_B128      24, 45, 1024
+    R4_DS_LOAD_B128      28, 45, 1040
+    R4_S_WAIT_DSCNT      0
+%assign _t 0
+%rep 4
+    R4_V_CVT_F32_I32_E32 (16 + _t), R_VSRC(16 + _t)
+    R4_V_FMAC_F32_E32    (8 + _t),  R_VSRC(24 + _t), (16 + _t)
+%assign _t (_t + 1)
+%endrep
+%assign _t 0
+%rep 4
+    R4_V_CVT_F32_I32_E32 (20 + _t), R_VSRC(20 + _t)
+    R4_V_FMAC_F32_E32    (12 + _t), R_VSRC(28 + _t), (20 + _t)
+%assign _t (_t + 1)
+%endrep
+
+    R4_V_XOR_B32_E32     5,  48, 5
+    R4_V_XOR_B32_E32     7,  48, 7
+    R4_V_XOR_B32_E32     44, 48, 44
+    R4_V_XOR_B32_E32     45, 48, 45
     R4_S_ADD_CO_U32      26, 26, R_IMM(1)
     R4_S_CMP_LT_U32      26, 17
     R4_S_CBRANCH_SCC1    .kb_loop
 
-    ; ========================================================================
-    ; Epilogue 1: 2-halfwave K-reduction -> 4 KiB LDS
-    ; ========================================================================
-%assign _t 0
-%rep 8
-    R4_S_BITCMP1_B32     13, R_IMM(_t)
-    R4_S_CBRANCH_SCC0    .skip_red_%[_t]
-    R4_DS_BPERMUTE_B32   16, 42, (8 + _t)
-    R4_S_WAIT_DSCNT      0
-    R4_V_ADD_F32_E32     (8 + _t), R_VSRC(8 + _t), 16
-.skip_red_%[_t]:
-%assign _t (_t + 1)
-%endrep
+    R4_S_BARRIER
 
+    ; ========================================================================
+    ; Epilogue 1: Lanes 0..15 hold full K-reduced tok 0..7 -> 4 KiB LDS
+    ; ========================================================================
     R4_V_CMP_GT_U32_E32  R_IMM(16), 1
     R4_S_AND_SAVEEXEC_B32 25, S_VCC_LO
     R4_S_CBRANCH_EXECZ   .lds_skip
@@ -382,10 +463,8 @@ times (256 - 64) db 0
     R4_S_LSHL_B32        21, 16, R_IMM(9)
     R4_V_ADD_NC_U32_E32  29, 21, 40
     R4_DS_LOAD_B128      24, 29, 0
-    R4_S_WAIT_DSCNT      0
 
-    FWHT128_V24_27
-
+    ; Prefetch svh_fp16 BEFORE FWHT128 so global load overlaps with FWHT!
     R4_S_CMP_EQ_U32      20, R_IMM(0)
     R4_S_CBRANCH_SCC0    .ld_up_svh
     R4_S_LOAD_B64        4, 0, 32
@@ -400,18 +479,21 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      21, 21, 25
     R4_S_ADD_CO_U32      4,  4,  21
     R4_S_ADD_CO_CI_U32   5,  5,  R_IMM(0)
-    R4_GLOBAL_LOAD_B64   28, 6,  4, 0
+    R4_GLOBAL_LOAD_B64   16, 6,  4, 0
+
+    R4_S_WAIT_DSCNT      0
+    FWHT128_V24_27
     R4_S_WAIT_LOADCNT    0
 
-    R4_V_LSHRREV_B32_E32 30, R_IMM(16), 28
-    R4_V_LSHRREV_B32_E32 31, R_IMM(16), 29
-    R4_V_CVT_F32_F16_E32 28, R_VSRC(28)
+    R4_V_LSHRREV_B32_E32 30, R_IMM(16), 16
+    R4_V_LSHRREV_B32_E32 31, R_IMM(16), 17
+    R4_V_CVT_F32_F16_E32 28, R_VSRC(16)
     R4_V_CVT_F32_F16_E32 30, R_VSRC(30)
-    R4_V_CVT_F32_F16_E32 29, R_VSRC(29)
+    R4_V_CVT_F32_F16_E32 29, R_VSRC(17)
     R4_V_CVT_F32_F16_E32 31, R_VSRC(31)
 
-    ; kOutScale = (1/sqrt(128)) * (4 * 887 / 131072) = 0x3B1CCD0A
-    R4_S_MOV_B32_LIT     21, 0x3B1CCD0A
+    ; kOutScale = ((1/128) * (4 * 887 / 131072)) / 126.999 = 0x35DF7F71
+    R4_S_MOV_B32_LIT     21, 0x35DF7F71
     R4_V_MUL_F32_E32     24, 21, 24
     R4_V_MUL_F32_E32     25, 21, 25
     R4_V_MUL_F32_E32     26, 21, 26

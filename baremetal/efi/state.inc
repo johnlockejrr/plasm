@@ -161,7 +161,133 @@ amd_m2_wptr:        resq 1
 amd_m2_fence_seq:   resq 1
 amd_m2_pkt_buf:     resd 64
 
-%ifdef QWEN4_DFLASH2
+%ifdef QWEN4_EXL3_INT8
+; 64-core Zen 5 SMP BSS (baremetal/efi/smp.inc)
+smp_bss_reserve
+
+; 64-core Zen 5 L3 AVX-512 VNNI DFlash2 CPU Drafter State
+alignb 64
+df_cpu_arena_pa:    resq 1          ; 384 MiB WB RAM arena (UEFI AllocatePages)
+df_cpu_enabled:     resd 1          ; 1 if 64-core CPU drafter active, 0 = GPU fallback
+                    resd 1
+df_cpu_ops:         resb 40         ; df_bm_ops_t {dispatch, barrier, arena, size, n_threads, pad}
+alignb 64
+df_cpu_taps_wb:     resb (8 * 10240 * 4)    ; 320 KiB WB buffer for vmovntdqa taps read
+alignb 64
+df_cpu_emb_b8:      resb (8 * 2048 * 4)     ; 64 KiB WB buffer for [anchor_emb, mask x 7]
+alignb 64
+df_cpu_xq8_wb:      resb (7 * 2560)         ; 17,920 B WB buffer for Q8_1 hidden states
+alignb 64
+df_cpu_hp_wb:       resb (7 * 256 * 4)      ; 7,168 B WB buffer for hp_out_7x256
+
+; Bare-Metal Qwen4-35B-A3B EXL3-INT8 + DFlash2 (B=8) Engine State (amd_qwen4_exl3_int8.inc)
+alignb 64
+q4_bio_cnt:         resq 1
+q4_bio_handles:     resq 1
+q4_exl3_pa:         resq 1          ; Drive 1: qwen4_exl3_int8.bin (~17.6 GiB)
+q4_exl3_size:       resq 1
+q4_s2_pa:           resq 1          ; Drive 2: Shard 2 Engram GGUF (11.5 GiB)
+q4_s2_size:         resq 1
+df_w_pa:            resq 1          ; Drive 3: dflash2_q8_0.bin (272 MiB)
+df_w_size:          resq 1
+df_cb_pa:           resq 1          ; Drive 4: dflash2_codebooks.bin (243 MiB)
+df_cb_size:         resq 1
+q4_tok_pa:          resq 1          ; ESP ::/TOK.BIN (10.44 MiB Shard 1 GGUF metadata)
+q4_tok_size:        resq 1
+q4_cur_dst:         resq 1
+q4_rem_bytes:       resq 1
+q4_cur_lba:         resq 1
+q4_done_mb:         resq 1
+q4_tot_bytes:       resq 1
+q4_chunk_act:       resq 1
+q4_chunk_blks:      resq 1
+q4_meta_count:      resq 1
+q4_vsize:           resq 1
+q4_arena_cpu:       resq 1
+q4_arena_va:        resq 1
+q4_state_va:        resq 1
+q4_weights_va:      resq 1
+df_state_va:        resq 1
+df_state_cpu:       resq 1
+df_weights_va:      resq 1
+df_weights_cpu:     resq 1
+q4_cur_ka_va:       resq 1
+q4_ka_idx:          resq 1
+q4_exl3_dslot:      resd 1          ; Q4_KID_EXL3_I8_K4_B8 or Q4_KID_EXL3_I8_K6_B8
+q4_cur_slot:        resd 1
+q4_queued_disps:    resd 1
+q4_last_kid:        resd 1
+q4_last_block_x:    resd 1
+                    resd 1
+q4_gdn_cur:         resq 1
+q4_conv_cur:        resq 1
+q4_ple_cur:         resq 1
+q4_ple_key:         resq 1
+q4_ple_val:         resq 1
+q4_ple_nk:          resq 1
+q4_ple_nq:          resq 1
+q4_ple_nc:          resq 1
+q4_ple_conv:        resq 1
+q4_ple_table_host:  resq 1
+q4_tok_embd_host:   resq 1
+q4_output_w:        resq 1          ; Q4_0 output.weight [248320, 2048] inside EXL3 VRAM
+q4_w2bit_va:        resq 1          ; 135.1 MB 2-bit head_screen shadow inside EXL3 VRAM
+q4_out_hc_norm:     resq 1
+q4_out_hc_up:       resq 1
+q4_out_hc_down:     resq 1
+q4_ib_rec_mode:     resd 1
+q4_ib_rec_slot:     resd 1
+q4_ib_patch_idx:    resd 1
+q4_ib_pm4_dw:       resd 1
+q4_ib_ka_idx:       resd 1
+                    resd 1
+q4_ib_pm4_cpu:      resq 1
+q4_ib_ka_cpu:       resq 1
+q4_ib_ka_va:        resq 1
+q4_tok_im_start:    resd 1
+q4_tok_im_end:      resd 1
+q4_tok_think:       resd 1
+q4_tok_think_end:   resd 1
+df_ring_end:        resd 1
+df_quant_type:      resd 1
+df_steps:           resq 1
+df_pl_hits:         resq 1
+df_ticks_draft:     resq 1
+df_ticks_absorb:    resq 1
+df_ticks_verify:    resq 1
+alignb 64
+q4_ple_mult:        resq 4
+q4_ple_off:         resq 16
+q4_ple_voc:         resq 16
+q4_b8_bases:        resq 16
+q4_b8_slots:        resd 16
+q4_ib_dw_cnt:       resd 16
+q4_ib_pos_ptrs:     resq 9 * 16
+q4_ib_seq_ptrs:     resq 9 * 16
+df_ib_dw_cnt:       resd 8
+df_ib_pos_ptrs:     resq 5 * 8
+df_ib_rb_ptrs:      resq 5 * 8
+df_ib_re_ptrs:      resq 5 * 8
+df_blk_toks:        resd 16
+q4_byte_ids:        resd 256
+q4_rev_bytes:       resb 512
+q4_piece_ids:       resd 4096
+q4_tok_hist:        resd 4096
+q4_k_meta:          resq 128 * 4
+alignb 16
+df_pvec:            resd 256
+df_mask_emb:        resb 8192
+alignb 4096
+q4_sb_buf:          resb 4096
+q4_merge_buf:       resb 512
+alignb 64
+q4_layers:          resb 40 * Exl3Layer_size
+q4_meta_tbl:        resb 128 * 64
+alignb 4096
+q4_vtable:          resd 524288
+q4_vstrings:        resq 262144
+q4_mtable:          resq 524288 * 2
+%elifdef QWEN4_DFLASH2
 ; 64-core Zen 5 SMP BSS (baremetal/efi/smp.inc)
 smp_bss_reserve
 

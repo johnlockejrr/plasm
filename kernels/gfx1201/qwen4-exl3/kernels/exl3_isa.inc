@@ -112,3 +112,16 @@
     dd (0xDBFC0000 | ((%3) & 0xFFFF))
     dd ((((%1) & 0xFF) << 24) | ((%2) & 0xFF))
 %endmacro
+
+; VOP3P WMMA: v_wmma_i32_16x16x16_iu8 v[vdst:vdst+7], src0(2), src1(2), src2(8 or 0) neg_lo:[1,1,0]
+; Signed i8 x signed i8 -> i32 (verified via llvm-mc --mcpu=gfx1201 in k_gemv_q4_0_b16_wmma.asm)
+%macro R4_V_WMMA_I32_16X16X16_I8 4
+    dd (0xCC444000 | ((%1) & 0xFF))
+    dd (0x78000000 | (((%4) & 0x1FF) << 18) | (((%3) & 0x1FF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+; VOP2 DPP: v_max_num_f32_dpp vdst, vsrc0, vsrc1, dpp_ctrl16 (op=0x16 -> 0x2C0000FA)
+%macro R4_V_MAX_NUM_F32_DPP 4
+    dd (0x2C0000FA | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9))
+    dd (0xFF000000 | (((%4) & 0xFFFF) << 8) | ((%2) & 0xFF))
+%endmacro
