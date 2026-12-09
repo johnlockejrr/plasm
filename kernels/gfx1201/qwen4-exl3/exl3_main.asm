@@ -84,14 +84,22 @@ extern df_cpu_draft_b8
 %define DF_CB_STRIDE_BYTES      127139840   ; 248320 * 256 * 2 (BF16)
 
 section .rodata
+%ifdef EXL3_INT8
+def_exl3:       db '/home/anush/github/llmasm/models/qwen4-exl3-int8-4bpw/qwen4_exl3_int8.bin',0
+%else
 def_exl3:       db '/home/anush/github/plasm/models/qwen4-exl3-v3/qwen4_exl3_v3.bin',0
+%endif
 def_s1:         db '/home/anush/github/plasm/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf',0
 def_s2:         db '/home/anush/github/plasm/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf',0
 def_df_w:       db '/home/anush/github/plasm/models/qwen4-dflash2/dflash2_q8_0.bin',0
 def_df_cb:      db '/home/anush/github/plasm/models/qwen4-dflash2/dflash2_codebooks.bin',0
 def_prompt:     db 'Explain in two short sentences what a GPU is.',0
 
+%ifdef EXL3_INT8
+m_banner:       db '=== QWEN4-35B-A3B-EXL3-INT8-4BPW + DFLASH2 (B=8) PURE-NASM RDNA4 (gfx1201) ENGINE ===',10,0
+%else
 m_banner:       db '=== QWEN4-35B-A3B-EXL3-4.36BPW-V3 + DFLASH2 (B=8) PURE-NASM RDNA4 (gfx1201) ENGINE ===',10,0
+%endif
 m_df_loaded:    db '[DFlash2] Loaded Q8_0 weights (VRAM) + BF16 codebooks (host mmap).',10,0
 m_draft_gpu:    db '[DFlash2] Drafter backend: GPU (gfx1201)',10,0
 m_draft_cpu:    db '[DFlash2] Drafter backend: CPU (9995WX L3 VNNI df_cpu_draft_b8)',10,0
@@ -160,6 +168,20 @@ INCBIN_K bk_moe_dedup_b1,    "build_exl3/k_moe_dedup_b1.bin"
 
 ; EXL3 kernels
 INCBIN_K bk_exl3_had128,     "build_exl3/k_exl3_had128_suh.bin"
+%ifdef EXL3_INT8
+INCBIN_K bk_exl3_k8_b8,      "build_exl3/k_exl3_i8_k4_b8.bin"
+INCBIN_K bk_exl3_k4_b8,      "build_exl3/k_exl3_i8_k6_b8.bin"
+INCBIN_K bk_exl3_moe_gu_k4,  "build_exl3/k_exl3_i8_moe_gu_k4_b8.bin"
+INCBIN_K bk_exl3_moe_gu_k5,  "build_exl3/k_exl3_i8_moe_gu_k4_b8.bin"
+INCBIN_K bk_exl3_moe_dn_k4,  "build_exl3/k_exl3_i8_moe_dn_k4_b8.bin"
+INCBIN_K bk_exl3_moe_dn_k5,  "build_exl3/k_exl3_i8_moe_dn_k4_b8.bin"
+INCBIN_K bk_reduce_split_u,  "build_exl3/k_reduce_split_u.bin"
+INCBIN_K bk_reduce_split_k,  "build_exl3/k_reduce_split_k.bin"
+INCBIN_K bk_head_screen,     "build_exl3/k_head_screen_2bit_b8.bin"
+INCBIN_K bk_head_pick,       "build_exl3/k_head_pick_toph.bin"
+INCBIN_K bk_head_verify_k8,  "build_exl3/k_head_verify_rows_q4_0_b8.bin"
+INCBIN_K bk_head_argmax_red, "build_exl3/k_head_argmax_reduce.bin"
+%else
 INCBIN_K bk_exl3_k8_b8,      "build_exl3/k_exl3_k8_b8.bin"
 INCBIN_K bk_exl3_k4_b8,      "build_exl3/k_exl3_k4_b8.bin"
 INCBIN_K bk_exl3_moe_gu_k4,  "build_exl3/k_exl3_moe_gu_k4_b8.bin"
@@ -172,6 +194,7 @@ INCBIN_K bk_head_screen,     "build_exl3/k_head_screen_2bit_b8.bin"
 INCBIN_K bk_head_pick,       "build_exl3/k_head_pick_toph.bin"
 INCBIN_K bk_head_verify_k8,  "build_exl3/k_head_verify_exl3_k8_b8.bin"
 INCBIN_K bk_head_argmax_red, "build_exl3/k_head_argmax_reduce.bin"
+%endif
 
 ; DFlash2 kernels
 INCBIN_K bk_df_q8,           "build_exl3/k_df_quant_q8_1.bin"
@@ -196,6 +219,7 @@ g_df_state:     resq 1          ; 32 MiB DFlash2 KV ring + scratch + logits
 g_df_taps:      resq 1          ; 512 KiB VRAM_PUBLIC tap buffer BO
 g_df_codebooks: resq 1          ; 243 MiB host mmap of dflash2_codebooks.bin
 g_df_gemv_slot: resq 1
+g_exl3_dslot:   resq 1
 g_cur_slot:     resd 1
 g_b8_slots:     resd 8
 g_gdn_cur:      resq 1
@@ -364,7 +388,14 @@ read_file_all:
 ;   r10d = y_stride_bytes
 ;   r11d = n_tok (1..8)
 ; ============================================================================
+%ifdef EXL3_INT8
+run_exl3_dense_k6:
+    mov qword [g_exl3_dslot],KSLOT_EXL3_K4_B8
+    jmp run_exl3_dense_common
+%endif
 run_exl3_dense_k8:
+    mov qword [g_exl3_dslot],KSLOT_EXL3_K8_B8
+run_exl3_dense_common:
     push rbx
     push r12
     push r13
@@ -450,7 +481,7 @@ run_exl3_dense_k8:
     shl edx,1                   ; (N / 128) * 256
     imul edx,r10d               ; * split_k
     mov rdi,[g_code_vram]
-    add rdi,KSLOT_EXL3_K8_B8
+    add rdi,[g_exl3_dslot]
     mov rsi,r9
     mov ecx,256
     mov r8d,4096
@@ -496,7 +527,14 @@ run_exl3_dense_k8:
 ; enq_exl3_k8_split (B=8):
 ;   rdi=partials_ptr, rsi=trellis, rdx=suh, rcx=svh, r8=x_f32,
 ;   r9d=N, eax=K, r10d=split_k, r11d=barrier
+%ifdef EXL3_INT8
+enq_exl3_k6_split:
+    mov qword [g_exl3_dslot],KSLOT_EXL3_K4_B8
+    jmp enq_exl3_split_common
+%endif
 enq_exl3_k8_split:
+    mov qword [g_exl3_dslot],KSLOT_EXL3_K8_B8
+enq_exl3_split_common:
     push rbx
     push r12
     mov r12d,r11d               ; barrier
@@ -528,7 +566,7 @@ enq_exl3_k8_split:
     shl edx,1                   ; (N/128) * 256
     imul edx,r10d               ; * split_k
     mov rdi,[g_code_vram]
-    add rdi,KSLOT_EXL3_K8_B8
+    add rdi,[g_exl3_dslot]
     mov rsi,rbx
     mov ecx,256
     mov r8d,4096
@@ -874,6 +912,58 @@ run_lm_head_exl3:
     mov dword [r9+0x2C],0
     ENQ KSLOT_HEAD_SCREEN_2BIT, (1940*128), 128, 2048, 1
 
+%ifdef EXL3_INT8
+    ; Stage 2: Pick global top-128 candidate rows per token -> ACT_HEAD_CAND_ROWS
+    ALLOC_KA r9
+    lea rdx,[rbx+ACT_ARGMAX_VAL]
+    mov [r9+0x00],rdx
+    lea rdx,[rbx+ACT_ARGMAX_IDX]
+    mov [r9+0x08],rdx
+    lea rdx,[rbx+ACT_HEAD_CANDS]
+    mov [r9+0x10],rdx
+    lea rdx,[rbx+ACT_HEAD_CAND_ROWS]
+    mov [r9+0x18],rdx
+    mov dword [r9+0x20],1940
+    mov dword [r9+0x24],128
+    mov edx,r12d
+    shl edx,6                   ; n_tok * 64
+    mov rdi,[g_code_vram]
+    add rdi,KSLOT_HEAD_PICK_TOPH
+    mov rsi,r9
+    mov ecx,64
+    mov r8d,8704
+    mov r9d,1
+    call kfd_enqueue
+
+    ; Stage 3: Exact Q4_0 candidate-row verify on top-128 rows -> KSLOT_HOST_ARGMAX
+    mov rax,[g_arena]
+    ALLOC_KA r9
+    lea rdx,[rbx+ACT_ARGMAX_VAL]
+    mov [r9+0x00],rdx
+    lea rdx,[rax+KSLOT_HOST_ARGMAX]
+    mov [r9+0x08],rdx
+    mov rdx,[g_output_w]
+    mov [r9+0x10],rdx
+    lea rdx,[rbx+ACT_CUR_Q8]
+    mov [r9+0x18],rdx
+    lea rdx,[rbx+ACT_HEAD_CAND_ROWS]
+    mov [r9+0x20],rdx
+    mov dword [r9+0x28],128
+    mov dword [r9+0x2C],2560
+    mov edx,r12d
+    shl edx,6                   ; n_tok * 64
+    mov rdi,[g_code_vram]
+    add rdi,KSLOT_HEAD_VERIFY_EXL3
+    mov rsi,r9
+    mov ecx,64
+    mov r8d,2048
+    mov r9d,1
+    call kfd_enqueue
+
+    pop r12
+    pop rbx
+    ret
+%else
     ; Stage 2a: Pre-rotate ACT_CUR with lm_head.suh -> ACT_EXL3_XH (overlaps with Stage 1!)
     ALLOC_KA r9
     lea rdx,[rbx+ACT_EXL3_XH]
@@ -964,6 +1054,7 @@ run_lm_head_exl3:
     xor r8d,r8d
     mov r9d,1
     call kfd_enqueue
+%endif
 
     pop r12
     pop rbx
@@ -1219,7 +1310,7 @@ qwen4_forward_token:
     mov r11d,1
     call run_exl3_dense_k8
 
-    ; k_proj: EXL3 K=8 [2048 -> 512]
+    ; k_proj: EXL3 K=8 (or EXL3-INT8 K=6) [2048 -> 512]
     lea rdi,[rbx+ACT_ATTN_K]
     mov rsi,[r15+Exl3Layer.mix_k_trellis]
     mov rdx,[r15+Exl3Layer.mix_k_suh]
@@ -1229,9 +1320,13 @@ qwen4_forward_token:
     mov eax,Q4_N_EMBD
     mov r10d,2048
     mov r11d,1
+%ifdef EXL3_INT8
+    call run_exl3_dense_k6
+%else
     call run_exl3_dense_k8
+%endif
 
-    ; v_proj: EXL3 K=8 [2048 -> 512]
+    ; v_proj: EXL3 K=8 (or EXL3-INT8 K=6) [2048 -> 512]
     lea rdi,[rbx+ACT_ATTN_V]
     mov rsi,[r15+Exl3Layer.mix_v_trellis]
     mov rdx,[r15+Exl3Layer.mix_v_suh]
@@ -1241,7 +1336,11 @@ qwen4_forward_token:
     mov eax,Q4_N_EMBD
     mov r10d,2048
     mov r11d,1
+%ifdef EXL3_INT8
+    call run_exl3_dense_k6
+%else
     call run_exl3_dense_k8
+%endif
 
     mov eax,[r15+Exl3Layer.state_idx]
     shl rax,22
@@ -1291,7 +1390,7 @@ qwen4_forward_token:
     mov qword [r9+0x30],0
     ENQ KSLOT_GQA_GATE, (16*32), 32, 1024, 1
 
-    ; o_proj: EXL3 K=8 [4096 -> 2048]
+    ; o_proj: EXL3 K=8 (or EXL3-INT8 K=6) [4096 -> 2048]
     lea rdi,[rbx+ACT_BLOCK_OUT]
     mov rsi,[r15+Exl3Layer.mix_o_trellis]
     mov rdx,[r15+Exl3Layer.mix_o_suh]
@@ -1301,7 +1400,11 @@ qwen4_forward_token:
     mov eax,4096
     mov r10d,8192
     mov r11d,1
+%ifdef EXL3_INT8
+    call run_exl3_dense_k6
+%else
     call run_exl3_dense_k8
+%endif
 
 .after_mixer:
     ALLOC_KA r9
@@ -1901,7 +2004,11 @@ qwen4_verify_b8:
     mov eax,Q4_N_EMBD
     mov r10d,16
     xor r11d,r11d
+%ifdef EXL3_INT8
+    call enq_exl3_k6_split
+%else
     call enq_exl3_k8_split
+%endif
 
     lea rdi,[rbx+ACT_MOE_PARTIALS+0xC0000]
     mov rsi,[r15+Exl3Layer.mix_v_trellis]
@@ -1912,7 +2019,11 @@ qwen4_verify_b8:
     mov eax,Q4_N_EMBD
     mov r10d,16
     xor r11d,r11d
+%ifdef EXL3_INT8
+    call enq_exl3_k6_split
+%else
     call enq_exl3_k8_split
+%endif
 
     lea rdi,[rbx+ACT_ATTN_QFULL]
     lea rsi,[rbx+ACT_MOE_PARTIALS]
@@ -1987,7 +2098,7 @@ qwen4_verify_b8:
     ENQ KSLOT_GQA_GATE_FAST, (8*16*32), 32, 0, 1
     add rsp,16
 
-    ; o_proj: EXL3 K=8 [4096 -> 2048]
+    ; o_proj: EXL3 K=8 (or EXL3-INT8 K=6) [4096 -> 2048]
     lea rdi,[rbx+ACT_BLOCK_OUT]
     mov rsi,[r15+Exl3Layer.mix_o_trellis]
     mov rdx,[r15+Exl3Layer.mix_o_suh]
@@ -1997,7 +2108,11 @@ qwen4_verify_b8:
     mov eax,4096
     mov r10d,8192
     mov r11d,8
+%ifdef EXL3_INT8
+    call run_exl3_dense_k6
+%else
     call run_exl3_dense_k8
+%endif
 
 .b8_after_mixer:
     ALLOC_KA r9

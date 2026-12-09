@@ -89,3 +89,26 @@
 %macro R4_S_CTZ_I32_B32 2
     dd (0xBE800800 | (((%1) & 0x7F) << 16) | ((%2) & 0xFF))
 %endmacro
+
+; VOP2: v_mul_u32_u24_e32 vdst, src0, vsrc1 (op=0x0B)
+%macro R4_V_MUL_U32_U24_E32 3
+    dd ((0x0B << 25) | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+; VOP3: v_lshl_or_b32 vdst, src0, src1, src2 (op=0x256)
+%macro R4_V_LSHL_OR_B32 4
+    dd (0xD6560000 | ((%1) & 0xFF))
+    dd ((((%4) & 0x1FF) << 18) | (((%3) & 0x1FF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+; VOP3P: v_pk_add_f16 vdst, src0, src1 (op=0x0F, op_sel_hi=[1,1])
+%macro R4_V_PK_ADD_F16 3
+    dd (0xCC0F4000 | ((%1) & 0xFF))
+    dd (0x1A000000 | (((%3) & 0x1FF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+; DS: ds_load_b128 vdst, vaddr, offset16
+%macro R4_DS_LOAD_B128 3
+    dd (0xDBFC0000 | ((%3) & 0xFFFF))
+    dd ((((%1) & 0xFF) << 24) | ((%2) & 0xFF))
+%endmacro

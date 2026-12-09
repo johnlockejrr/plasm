@@ -27,6 +27,7 @@ Plasm executes directly on AMD RDNA4 GPUs (Radeon AI PRO R9700 / RX 9070 XT) and
 | :--- | :--- | ---: | :--- | ---: | :--- |
 | **Target Trunk** | **GGUF `UD-Q4_K_M` → `Q4_0`** | `21.7 GiB` | Full greedy parity | `13.1 ms` B=8 ver · **445.90 tok/s** | Load-time `Q8_0→Q4_0` dense/LM repack; `Q8_0` HC & `Q5_K` MTP preserved |
 | **Target Trunk** | **EXL3 `4.36bpw-v3` (QTIP)** | `18.5 GiB` | `0.0206 KL` / `95.91%` top-1 | `17.6 ms` B=8 ver · **335.95 tok/s** | `K=4/5` MoE, `K=8` dense/LM, `Q8_0` HC, `-3.2 GiB` VRAM |
+| **Target Trunk** | **EXL3-INT8 `4.01bpw` (`mul24`)** | `16.65 GiB` | `0.0255 KL` / `95.85%` top-1 | `19.3 ms` B=8 ver · **318.09 tok/s** | `K=4` MoE/dense, `K=6` QSA/LM, `-5.05 GiB` VRAM (FP16 `dot2` bring-up; INT8 DP4A/WMMA next) |
 | **LM Head** | **Lloyd-Max 2-bit `head_screen`** | `135.1 MB` | `100.0%` exact top-256 | `0.47 ms` verify (`1.42×`) | Screens 248K vocab in 2-bit, scores top-256 in exact `Q4_0` / `EXL3 K=8` |
 | **DFlash2 Drafter** | **`Q8_0` (`g32`)** | `272 MiB` | `0.99998` wt / `0.9983` e2e cos | `0.56 ms` CPU / `1.80 ms` BM-GPU | Fits 100% in 9995WX 384 MiB L3; 2-bit draft head + BAR2 auto-kick (`15.1–15.4 ms/step`) |
 | **DFlash2 Drafter** | **`FP4 (g16, FP16)` → FP8 WMMA** | `160 MiB` | `0.99561` wt cos | `1.33 ms` (`L=64`) / `1.55 ms` (`L=2048`) | `3.54×` faster than SIMT at `L=2048`; `-112 MiB` VRAM, ~10% lower `AL` |

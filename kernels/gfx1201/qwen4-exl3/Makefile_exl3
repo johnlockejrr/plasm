@@ -14,10 +14,12 @@ Q4_KERNELS := k_gemv_q8 k_gemv_f32 k_gemv_bf16 \
 EXTRA_KERNELS := k_delta128_f32 k_gdn_norm_gate_f32 k_moe_dedup_b1
 
 EXL3_KERNELS := k_exl3_had128_suh k_exl3_k8_b8 k_exl3_k4_b8 \
+                k_exl3_i8_k4_b8 k_exl3_i8_k6_b8 \
+                k_exl3_i8_moe_gu_k4_b8 k_exl3_i8_moe_dn_k4_b8 \
                 k_exl3_moe_gu_k4_b8 k_exl3_moe_gu_k5_b8 \
                 k_exl3_moe_dn_k4_b8 k_exl3_moe_dn_k5_b8 k_reduce_split_u k_reduce_split_k \
                 k_head_screen_2bit_b8 k_head_pick_toph k_head_verify_exl3_k8_b8 \
-                k_head_argmax_reduce
+                k_head_verify_rows_q4_0_b8 k_head_argmax_reduce
 
 DF_KERNELS := k_df_quant_q8_1 k_df_swiglu k_df_rmsnorm k_df_dyn_conv \
               k_df_qk_norm_rope k_df_causal_gqa k_df_gemv_q8_b8 k_df_gemv_q4_0_b8 \
@@ -29,11 +31,15 @@ EXL3_BINS  := $(patsubst %,$(BUILD)/%.bin,$(EXL3_KERNELS))
 DF_BINS    := $(patsubst %,$(BUILD)/%.bin,$(DF_KERNELS))
 ALL_BINS   := $(Q4_BINS) $(EXTRA_BINS) $(EXL3_BINS) $(DF_BINS)
 
-.PHONY: all cpu verify clean
+.PHONY: all cpu int8 int8_cpu verify clean
 
 all: $(BUILD)/qwen4_exl3_kfd
 
 cpu: $(BUILD)/qwen4_exl3_kfd_cpu
+
+int8: $(BUILD)/qwen4_exl3_int8_kfd
+
+int8_cpu: $(BUILD)/qwen4_exl3_int8_kfd_cpu
 
 $(BUILD):
 	mkdir -p $@
@@ -72,6 +78,22 @@ $(BUILD)/exl3_main_crt.o: $(BUILD)/exl3_main_cpu.o
 	objcopy --redefine-sym _start=dflash2_asm_start $< $@
 
 $(BUILD)/qwen4_exl3_kfd_cpu: $(BUILD)/exl3_main_crt.o $(BUILD)/exl3_loader.o $(BUILD)/tokenizer_qwen4.o $(BUILD)/kfd.o
+	$(MAKE) -C $(DF_DIR)/cpu_drafter
+	gcc -no-pie -pthread -z noexecstack -o $@ $^ $(DF_DIR)/cpu_drafter/df_crt_entry.o $(DF_DIR)/cpu_drafter/libdflash2_cpu.a -lm
+
+$(BUILD)/exl3_int8_main.o: exl3_main.asm exl3_consts.inc ../kfd_consts.inc $(ALL_BINS) | $(BUILD)
+	nasm -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DEXL3_INT8 -I.. -I. -f elf64 $< -o $@
+
+$(BUILD)/qwen4_exl3_int8_kfd: $(BUILD)/exl3_int8_main.o $(BUILD)/exl3_loader.o $(BUILD)/tokenizer_qwen4.o $(BUILD)/kfd.o
+	ld -static -nostdlib -z noexecstack -o $@ $^
+
+$(BUILD)/exl3_int8_main_cpu.o: exl3_main.asm exl3_consts.inc ../kfd_consts.inc $(ALL_BINS) | $(BUILD)
+	nasm -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DEXL3_INT8 -DWITH_CPU_DRAFTER -I.. -I. -f elf64 $< -o $@
+
+$(BUILD)/exl3_int8_main_crt.o: $(BUILD)/exl3_int8_main_cpu.o
+	objcopy --redefine-sym _start=dflash2_asm_start $< $@
+
+$(BUILD)/qwen4_exl3_int8_kfd_cpu: $(BUILD)/exl3_int8_main_crt.o $(BUILD)/exl3_loader.o $(BUILD)/tokenizer_qwen4.o $(BUILD)/kfd.o
 	$(MAKE) -C $(DF_DIR)/cpu_drafter
 	gcc -no-pie -pthread -z noexecstack -o $@ $^ $(DF_DIR)/cpu_drafter/df_crt_entry.o $(DF_DIR)/cpu_drafter/libdflash2_cpu.a -lm
 
