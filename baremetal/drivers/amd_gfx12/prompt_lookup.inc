@@ -34,38 +34,23 @@ pl_draft_tokens:
     test ecx,ecx
     jle .miss
 
-    ; Need hist_len >= n_draft + 3 for at least a 3-gram at m = 2 with n_draft
-    ; continuation tokens [3 .. 2 + n_draft] inside [0 .. hist_len - 1]
-    mov eax,ecx
-    add eax,3
-    cmp esi,eax
-    jb .miss
-
-    ; Compute suffix pointer & load suffix tokens:
-    ;   r9   = qword [rdi + (L - 2) * 4]  = (tok[L-1] << 32) | tok[L-2]
-    ;   r10d = dword [rdi + (L - 3) * 4]  = tok[L-3]
-    mov eax,esi
-    mov r9,[rdi+rax*4-8]
-    mov r10d,[rdi+rax*4-12]
-
-    xor r11d,r11d                   ; r11 = most recent 3-gram continuation ptr (0 = none)
-
-    ; Check if 4-gram scan is possible (hist_len >= n_draft + 4)
+    ; Require strict 4-gram match (hist_len >= n_draft + 4) so noisy 3-grams
+    ; never steal high-AL steps from the DFlash2 neural drafter!
     mov eax,ecx
     add eax,4
     cmp esi,eax
-    jb .chk_m2
+    jb .miss
 
-    ; Load 4-gram leading token: r8d = tok[L-4]
+    ; Compute suffix pointer & load 4-gram suffix tokens:
+    ;   r9   = qword [rdi + (L - 2) * 4]  = (tok[L-1] << 32) | tok[L-2]
+    ;   r10d = dword [rdi + (L - 3) * 4]  = tok[L-3]
+    ;   r8d  = dword [rdi + (L - 4) * 4]  = tok[L-4]
     mov eax,esi
+    mov r9,[rdi+rax*4-8]
+    mov r10d,[rdi+rax*4-12]
     mov r8d,[rdi+rax*4-16]
 
     ; Start scan at m = hist_len - 1 - n_draft -> p = &tok_hist[m - 3]
-    ;   [p +  0] = tok[m - 3]
-    ;   [p +  4] = tok[m - 2]
-    ;   [p +  8] = tok[m - 1]
-    ;   [p + 12] = tok[m]
-    ;   [p + 16] = tok[m + 1]  (continuation start)
     sub eax,ecx
     sub eax,4                       ; eax = hist_len - n_draft - 4 = m_start - 3 >= 0
     lea rax,[rdi+rax*4]             ; rax = p
@@ -77,35 +62,15 @@ pl_draft_tokens:
     sub rax,4
     cmp rax,rdi
     jae .scan_lp
-    jmp .chk_m2
+    jmp .miss
 
 .bigram_hit:
-    cmp [rax+4],r10d                ; check tok[m-2] == tok[L-3] (3-gram)
+    cmp [rax+4],r10d                ; check tok[m-2] == tok[L-3]
     jne .scan_next
-    cmp [rax],r8d                   ; check tok[m-3] == tok[L-4] (4-gram)
-    je .hit_4gram
-    ; 3-gram hit: remember the most recent one, keep scanning for a 4-gram
-    test r11,r11
-    jnz .scan_next
-    lea r11,[rax+16]                ; &tok_hist[m + 1]
-    jmp .scan_next
+    cmp [rax],r8d                   ; check tok[m-3] == tok[L-4] (strict 4-gram)
+    jne .scan_next
 
-.hit_4gram:
     lea rsi,[rax+16]                ; &tok_hist[m + 1]
-    jmp .copy_out
-
-.chk_m2:
-    ; Boundary check for 3-gram at m = 2 (tok[0], tok[1], tok[2]) if no 3-gram yet
-    test r11,r11
-    jnz .use_3gram
-    cmp [rdi+4],r9                  ; tok[1] and tok[2]
-    jne .miss
-    cmp [rdi],r10d                  ; tok[0]
-    jne .miss
-    lea r11,[rdi+12]                ; &tok_hist[3]
-
-.use_3gram:
-    mov rsi,r11
 
 .copy_out:
     ; Copy n_draft (ecx) u32 tokens from [rsi] to [rdx], return eax = n_draft
