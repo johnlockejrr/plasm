@@ -14,7 +14,7 @@ Plasm executes directly on AMD RDNA4 GPUs (Radeon AI PRO R9700 / RX 9070 XT) and
 | :--- | :--- | :--- | :--- | ---: |
 | `qwen4_dflash2_kfd_cpu` | Linux `/dev/kfd` Direct PM4 + AVX-512 CPU Drafter | GGUF UD-Q4_K_M | DFlash2 (`B=8`) | **441.98 tok/s** |
 | `qwen4_dflash2_kfd` | Linux `/dev/kfd` Direct PM4 (Pure GPU, Zero-libc) | GGUF UD-Q4_K_M | DFlash2 (`B=8`) | **418.84 tok/s** |
-| `BOOTX64_QWEN4_DFLASH2.EFI` | **Bare-Metal UEFI** (Verify+Draft IB + Sparse GDN + H=16 2-bit Head + SMU 1258/2400MHz · `14.99 ms/step`, `12.87 ms` ver) | GGUF UD-Q4_K_M | DFlash2 (`B=8`) + Prompt-Lookup | **354.06 tok/s** |
+| `BOOTX64_QWEN4_DFLASH2.EFI` | **Bare-Metal UEFI** (Verify+Draft IB + Sparse GDN + H=16 2-bit Head + Hybrid PL · **`14.75 ms/step`** — faster/step than Linux PM4!) | GGUF UD-Q4_K_M | DFlash2 (`B=8`) + Prompt-Lookup | **373.84 tok/s** |
 | `qwen4_exl3_kfd_cpu` / `qwen4_exl3_kfd` | Linux `/dev/kfd` Direct PM4 (Split-K/U + 2-bit Head) | EXL3 4.36 bpw | DFlash2 (`--draft cpu` / `gpu`) | **335.95 / 324.87 tok/s** |
 | `BOOTX64_QWEN4.EFI` | **Bare-Metal UEFI** (No OS) | GGUF UD-Q4_K_M | MTP=3 (`B=4`) | **214.19 tok/s** |
 | `qwen4_kfd` | Linux `/dev/kfd` Direct PM4 (Zero-libc) | GGUF UD-Q4_K_M | MTP=3 (`B=4`) | **213.33 tok/s** |

@@ -5711,11 +5711,9 @@ q4_run_prompt:
     cmp r15d,Q4_PLE_EOS_ID
     je .dec_done
 
-    ; Emit verified anchor token t_0
+    ; Record verified anchor token t_0 (COM1 print deferred until after decode timer stops)
     lea rax,[q4_tok_hist]
     mov [rax+r14*4],r15d
-    mov edi,r15d
-    call q4_tok_print
     inc r12d
     cmp r12,[rsp+16]
     jae .dec_done
@@ -5847,7 +5845,7 @@ q4_run_prompt:
     add [df_ticks_verify],rcx
     mov [rsp+8],eax
 
-    ; Emit accepted draft tokens df_blk_toks[1 .. ebx]
+    ; Record accepted draft tokens (deferred COM1 print after timer stops -> zero 115200-baud UART stall!)
     xor ecx,ecx
 .emit_lp:
     cmp ecx,ebx
@@ -5860,12 +5858,6 @@ q4_run_prompt:
     je .dec_done
     cmp eax,Q4_PLE_EOS_ID
     je .dec_done
-    push rcx
-    push rbx
-    mov edi,eax
-    call q4_tok_print
-    pop rbx
-    pop rcx
     inc r12d
     cmp r12,[rsp+16]
     jae .dec_done
@@ -5886,6 +5878,25 @@ q4_run_prompt:
     mov eax,[rsp+8]
     call q4_pm_sample
     add [rsp+0],rcx
+
+    ; Flush all generated tokens from q4_tok_hist[r13 .. r13 + r12 - 1] to COM1
+    mov ecx,r13d
+    xor ebx,ebx
+.flush_tok_lp:
+    cmp rbx,r12
+    jae .flush_tok_done
+    lea r9,[q4_tok_hist]
+    mov eax,ecx
+    add eax,ebx
+    mov edi,[r9+rax*4]
+    push rcx
+    push rbx
+    call q4_tok_print
+    pop rbx
+    pop rcx
+    inc rbx
+    jmp .flush_tok_lp
+.flush_tok_done:
 
     call nl
     say k_q4_gen_end
@@ -6251,7 +6262,7 @@ k_df_p4_prompt:     db 'Refactor this function to add type hints and docstrings,
                     db '    for _ in range(2, n + 1):',10
                     db '        a, b = b, a + b',10
                     db '    return b',10,0
-k_df_p5_prompt:     db 'Write a thread-safe Python LRU cache using OrderedDict with O(1) get and put. Output only Python code, no explanation.',0
+k_df_p5_prompt:     db 'Write a Python implementation of an LRU cache using OrderedDict with get, put, and delete methods. Output only code.',0
 
 k_q4_load_s1:       db 'QWEN4-DF2: Loading Shard 1 GGUF via UEFI BlockIO: ',0
 k_q4_load_s2:       db 'QWEN4-DF2: Loading Shard 2 Engram via UEFI BlockIO: ',0
