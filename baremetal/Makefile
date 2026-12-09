@@ -87,7 +87,14 @@ EXL3_I8_KERNELS := \
 	k_exl3_i8_k4_b8 k_exl3_i8_k6_b8 \
 	k_exl3_i8_moe_gu_k4_b8 k_exl3_i8_moe_dn_k4_b8 \
 	k_reduce_split_u k_reduce_split_k \
-	k_head_screen_2bit_b8 k_head_pick_toph k_head_verify_rows_q4_0_b8
+	k_head_screen_2bit_b8_wmma k_head_pick_toph k_head_verify_rows_q4_0_b8
+
+EXL3_B16_I8_KERNELS := \
+	k_exl3_i8_k4_b16 k_exl3_i8_k6_b16 \
+	k_exl3_i8_moe_gu_k4_b16 k_exl3_i8_moe_dn_k4_b16 \
+	k_router_dedup_b16 k_reduce_split_u_b16 k_reduce_split_k_b16 \
+	k_head_screen_2bit_b16_wmma k_head_screen_2bit_b8_wmma \
+	k_head_pick_toph k_head_verify_rows_q4_0_b8
 
 EXL3_DF_KERNELS := \
 	k_df_quant_q8_1 k_df_swiglu k_df_rmsnorm k_df_dyn_conv \
@@ -99,8 +106,10 @@ EXL3_DF_KERNELS := \
 EXL3_Q4_BINS    := $(addprefix $(EXL3_KOUT)/,$(addsuffix .bin,$(EXL3_Q4_KERNELS)))
 EXL3_EXTRA_BINS := $(addprefix $(EXL3_KOUT)/,$(addsuffix .bin,$(EXL3_EXTRA_KERNELS)))
 EXL3_I8_BINS    := $(addprefix $(EXL3_KOUT)/,$(addsuffix .bin,$(EXL3_I8_KERNELS)))
+EXL3_B16_I8_BINS := $(addprefix $(EXL3_KOUT)/,$(addsuffix .bin,$(EXL3_B16_I8_KERNELS)))
 EXL3_DF_BINS    := $(addprefix $(EXL3_KOUT)/,$(addsuffix .bin,$(EXL3_DF_KERNELS)))
 EXL3_ALL_BINS   := $(EXL3_Q4_BINS) $(EXL3_EXTRA_BINS) $(EXL3_I8_BINS) $(EXL3_DF_BINS)
+EXL3_B16_ALL_BINS := $(EXL3_Q4_BINS) $(EXL3_EXTRA_BINS) $(EXL3_B16_I8_BINS) $(EXL3_DF_BINS)
 
 EFI_SRCS := \
 	efi/entry.asm efi/pe32plus.inc efi/console.inc efi/runtime.inc \
@@ -109,7 +118,7 @@ EFI_SRCS := \
 	drivers/amd_gfx12/amd_probe.inc drivers/amd_gfx12/amd_m1.inc \
 	drivers/amd_gfx12/amd_m2.inc
 
-.PHONY: all efi qwen4-efi qwen4-dflash2-efi qwen4-exl3-int8-efi verify-q4-kernels verify-df-kernels verify-exl3-kernels test-gpuvm clean
+.PHONY: all efi qwen4-efi qwen4-dflash2-efi qwen4-exl3-int8-efi qwen4-exl3-int8-b16-efi verify-q4-kernels verify-df-kernels verify-exl3-kernels verify-exl3-b16-kernels test-gpuvm clean
 
 all: efi qwen4-efi qwen4-dflash2-efi qwen4-exl3-int8-efi
 
@@ -134,7 +143,7 @@ $(EXL3_Q4_BINS): $(EXL3_KOUT)/%.bin: $(DF_Q4DIR)/%.asm $(RDNA_INC) | $(EXL3_KOUT
 $(EXL3_EXTRA_BINS): $(EXL3_KOUT)/%.bin: $(EXL3_EDIR)/%.asm $(RDNA_INC) | $(EXL3_KOUT)
 	$(NASM) -I $(EXL3_EDIR)/ -f bin -o $@ $<
 
-$(EXL3_I8_BINS): $(EXL3_KOUT)/%.bin: $(EXL3_KDIR)/%.asm $(RDNA_INC) | $(EXL3_KOUT)
+$(sort $(EXL3_I8_BINS) $(EXL3_B16_I8_BINS)): $(EXL3_KOUT)/%.bin: $(EXL3_KDIR)/%.asm $(RDNA_INC) | $(EXL3_KOUT)
 	$(NASM) -I $(EXL3_KDIR)/ -f bin -o $@ $<
 
 $(EXL3_DF_BINS): $(EXL3_KOUT)/%.bin: $(DF_KDIR)/%.asm $(RDNA_INC) | $(EXL3_KOUT)
@@ -164,6 +173,14 @@ verify-exl3-kernels: $(EXL3_ALL_BINS)
 	done; \
 	echo "rdna.py verify (exl3-int8): $$pass/$$total PASS"
 
+verify-exl3-b16-kernels: $(EXL3_B16_ALL_BINS)
+	@pass=0; total=0; \
+	for b in $(EXL3_B16_ALL_BINS); do \
+		total=$$((total+1)); \
+		$(PYTHON) $(RDNA_PY) --skip-desc 256 "$$b" >/dev/null && pass=$$((pass+1)) || exit 1; \
+	done; \
+	echo "rdna.py verify (exl3-int8-b16): $$pass/$$total PASS"
+
 $(BUILD)/BOOTX64.EFI: $(EFI_SRCS) drivers/amd_gfx12/amd_m3.inc drivers/amd_gfx12/rdna4_decode_gfx12.inc $(RDNA_INC) | $(BUILD)
 	$(NASM) -Wall -Werror -w-unknown-warning -w-reloc-rel-dword -f bin -o $@ efi/entry.asm
 	@echo "Built $@ ($$(stat -c%s $@) bytes)"
@@ -189,6 +206,10 @@ $(BUILD)/BOOTX64_QWEN4_EXL3_INT8.EFI: $(EFI_SRCS) efi/smp.inc drivers/amd_gfx12/
 	$(NASM) -Wall -Werror -w-unknown-warning -w-reloc-rel-dword -DQWEN4_EXL3_INT8 -f bin -o $@ efi/entry.asm
 	@echo "Built $@ ($$(stat -c%s $@) bytes)"
 
+$(BUILD)/BOOTX64_QWEN4_EXL3_INT8_B16.EFI: $(EFI_SRCS) efi/smp.inc drivers/amd_gfx12/amd_qwen4_exl3_int8_b16.inc drivers/amd_gfx12/prompt_lookup.inc $(BUILD)/dflash2_cpu_bm.bin $(EXL3_B16_ALL_BINS) | $(BUILD)
+	$(NASM) -Wall -Werror -w-unknown-warning -w-reloc-rel-dword -DQWEN4_EXL3_INT8_B16 -f bin -o $@ efi/entry.asm
+	@echo "Built $@ ($$(stat -c%s $@) bytes)"
+
 efi: $(BUILD)/BOOTX64.EFI
 
 qwen4-efi: verify-q4-kernels $(BUILD)/BOOTX64_QWEN4.EFI
@@ -196,6 +217,8 @@ qwen4-efi: verify-q4-kernels $(BUILD)/BOOTX64_QWEN4.EFI
 qwen4-dflash2-efi: verify-df-kernels $(BUILD)/BOOTX64_QWEN4_DFLASH2.EFI
 
 qwen4-exl3-int8-efi: verify-exl3-kernels $(BUILD)/BOOTX64_QWEN4_EXL3_INT8.EFI
+
+qwen4-exl3-int8-b16-efi: verify-exl3-b16-kernels $(BUILD)/BOOTX64_QWEN4_EXL3_INT8_B16.EFI
 
 test-gpuvm:
 	$(PYTHON) tests/test_amd_gpuvm.py

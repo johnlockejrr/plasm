@@ -53,91 +53,93 @@
   <text x="32" y="42" fill="#f8fafc" font-size="22" font-weight="700">Plasm (pl.asm) — Qwen4-35B-A3B Performance &amp; Quantization Compare</text>
   <text x="32" y="65" fill="#94a3b8" font-size="12">AMD Radeon AI PRO R9700 (Navi 48 · gfx1201 · 32 GiB GDDR6 · 613 GB/s) + Threadripper PRO 9995WX (384 MiB L3) · Live Silicon tok/s</text>
 
-  <!-- Chart Grid: x=360 is 0 tok/s, x=1110 is 500 tok/s => 750 px = 500 tok/s => 1.50 px per tok/s -->
+  <!-- Chart Grid: x=360 is 0 tok/s, x=1110 is 600 tok/s => 750 px = 600 tok/s => 1.25 px per tok/s -->
   <line x1="360" y1="88" x2="360" y2="646" stroke="#334155" stroke-width="1.5"/>
-  <line x1="510" y1="88" x2="510" y2="646" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
-  <line x1="660" y1="88" x2="660" y2="646" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
-  <line x1="810" y1="88" x2="810" y2="646" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
-  <line x1="960" y1="88" x2="960" y2="646" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <line x1="485" y1="88" x2="485" y2="646" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <line x1="610" y1="88" x2="610" y2="646" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <line x1="735" y1="88" x2="735" y2="646" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <line x1="860" y1="88" x2="860" y2="646" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <line x1="985" y1="88" x2="985" y2="646" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
   <line x1="1110" y1="88" x2="1110" y2="646" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
 
-  <!-- Reference vertical lines: hrx-loom peak 191.0 (x=360+286.5=646.5), tensorfold RC3H 335.7 (x=360+503.55=863.55) -->
-  <line x1="646.5" y1="88" x2="646.5" y2="646" stroke="#f59e0b" stroke-width="1.2" stroke-dasharray="5,4" opacity="0.8"/>
-  <text x="642" y="100" fill="#fbbf24" font-size="10" font-weight="600" text-anchor="end">hrx-loom v0.3.0 peak (191.0)</text>
+  <!-- Reference vertical lines: hrx-loom peak 191.0 (x=598.8), tensorfold RC3H 335.7 (x=779.6) -->
+  <line x1="598.8" y1="88" x2="598.8" y2="646" stroke="#f59e0b" stroke-width="1.2" stroke-dasharray="5,4" opacity="0.8"/>
+  <text x="594" y="100" fill="#fbbf24" font-size="10" font-weight="600" text-anchor="end">hrx-loom v0.3.0 peak (191.0)</text>
 
-  <line x1="863.6" y1="88" x2="863.6" y2="646" stroke="#f43f5e" stroke-width="1.2" stroke-dasharray="5,4" opacity="0.85"/>
-  <text x="859" y="100" fill="#fb7185" font-size="10" font-weight="600" text-anchor="end">tensorfold RC3H code (335.7)</text>
+  <line x1="779.6" y1="88" x2="779.6" y2="646" stroke="#f43f5e" stroke-width="1.2" stroke-dasharray="5,4" opacity="0.85"/>
+  <text x="775" y="100" fill="#fb7185" font-size="10" font-weight="600" text-anchor="end">tensorfold RC3H code (335.7)</text>
 
   <!-- X-axis labels -->
   <g fill="#94a3b8" font-size="11" text-anchor="middle">
     <text x="360" y="664">0</text>
-    <text x="510" y="664">100</text>
-    <text x="660" y="664">200</text>
-    <text x="810" y="664">300</text>
-    <text x="960" y="664">400</text>
-    <text x="1110" y="664">500 tok/s</text>
+    <text x="485" y="664">100</text>
+    <text x="610" y="664">200</text>
+    <text x="735" y="664">300</text>
+    <text x="860" y="664">400</text>
+    <text x="985" y="664">500</text>
+    <text x="1110" y="664">600 tok/s</text>
   </g>
 
   <!-- 10 Rows, y starts 112, step 53px, bar height 32px -->
-  <!-- Row 1: Bare-Metal UEFI EXL3-INT8 64C Zen 5 SMP (494.12 tok/s -> 741.2 px) -->
+  <!-- Row 1: Bare-Metal UEFI EXL3-INT8 64C Zen 5 SMP (506.49 tok/s -> 633.1 px) -->
   <text x="346" y="126" fill="#f472b6" font-size="12.5" font-weight="700" text-anchor="end">Bare-Metal UEFI · EXL3-INT8 (64C SMP)</text>
   <text x="346" y="141" fill="#94a3b8" font-size="10" text-anchor="end">EXL3-INT8 4.01bpw WMMA / Q8_0 DF2 · 16.65 GiB · Zero OS</text>
-  <rect x="360" y="112" width="741" height="32" rx="5" fill="url(#barBmDf)"/>
-  <text x="1093" y="133" fill="#ffffff" font-size="13.5" font-weight="700" text-anchor="end">494.12 tok/s</text>
+  <rect x="360" y="112" width="633" height="32" rx="5" fill="url(#barBmDf)"/>
+  <text x="1001" y="133" fill="#f472b6" font-size="13.5" font-weight="700">506.49 tok/s</text>
 
-  <!-- Row 2: Linux /dev/kfd EXL3-INT8 CPU Draft (462.42 tok/s -> 693.6 px) -->
+  <!-- Row 2: Linux /dev/kfd EXL3-INT8 CPU Draft (462.42 tok/s -> 578.0 px) -->
   <text x="346" y="179" fill="#f8fafc" font-size="12.5" font-weight="700" text-anchor="end">Linux /dev/kfd · EXL3-INT8 (CPU Draft)</text>
   <text x="346" y="194" fill="#94a3b8" font-size="10" text-anchor="end">EXL3-INT8 4.01bpw WMMA / Q8_0 9995WX L3 · 16.65 GiB</text>
-  <rect x="360" y="165" width="694" height="32" rx="5" fill="url(#bar1)"/>
-  <text x="1062" y="186" fill="#6ee7b7" font-size="13.5" font-weight="700">462.42 tok/s</text>
+  <rect x="360" y="165" width="578" height="32" rx="5" fill="url(#bar1)"/>
+  <text x="946" y="186" fill="#6ee7b7" font-size="13.5" font-weight="700">462.42 tok/s</text>
 
-  <!-- Row 3: Bare-Metal UEFI UD-Q4_K_M 64C Zen 5 SMP (445.90 tok/s -> 668.9 px) -->
+  <!-- Row 3: Bare-Metal UEFI UD-Q4_K_M 64C Zen 5 SMP (445.90 tok/s -> 557.4 px) -->
   <text x="346" y="232" fill="#e9d5ff" font-size="12.5" font-weight="700" text-anchor="end">Bare-Metal UEFI · UD-Q4_K_M (64C SMP)</text>
   <text x="346" y="247" fill="#94a3b8" font-size="10" text-anchor="end">UD-Q4_K_M→Q4_0 / Q8_0 DF2 · 21.7 GiB · Zero OS</text>
-  <rect x="360" y="218" width="669" height="32" rx="5" fill="url(#barFp4)"/>
-  <text x="1037" y="239" fill="#d8b4fe" font-size="13.5" font-weight="700">445.90 tok/s</text>
+  <rect x="360" y="218" width="557" height="32" rx="5" fill="url(#barFp4)"/>
+  <text x="925" y="239" fill="#d8b4fe" font-size="13.5" font-weight="700">445.90 tok/s</text>
 
-  <!-- Row 4: Linux /dev/kfd UD-Q4_K_M CPU Draft (441.98 tok/s -> 663.0 px) -->
+  <!-- Row 4: Linux /dev/kfd UD-Q4_K_M CPU Draft (441.98 tok/s -> 552.5 px) -->
   <text x="346" y="285" fill="#f8fafc" font-size="12.5" font-weight="700" text-anchor="end">Linux /dev/kfd · UD-Q4_K_M (CPU Draft)</text>
   <text x="346" y="300" fill="#94a3b8" font-size="10" text-anchor="end">UD-Q4_K_M→Q4_0 / Q8_0 HC + Q8_0 9995WX L3</text>
-  <rect x="360" y="271" width="663" height="32" rx="5" fill="url(#bar2)"/>
-  <text x="1031" y="292" fill="#7dd3fc" font-size="13.5" font-weight="700">441.98 tok/s</text>
+  <rect x="360" y="271" width="552" height="32" rx="5" fill="url(#bar2)"/>
+  <text x="920" y="292" fill="#7dd3fc" font-size="13.5" font-weight="700">441.98 tok/s</text>
 
-  <!-- Row 5: Linux /dev/kfd EXL3-INT8 GPU Draft (430.10 tok/s -> 645.2 px) -->
+  <!-- Row 5: Linux /dev/kfd EXL3-INT8 GPU Draft (430.10 tok/s -> 537.6 px) -->
   <text x="346" y="338" fill="#f8fafc" font-size="12.5" font-weight="700" text-anchor="end">Linux /dev/kfd · EXL3-INT8 (GPU Draft)</text>
   <text x="346" y="353" fill="#94a3b8" font-size="10" text-anchor="end">EXL3-INT8 4.01bpw WMMA + Q8_0 gfx1201 · Zero-libc ELF</text>
-  <rect x="360" y="324" width="645" height="32" rx="5" fill="url(#barExlCpu)"/>
-  <text x="1013" y="345" fill="#fcd34d" font-size="13.5" font-weight="700">430.10 tok/s</text>
+  <rect x="360" y="324" width="538" height="32" rx="5" fill="url(#barExlCpu)"/>
+  <text x="906" y="345" fill="#fcd34d" font-size="13.5" font-weight="700">430.10 tok/s</text>
 
-  <!-- Row 6: Linux /dev/kfd UD-Q4_K_M GPU Draft (418.84 tok/s -> 628.3 px) -->
+  <!-- Row 6: Linux /dev/kfd UD-Q4_K_M GPU Draft (418.84 tok/s -> 523.6 px) -->
   <text x="346" y="391" fill="#f8fafc" font-size="12.5" font-weight="700" text-anchor="end">Linux /dev/kfd · UD-Q4_K_M (GPU Draft)</text>
   <text x="346" y="406" fill="#94a3b8" font-size="10" text-anchor="end">UD-Q4_K_M→Q4_0 / Q8_0 HC + Q8_0 gfx1201 · Zero-libc ELF</text>
-  <rect x="360" y="377" width="628" height="32" rx="5" fill="url(#barExlGpu)"/>
-  <text x="996" y="398" fill="#fbbf24" font-size="13.5" font-weight="700">418.84 tok/s</text>
+  <rect x="360" y="377" width="524" height="32" rx="5" fill="url(#barExlGpu)"/>
+  <text x="892" y="398" fill="#fbbf24" font-size="13.5" font-weight="700">418.84 tok/s</text>
 
-  <!-- Row 7: Bare-Metal UEFI MTP=3 (214.19 tok/s -> 321.3 px) -->
+  <!-- Row 7: Bare-Metal UEFI MTP=3 (214.19 tok/s -> 267.7 px) -->
   <text x="346" y="444" fill="#f8fafc" font-size="12.5" font-weight="700" text-anchor="end">Bare-Metal UEFI · MTP=3 (No DF2)</text>
   <text x="346" y="459" fill="#94a3b8" font-size="10" text-anchor="end">UD-Q4_K_M→Q4_0 / Q8_0 HC / Q5_K MTP · 11.7ms/step</text>
-  <rect x="360" y="430" width="321" height="32" rx="5" fill="url(#barBmMtp)"/>
-  <text x="690" y="451" fill="#fda4af" font-size="13.5" font-weight="700">214.19 tok/s</text>
+  <rect x="360" y="430" width="268" height="32" rx="5" fill="url(#barBmMtp)"/>
+  <text x="636" y="451" fill="#fda4af" font-size="13.5" font-weight="700">214.19 tok/s</text>
 
-  <!-- Row 8: Linux /dev/kfd MTP=3 (213.33 tok/s -> 320.0 px) -->
+  <!-- Row 8: Linux /dev/kfd MTP=3 (213.33 tok/s -> 266.7 px) -->
   <text x="346" y="497" fill="#f8fafc" font-size="12.5" font-weight="700" text-anchor="end">Linux /dev/kfd · MTP=3 (No DF2)</text>
   <text x="346" y="512" fill="#94a3b8" font-size="10" text-anchor="end">UD-Q4_K_M→Q4_0 / Q8_0 HC / Q5_K MTP · 12.5ms/step</text>
-  <rect x="360" y="483" width="320" height="32" rx="5" fill="url(#barKfdMtp)"/>
-  <text x="689" y="504" fill="#a5b4fc" font-size="13.5" font-weight="700">213.33 tok/s</text>
+  <rect x="360" y="483" width="267" height="32" rx="5" fill="url(#barKfdMtp)"/>
+  <text x="635" y="504" fill="#a5b4fc" font-size="13.5" font-weight="700">213.33 tok/s</text>
 
-  <!-- Row 9: llama.cpp Vulkan MTP=3 (121.5 tok/s -> 182.3 px) -->
+  <!-- Row 9: llama.cpp Vulkan MTP=3 (121.5 tok/s -> 151.9 px) -->
   <text x="346" y="550" fill="#cbd5e1" font-size="12.5" font-weight="700" text-anchor="end">llama.cpp · Vulkan (MTP=3)</text>
   <text x="346" y="565" fill="#94a3b8" font-size="10" text-anchor="end">UD-Q4_K_M · 9f66f52 · RADV 26.2 (tg128: 95.9)</text>
-  <rect x="360" y="536" width="182" height="32" rx="5" fill="url(#barLlamaVk)"/>
-  <text x="551" y="557" fill="#cbd5e1" font-size="13.5" font-weight="700">121.5 tok/s</text>
+  <rect x="360" y="536" width="152" height="32" rx="5" fill="url(#barLlamaVk)"/>
+  <text x="520" y="557" fill="#cbd5e1" font-size="13.5" font-weight="700">121.5 tok/s</text>
 
-  <!-- Row 10: llama.cpp ROCm/HIP MTP=3 (117.0 tok/s -> 175.5 px) -->
+  <!-- Row 10: llama.cpp ROCm/HIP MTP=3 (117.0 tok/s -> 146.3 px) -->
   <text x="346" y="603" fill="#94a3b8" font-size="12.5" font-weight="700" text-anchor="end">llama.cpp · ROCm/HIP (MTP=3)</text>
   <text x="346" y="618" fill="#64748b" font-size="10" text-anchor="end">UD-Q4_K_M · 9f66f52 · ROCm 10.0 (tg128: 70.5)</text>
-  <rect x="360" y="589" width="176" height="32" rx="5" fill="url(#barLlamaHip)"/>
-  <text x="545" y="610" fill="#94a3b8" font-size="13.5" font-weight="700">117.0 tok/s</text>
+  <rect x="360" y="589" width="146" height="32" rx="5" fill="url(#barLlamaHip)"/>
+  <text x="514" y="610" fill="#94a3b8" font-size="13.5" font-weight="700">117.0 tok/s</text>
 
   <!-- ==================== QUANTIZATION COMPARISON SECTION ==================== -->
   <g transform="translate(0, 106)">
@@ -160,8 +162,8 @@
   <!-- Trunk Row 1 -->
   <text x="68" y="688" fill="#f472b6" font-size="11" font-weight="700">EXL3-INT8 4.01bpw</text>
   <text x="200" y="688" fill="#e2e8f0" font-size="11">16.65 GiB</text>
-  <text x="272" y="688" fill="#f472b6" font-size="11" font-weight="700">12.3 ms</text>
-  <text x="345" y="688" fill="#f472b6" font-size="11" font-weight="700">494.12</text>
+  <text x="272" y="688" fill="#f472b6" font-size="11" font-weight="700">12.1 ms</text>
+  <text x="345" y="688" fill="#f472b6" font-size="11" font-weight="700">506.49</text>
   <text x="430" y="688" fill="#cbd5e1" font-size="10">Zero-OS #1 · WMMA · -5G</text>
 
   <!-- Trunk Row 2 -->
@@ -182,7 +184,7 @@
   <text x="68" y="770" fill="#94a3b8" font-size="10.5">• <tspan fill="#e2e8f0" font-weight="600">EXL3-INT8 (mul24):</tspan> K=4 MoE/dense, K=6 QSA/LM → direct INT8 WMMA</text>
   <text x="68" y="790" fill="#94a3b8" font-size="10.5">• <tspan fill="#e2e8f0" font-weight="600">UD-Q4_K_M repacking:</tspan> Q8_0 dense/LM → Q4_0 at load; HC kept Q8_0</text>
   <text x="68" y="810" fill="#94a3b8" font-size="10.5">• <tspan fill="#e2e8f0" font-weight="600">2-Bit head_screen:</tspan> 135.1 MB Lloyd-Max shadow (100% exact top-256).</text>
-  <text x="68" y="830" fill="#94a3b8" font-size="10.5">• <tspan fill="#e2e8f0" font-weight="600">Zero-OS UEFI:</tspan> 64C Zen 5 SMP L3 VNNI + async GDN replay (13.49ms/st).</text>
+  <text x="68" y="830" fill="#94a3b8" font-size="10.5">• <tspan fill="#e2e8f0" font-weight="600">Zero-OS UEFI:</tspan> 64C Zen 5 SMP L3 VNNI + WMMA 2-bit head (13.16ms/st).</text>
 
   <!-- Right Sub-Panel: DFlash2 Drafter Quants -->
   <rect x="598" y="618" width="530" height="232" rx="8" fill="#0f172a" stroke="#1e293b"/>

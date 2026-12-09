@@ -6173,7 +6173,7 @@ Q4_INCBIN_K q4_bk_exl3_i8_moe_gu_k4, "build/qwen4_exl3_k/k_exl3_i8_moe_gu_k4_b8.
 Q4_INCBIN_K q4_bk_exl3_i8_moe_dn_k4, "build/qwen4_exl3_k/k_exl3_i8_moe_dn_k4_b8.bin"
 Q4_INCBIN_K q4_bk_reduce_split_u,    "build/qwen4_exl3_k/k_reduce_split_u.bin"
 Q4_INCBIN_K q4_bk_reduce_split_k,    "build/qwen4_exl3_k/k_reduce_split_k.bin"
-Q4_INCBIN_K q4_bk_head_screen_2bit,  "build/qwen4_exl3_k/k_head_screen_2bit_b8.bin"
+Q4_INCBIN_K q4_bk_head_screen_2bit,  "build/qwen4_exl3_k/k_head_screen_2bit_b8_wmma.bin"
 Q4_INCBIN_K q4_bk_head_pick_toph,    "build/qwen4_exl3_k/k_head_pick_toph.bin"
 Q4_INCBIN_K q4_bk_head_verify_q4_0_b8,"build/qwen4_exl3_k/k_head_verify_rows_q4_0_b8.bin"
 Q4_INCBIN_K df_bk_quant_q8,          "build/qwen4_exl3_k/k_df_quant_q8_1.bin"

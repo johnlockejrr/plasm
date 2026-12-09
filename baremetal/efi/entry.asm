@@ -30,6 +30,10 @@ default rel
 %define HAVE_QWEN4 1
 %define HAVE_SMP 1
 %endif
+%ifdef QWEN4_EXL3_INT8_B16
+%define HAVE_QWEN4 1
+%define HAVE_SMP 1
+%endif
 
 %macro say 1
     lea rdi,[%1]
@@ -141,7 +145,9 @@ efi_main:
     jmp acpi_shutdown
 
 k_plasm_banner:
-%ifdef QWEN4_EXL3_INT8
+%ifdef QWEN4_EXL3_INT8_B16
+    db 13,10,'=== Plasm (pl.asm) Bare-Metal RDNA4 (gfx1201) Qwen4-35B-A3B EXL3-INT8 + DFlash2 (B=16 Full-WMMA) ===',13,10,0
+%elifdef QWEN4_EXL3_INT8
     db 13,10,'=== Plasm (pl.asm) Bare-Metal RDNA4 (gfx1201) Qwen4-35B-A3B EXL3-INT8 + DFlash2 (B=8) ===',13,10,0
 %elifdef QWEN4_DFLASH2
     db 13,10,'=== Plasm (pl.asm) Bare-Metal RDNA4 (gfx1201) Qwen4-35B-A3B + DFlash2 (B=8) ===',13,10,0
@@ -173,7 +179,9 @@ k_plasm_smp_end:
 %include "drivers/amd_gfx12/amd_probe.inc"
 %include "drivers/amd_gfx12/amd_m1.inc"
 %include "drivers/amd_gfx12/amd_m2.inc"
-%ifdef QWEN4_EXL3_INT8
+%ifdef QWEN4_EXL3_INT8_B16
+%include "drivers/amd_gfx12/amd_qwen4_exl3_int8_b16.inc"
+%elifdef QWEN4_EXL3_INT8
 %include "drivers/amd_gfx12/amd_qwen4_exl3_int8.inc"
 %elifdef QWEN4_DFLASH2
 %include "drivers/amd_gfx12/amd_qwen4_dflash2.inc"
