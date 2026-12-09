@@ -57,56 +57,57 @@ times (256 - 64) db 0
     R4_S_LOAD_B256       %4, %1, (%2 + 8)
 %endmacro
 
-; 2-way interleaved DP4A for tokA (s40, s44..s51 -> v_accA) and tokB (s52, s56..s63 -> v_accB)
-; Hides 6-cycle v_dot4_i32_i8 latency! Uses v24, v25 as dot accumulators, v26 = -1.5f
-%macro Q2_SMEM_2TOK 2               ; v_accA, v_accB
-    R4_V_DOT4_I32_I8     24, R_VSRC(16), 44, R_IMM(0)
-    R4_V_DOT4_I32_I8     25, R_VSRC(16), 56, R_IMM(0)
-    R4_V_DOT4_I32_I8     24, R_VSRC(17), 45, R_VSRC(24)
-    R4_V_DOT4_I32_I8     25, R_VSRC(17), 57, R_VSRC(25)
-    R4_V_DOT4_I32_I8     24, R_VSRC(18), 46, R_VSRC(24)
-    R4_V_DOT4_I32_I8     25, R_VSRC(18), 58, R_VSRC(25)
-    R4_V_DOT4_I32_I8     24, R_VSRC(19), 47, R_VSRC(24)
-    R4_V_DOT4_I32_I8     25, R_VSRC(19), 59, R_VSRC(25)
-    R4_V_DOT4_I32_I8     24, R_VSRC(20), 48, R_VSRC(24)
-    R4_V_DOT4_I32_I8     25, R_VSRC(20), 60, R_VSRC(25)
-    R4_V_DOT4_I32_I8     24, R_VSRC(21), 49, R_VSRC(24)
-    R4_V_DOT4_I32_I8     25, R_VSRC(21), 61, R_VSRC(25)
-    R4_V_DOT4_I32_I8     24, R_VSRC(22), 50, R_VSRC(24)
-    R4_V_DOT4_I32_I8     25, R_VSRC(22), 62, R_VSRC(25)
-    R4_V_DOT4_I32_I8     24, R_VSRC(23), 51, R_VSRC(24)
-    R4_V_DOT4_I32_I8     25, R_VSRC(23), 63, R_VSRC(25)
+; 2-way interleaved DP4A for tokA (s_dA, s_qA..+7 -> v_accA) and tokB (s_dB, s_qB..+7 -> v_accB)
+; Parameterized by SMEM bank (Bank A: 40,44,52,56; Bank B: 64,68,76,80) for zero-stall double-buffering!
+%macro Q2_SMEM_2TOK_BANK 6          ; v_accA, v_accB, s_dA, s_qA, s_dB, s_qB
+    R4_V_DOT4_I32_I8     24, R_VSRC(16), (%4+0), R_IMM(0)
+    R4_V_DOT4_I32_I8     25, R_VSRC(16), (%6+0), R_IMM(0)
+    R4_V_DOT4_I32_I8     24, R_VSRC(17), (%4+1), R_VSRC(24)
+    R4_V_DOT4_I32_I8     25, R_VSRC(17), (%6+1), R_VSRC(25)
+    R4_V_DOT4_I32_I8     24, R_VSRC(18), (%4+2), R_VSRC(24)
+    R4_V_DOT4_I32_I8     25, R_VSRC(18), (%6+2), R_VSRC(25)
+    R4_V_DOT4_I32_I8     24, R_VSRC(19), (%4+3), R_VSRC(24)
+    R4_V_DOT4_I32_I8     25, R_VSRC(19), (%6+3), R_VSRC(25)
+    R4_V_DOT4_I32_I8     24, R_VSRC(20), (%4+4), R_VSRC(24)
+    R4_V_DOT4_I32_I8     25, R_VSRC(20), (%6+4), R_VSRC(25)
+    R4_V_DOT4_I32_I8     24, R_VSRC(21), (%4+5), R_VSRC(24)
+    R4_V_DOT4_I32_I8     25, R_VSRC(21), (%6+5), R_VSRC(25)
+    R4_V_DOT4_I32_I8     24, R_VSRC(22), (%4+6), R_VSRC(24)
+    R4_V_DOT4_I32_I8     25, R_VSRC(22), (%6+6), R_VSRC(25)
+    R4_V_DOT4_I32_I8     24, R_VSRC(23), (%4+7), R_VSRC(24)
+    R4_V_DOT4_I32_I8     25, R_VSRC(23), (%6+7), R_VSRC(25)
 
     R4_V_CVT_F32_I32_E32 24, R_VSRC(24)
     R4_V_CVT_F32_I32_E32 25, R_VSRC(25)
-    R4_V_MUL_F32_E32     24, 40, 24                 ; dxA * dotA
-    R4_V_MUL_F32_E32     25, 52, 25                 ; dxB * dotB
-    R4_V_FMAC_F32_E32    24, 41, 26                 ; + sxA * (-1.5f)
-    R4_V_FMAC_F32_E32    25, 53, 26                 ; + sxB * (-1.5f)
+    R4_V_MUL_F32_E32     24, (%3+0), 24             ; dxA * dotA
+    R4_V_MUL_F32_E32     25, (%5+0), 25             ; dxB * dotB
+    R4_V_FMAC_F32_E32    24, (%3+1), 26             ; + sxA * (-1.5f)
+    R4_V_FMAC_F32_E32    25, (%5+1), 26             ; + sxB * (-1.5f)
     R4_V_FMAC_F32_E32    %1, R_VSRC(3), 24
     R4_V_FMAC_F32_E32    %2, R_VSRC(3), 25
 %endmacro
 
+; Double-buffered SMEM evaluation of all 8 tokens (hides 100% of SMEM latency!)
 %macro EVAL_8TOK_BLK 1
-    SLOAD_X_BLK          20, %1, 40, 44             ; tok 0
-    SLOAD_X_BLK          22, %1, 52, 56             ; tok 1
-    R4_S_WAIT_KMCNT      0
-    Q2_SMEM_2TOK         8, 9
+    SLOAD_X_BLK          20, %1, 40, 44             ; Bank A: tok 0
+    SLOAD_X_BLK          22, %1, 52, 56             ; Bank A: tok 1
+    SLOAD_X_BLK          24, %1, 64, 68             ; Bank B: tok 2 (in flight!)
+    SLOAD_X_BLK          26, %1, 76, 80             ; Bank B: tok 3 (in flight!)
+    R4_S_WAIT_KMCNT      4                          ; wait for Bank A only
+    Q2_SMEM_2TOK_BANK    8, 9, 40, 44, 52, 56
 
-    SLOAD_X_BLK          24, %1, 40, 44             ; tok 2
-    SLOAD_X_BLK          26, %1, 52, 56             ; tok 3
-    R4_S_WAIT_KMCNT      0
-    Q2_SMEM_2TOK         10, 11
+    SLOAD_X_BLK          28, %1, 40, 44             ; Bank A: tok 4 (in flight!)
+    SLOAD_X_BLK          30, %1, 52, 56             ; Bank A: tok 5 (in flight!)
+    R4_S_WAIT_KMCNT      4                          ; wait for Bank B only
+    Q2_SMEM_2TOK_BANK    10, 11, 64, 68, 76, 80
 
-    SLOAD_X_BLK          28, %1, 40, 44             ; tok 4
-    SLOAD_X_BLK          30, %1, 52, 56             ; tok 5
-    R4_S_WAIT_KMCNT      0
-    Q2_SMEM_2TOK         12, 13
+    SLOAD_X_BLK          32, %1, 64, 68             ; Bank B: tok 6 (in flight!)
+    SLOAD_X_BLK          34, %1, 76, 80             ; Bank B: tok 7 (in flight!)
+    R4_S_WAIT_KMCNT      4                          ; wait for Bank A only
+    Q2_SMEM_2TOK_BANK    12, 13, 40, 44, 52, 56
 
-    SLOAD_X_BLK          32, %1, 40, 44             ; tok 6
-    SLOAD_X_BLK          34, %1, 52, 56             ; tok 7
-    R4_S_WAIT_KMCNT      0
-    Q2_SMEM_2TOK         14, 15
+    R4_S_WAIT_KMCNT      0                          ; wait for Bank B
+    Q2_SMEM_2TOK_BANK    14, 15, 64, 68, 76, 80
 %endmacro
 
     ; --- Load kernargs ---
@@ -210,9 +211,9 @@ times (256 - 64) db 0
     R4_S_CMP_LT_U32      38, R_IMM(16)
     R4_S_CBRANCH_SCC1    .g_loop
 
-    ; --- 128-lane Local Argmax for all 8 tokens ---
-    R4_V_ADD_NC_U32_E32  16, 16, 0
-    R4_V_MOV_B32_LIT     17, 0xF1000000
+    ; --- 1-Barrier Wave32 DPP Argmax for all 8 tokens (replaces 28-barrier LDS tree!) ---
+    R4_V_ADD_NC_U32_E32  16, 16, 0                  ; v16 = global row idx = row_base + tid
+    R4_V_MOV_B32_LIT     17, 0xF1000000             ; -inf sentinel for OOB rows
     R4_V_CMP_GT_U32_E32  12, 16
 %assign _t 0
 %rep 8
@@ -220,76 +221,86 @@ times (256 - 64) db 0
 %assign _t (_t + 1)
 %endrep
 
-    R4_V_LSHLREV_B32_E32 1, R_IMM(2), 0
-    R4_S_LSHL_B32        30, 13, R_IMM(2)
-    R4_S_LSHL_B32        29, 2,  R_IMM(2)
+    ; v1 = lane (0..31), v2 = wave (0..3), v3 = wave * 4 (LDS byte offset for lane 0)
+    R4_V_AND_B32_E32     1, R_IMM(31), 0
+    R4_V_LSHRREV_B32_E32 2, R_IMM(5),  0
+    R4_V_LSHLREV_B32_E32 3, R_IMM(2),  2
 
-%assign _p 0
-%rep 4
-    R4_DS_STORE_B32      1, (8 + _p*2 + 0), 0
-    R4_DS_STORE_B32      1, 16,             512
-    R4_DS_STORE_B32      1, (8 + _p*2 + 1), 1024
-    R4_DS_STORE_B32      1, 16,             1536
-    R4_V_MOV_B32_E32     20, R_VSRC(8 + _p*2 + 0)
+    ; Precompute 5 ds_bpermute lane-xor addresses in v24..v28
+    R4_V_XOR_B32_E32     24, R_IMM(16), 1
+    R4_V_LSHLREV_B32_E32 24, R_IMM(2),  24
+    R4_V_XOR_B32_E32     25, R_IMM(8),  1
+    R4_V_LSHLREV_B32_E32 25, R_IMM(2),  25
+    R4_V_XOR_B32_E32     26, R_IMM(4),  1
+    R4_V_LSHLREV_B32_E32 26, R_IMM(2),  26
+    R4_V_XOR_B32_E32     27, R_IMM(2),  1
+    R4_V_LSHLREV_B32_E32 27, R_IMM(2),  27
+    R4_V_XOR_B32_E32     28, R_IMM(1),  1
+    R4_V_LSHLREV_B32_E32 28, R_IMM(2),  28
+
+    ; Reduce each of the 8 tokens across Wave32 (5 steps) and store wave winner to LDS
+    ; LDS layout: val[t * 4 + wave] at offset t*16, idx[t * 4 + wave] at offset 128 + t*16
+%assign _t 0
+%rep 8
+    R4_V_MOV_B32_E32     20, R_VSRC(8 + _t)
     R4_V_MOV_B32_E32     21, R_VSRC(16)
-    R4_V_MOV_B32_E32     22, R_VSRC(8 + _p*2 + 1)
-    R4_V_MOV_B32_E32     23, R_VSRC(16)
+%assign _s 0
+%rep 5
+    R4_DS_BPERMUTE_B32   22, (24 + _s), 20
+    R4_DS_BPERMUTE_B32   23, (24 + _s), 21
     R4_S_WAIT_DSCNT      0
-    R4_S_BARRIER
-
-    R4_S_MOV_B32         15, R_IMM(64)
-.ar_lp_%+_p:
-    R4_V_CMP_GT_U32_E32  15, 0
-    R4_S_AND_SAVEEXEC_B32 28, S_VCC_LO
-    R4_S_CBRANCH_EXECZ   .ar_sk_%+_p
-    R4_V_ADD_NC_U32_E32  24, 15, 0
-    R4_V_LSHLREV_B32_E32 24, R_IMM(2), 24
-    R4_DS_LOAD_B32       25, 24, 0
-    R4_DS_LOAD_B32       26, 24, 512
-    R4_DS_LOAD_B32       27, 24, 1024
-    R4_DS_LOAD_B32       28, 24, 1536
-    R4_S_WAIT_DSCNT      0
-    R4_V_CMP_GT_F32_E32  R_VSRC(25), 20
-    R4_V_CNDMASK_B32_E32 20, R_VSRC(20), 25
-    R4_V_CNDMASK_B32_E32 21, R_VSRC(21), 26
-    R4_V_CMP_GT_F32_E32  R_VSRC(27), 22
-    R4_V_CNDMASK_B32_E32 22, R_VSRC(22), 27
-    R4_V_CNDMASK_B32_E32 23, R_VSRC(23), 28
-    R4_DS_STORE_B32      1, 20, 0
-    R4_DS_STORE_B32      1, 21, 512
-    R4_DS_STORE_B32      1, 22, 1024
-    R4_DS_STORE_B32      1, 23, 1536
-    R4_S_WAIT_DSCNT      0
-.ar_sk_%+_p:
-    R4_S_MOV_B32         S_EXEC_LO, 28
-    R4_S_BARRIER
-    R4_S_LSHR_B32        15, 15, R_IMM(1)
-    R4_S_CMP_EQ_U32      15, R_IMM(0)
-    R4_S_CBRANCH_SCC0    .ar_lp_%+_p
-
-    R4_V_CMP_EQ_U32_E32  R_IMM(0), 0
-    R4_S_AND_SAVEEXEC_B32 28, S_VCC_LO
-    R4_S_CBRANCH_EXECZ   .wr_sk_%+_p
-    R4_V_MOV_B32_E32     24, 29
-    R4_GLOBAL_STORE_B32  24, 20, 4, 0
-    R4_GLOBAL_STORE_B32  24, 21, 6, 0
-    R4_S_ADD_CO_U32      4, 4, 30
-    R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
-    R4_S_ADD_CO_U32      6, 6, 30
-    R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
-    R4_GLOBAL_STORE_B32  24, 22, 4, 0
-    R4_GLOBAL_STORE_B32  24, 23, 6, 0
-    %if _p < 3
-        R4_S_ADD_CO_U32      4, 4, 30
-        R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
-        R4_S_ADD_CO_U32      6, 6, 30
-        R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
-    %endif
-.wr_sk_%+_p:
-    R4_S_MOV_B32         S_EXEC_LO, 28
-    R4_S_BARRIER
-%assign _p (_p + 1)
+    R4_V_CMP_GT_F32_E32  R_VSRC(22), 20
+    R4_V_CNDMASK_B32_E32 20, R_VSRC(20), 22
+    R4_V_CNDMASK_B32_E32 21, R_VSRC(21), 23
+%assign _s (_s + 1)
 %endrep
+    ; Lane 0 of each wave stores (max_val, max_idx) to LDS
+    R4_V_CMP_EQ_U32_E32  R_IMM(0), 1
+    R4_S_AND_SAVEEXEC_B32 28, S_VCC_LO
+    R4_DS_STORE_B32      3, 20, (_t * 16)
+    R4_DS_STORE_B32      3, 21, (128 + _t * 16)
+    R4_S_MOV_B32         S_EXEC_LO, 28
+%assign _t (_t + 1)
+%endrep
+
+    ; SINGLE barrier across all 4 waves for ALL 8 tokens!
+    R4_S_WAIT_DSCNT      0
+    R4_S_BARRIER
+
+    ; Lanes 0..7 (1 lane per token) reduce the 4 wave winners and write global partials!
+    R4_V_CMP_GT_U32_E32  R_IMM(8), 0
+    R4_S_AND_SAVEEXEC_B32 28, S_VCC_LO
+    R4_S_CBRANCH_EXECZ   .done
+
+    R4_V_LSHLREV_B32_E32 3, R_IMM(4), 0             ; v3 = tok * 16 (LDS offset)
+    R4_DS_LOAD_B32       20, 3, 0                   ; wave 0 val
+    R4_DS_LOAD_B32       21, 3, 128                 ; wave 0 idx
+    R4_DS_LOAD_B32       22, 3, 4                   ; wave 1 val
+    R4_DS_LOAD_B32       23, 3, 132                 ; wave 1 idx
+    R4_DS_LOAD_B32       24, 3, 8                   ; wave 2 val
+    R4_DS_LOAD_B32       25, 3, 136                 ; wave 2 idx
+    R4_DS_LOAD_B32       26, 3, 12                  ; wave 3 val
+    R4_DS_LOAD_B32       27, 3, 140                 ; wave 3 idx
+    R4_S_WAIT_DSCNT      0
+
+    R4_V_CMP_GT_F32_E32  R_VSRC(22), 20
+    R4_V_CNDMASK_B32_E32 20, R_VSRC(20), 22
+    R4_V_CNDMASK_B32_E32 21, R_VSRC(21), 23
+
+    R4_V_CMP_GT_F32_E32  R_VSRC(26), 24
+    R4_V_CNDMASK_B32_E32 24, R_VSRC(24), 26
+    R4_V_CNDMASK_B32_E32 25, R_VSRC(25), 27
+
+    R4_V_CMP_GT_F32_E32  R_VSRC(24), 20
+    R4_V_CNDMASK_B32_E32 20, R_VSRC(20), 24
+    R4_V_CNDMASK_B32_E32 21, R_VSRC(21), 25
+
+    ; Global store offset = (tok * n_chunks + tgid) * 4
+    R4_V_MUL_LO_U32      22, R_VSRC(0), 13          ; tok * n_chunks
+    R4_V_ADD_NC_U32_E32  22, 2, 22                  ; + tgid
+    R4_V_LSHLREV_B32_E32 22, R_IMM(2), 22           ; * 4
+    R4_GLOBAL_STORE_B32  22, 20, 4, 0
+    R4_GLOBAL_STORE_B32  22, 21, 6, 0
 
 .done:
     R4_S_ENDPGM

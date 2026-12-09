@@ -79,15 +79,7 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      10, 10, 15
     R4_S_ADD_CO_CI_U32   11, 11, R_IMM(0)
 
-    ; Precompute N_fast = (N >= 2048) ? (N - 2048) : 0 for safe 8-wide unrolled loads
-    R4_S_MOV_B32_LIT     23, 2048
-    R4_S_CMP_LT_U32      12, 23
-    R4_S_CBRANCH_SCC1    .nfast_zero
-    R4_S_SUB_CO_U32      23, 12, 23
-    R4_S_BRANCH          .nfast_ok
-.nfast_zero:
-    R4_S_MOV_B32         23, R_IMM(0)
-.nfast_ok:
+    ; (Base-pos + 2048 <= N check done per batch below so N < 2048 works cleanly!)
 
     ; Precompute thread constants:
     R4_V_MOV_B32_E32     16, R_IMM(0)
@@ -103,7 +95,7 @@ times (256 - 64) db 0
 
     R4_S_MOV_B32         16, R_IMM(0)               ; s16 = k (0..15)
     R4_S_MOV_B32_LIT     17, 256                    ; stride = 256
-    R4_S_MOV_B32_LIT     24, 2048                   ; 8 * 256
+    R4_S_MOV_B32_LIT     24, 1024                   ; 4 * 256 (4-wide batch -> fast for N=1024 & N=2048!)
 
 .topk_lp:
     R4_V_MOV_B32_E32     1, R_VSRC(20)              ; v1 = best_val = -2^99
@@ -111,30 +103,27 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32     3, R_VSRC(0)               ; v3 = pos = tid
     R4_S_MOV_B32         18, R_IMM(0)               ; s18 = base_pos = 0
 
-    ; 4 words x 32 iters = 128 iters (each word: 4 batches of 8 loads when base_pos <= N-2048, else scalar tail)
+    ; 4 words x 32 iters = 128 iters (each word: 8 batches of 4 loads when base_pos + 1024 <= N, else scalar tail)
 %assign _w 0
 %rep 4
     R4_V_MOV_B32_E32     7, R_VSRC(16 + _w)         ; v7 = current 32-bit skip word
-    R4_S_MOV_B32         19, R_IMM(0)               ; s19 = batch (0..3, 8 iters each)
+    R4_S_MOV_B32         19, R_IMM(0)               ; s19 = batch (0..7, 4 iters each)
 .batch_w %+ _w:
-    R4_S_CMP_LT_U32      23, 18                     ; N_fast < base_pos? (i.e. base_pos + 2048 > N)
+    R4_S_ADD_CO_U32      23, 18, 24                 ; s23 = base_pos + 1024
+    R4_S_CMP_LT_U32      12, 23                     ; N < base_pos + 1024?
     R4_S_CBRANCH_SCC1    .tail_w %+ _w
 
-    ; Fast path: 8 global loads in flight at once! (offsets 0, 1024, 2048, 3072, 4096, 5120, 6144, 7168)
+    ; Fast path: 4 global loads in flight at once! (offsets 0, 1024, 2048, 3072)
     R4_V_LSHLREV_B32_E32 4, R_IMM(2), 3             ; pos * 4
     R4_GLOBAL_LOAD_B32   27, 4, 8, 0
     R4_GLOBAL_LOAD_B32   28, 4, 8, 1024
     R4_GLOBAL_LOAD_B32   29, 4, 8, 2048
     R4_GLOBAL_LOAD_B32   30, 4, 8, 3072
-    R4_GLOBAL_LOAD_B32   31, 4, 8, 4096
-    R4_GLOBAL_LOAD_B32   32, 4, 8, 5120
-    R4_GLOBAL_LOAD_B32   33, 4, 8, 6144
-    R4_GLOBAL_LOAD_B32   34, 4, 8, 7168
     R4_S_WAIT_LOADCNT    0
 
-    ; Process all 8 loaded elements
+    ; Process all 4 loaded elements
 %assign _j 0
-%rep 8
+%rep 4
     R4_V_AND_B32_E32     6, R_IMM(1), 7
     R4_V_CMP_NE_U32_E32  R_IMM(0), 6
     R4_V_CNDMASK_B32_E32 (27 + _j), R_VSRC(27 + _j), 20
@@ -146,15 +135,15 @@ times (256 - 64) db 0
 %assign _j (_j + 1)
 %endrep
 
-    R4_S_ADD_CO_U32      18, 18, 24                 ; base_pos += 2048
+    R4_S_ADD_CO_U32      18, 18, 24                 ; base_pos += 1024
     R4_S_ADD_CO_U32      19, 19, R_IMM(1)
-    R4_S_CMP_LT_U32      19, R_IMM(4)
+    R4_S_CMP_LT_U32      19, R_IMM(8)
     R4_S_CBRANCH_SCC1    .batch_w %+ _w
     R4_S_BRANCH          .next_w %+ _w
 
 .tail_w %+ _w:
-    ; Scalar tail for remaining elements in this 32-bit word (up to 32 - batch*8 iters)
-    R4_S_LSHL_B32        19, 19, R_IMM(3)           ; iter_in_word = batch * 8
+    ; Scalar tail for remaining elements in this 32-bit word (up to 32 - batch*4 iters)
+    R4_S_LSHL_B32        19, 19, R_IMM(2)           ; iter_in_word = batch * 4
 .tail_lp_w %+ _w:
     R4_V_CMP_GT_U32_E32  12, 3                      ; N > pos
     R4_S_AND_SAVEEXEC_B32 20, S_VCC_LO

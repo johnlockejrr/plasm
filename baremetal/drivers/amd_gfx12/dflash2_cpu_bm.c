@@ -647,6 +647,41 @@ static inline void quantize_blocks_u8(const float * __restrict__ src,
     }
 }
 
+static inline void quantize_blocks_u8_wc(const float * __restrict__ src,
+                                         uint8_t * __restrict__ dst_u8,
+                                         float   * __restrict__ dst_sc,
+                                         int kb0, int kb1) {
+    const __m512 sign_mask = _mm512_set1_ps(-0.0f);
+    const __m512i v128 = _mm512_set1_epi32(128);
+    const __m512i v1   = _mm512_set1_epi32(1);
+    const __m512i v255 = _mm512_set1_epi32(255);
+
+    for (int kb = kb0; kb < kb1; ++kb) {
+        const float *p = src + kb * 32;
+        __m512 v0  = (((uintptr_t)p & 63u) == 0u)
+            ? _mm512_castsi512_ps(_mm512_stream_load_si512((void *)(uintptr_t)p))
+            : _mm512_loadu_ps(p);
+        __m512 v1f = (((uintptr_t)p & 63u) == 0u)
+            ? _mm512_castsi512_ps(_mm512_stream_load_si512((void *)(uintptr_t)(p + 16)))
+            : _mm512_loadu_ps(p + 16);
+        __m512 a0  = _mm512_andnot_ps(sign_mask, v0);
+        __m512 a1  = _mm512_andnot_ps(sign_mask, v1f);
+        float amax = _mm512_reduce_max_ps(_mm512_max_ps(a0, a1));
+        float d = amax * (1.0f / 127.0f);
+        float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        dst_sc[kb] = d;
+
+        __m512 vinv = _mm512_set1_ps(inv_d);
+        __m512i q0 = _mm512_add_epi32(_mm512_cvtps_epi32(_mm512_mul_ps(v0, vinv)), v128);
+        __m512i q1 = _mm512_add_epi32(_mm512_cvtps_epi32(_mm512_mul_ps(v1f, vinv)), v128);
+        q0 = _mm512_min_epi32(_mm512_max_epi32(q0, v1), v255);
+        q1 = _mm512_min_epi32(_mm512_max_epi32(q1, v1), v255);
+
+        _mm_storeu_si128((__m128i *)(dst_u8 + kb * 32),      _mm512_cvtusepi32_epi8(q0));
+        _mm_storeu_si128((__m128i *)(dst_u8 + kb * 32 + 16), _mm512_cvtusepi32_epi8(q1));
+    }
+}
+
 // Quantize [2048] floats into BOTH:
 //   1. U8 (+128) + f32 scale for CPU VNNI sel_hproj
 //   2. Exact Q8_1 (64 * 40 = 2560 bytes) matching q8_1_inline.inc bit-for-bit!
@@ -702,10 +737,10 @@ static inline void quantize_matrix_par(int tid, int nthreads,
     for (int b = b0; b < b1; ++b) {
         int m = b / k_blks;
         int kb = b % k_blks;
-        quantize_blocks_u8(src + (size_t)m * K,
-                           dst_u8 + (size_t)m * K,
-                           dst_sc + (size_t)m * k_blks,
-                           kb, kb + 1);
+        quantize_blocks_u8_wc(src + (size_t)m * K,
+                              dst_u8 + (size_t)m * K,
+                              dst_sc + (size_t)m * k_blks,
+                              kb, kb + 1);
     }
 }
 
@@ -714,23 +749,47 @@ static inline void rmsnorm_quant_par(int tid, int nthreads,
                                      float *out, uint8_t *dst_u8, float *dst_sc,
                                      int M, int D) {
     const int k_blks = D / 32;
+    const __m512 sign_mask = _mm512_set1_ps(-0.0f);
+    const __m512i v128 = _mm512_set1_epi32(128);
+    const __m512i v1   = _mm512_set1_epi32(1);
+    const __m512i v255 = _mm512_set1_epi32(255);
+
     for (int m = tid; m < M; m += nthreads) {
         const float *xm = x + (size_t)m * D;
         float *om = out + (size_t)m * D;
-        __m512 sum = _mm512_setzero_ps();
-        for (int i = 0; i < D; i += 16) {
-            __m512 v = _mm512_loadu_ps(xm + i);
-            sum = _mm512_fmadd_ps(v, v, sum);
+        __m512 sum0 = _mm512_setzero_ps();
+        __m512 sum1 = _mm512_setzero_ps();
+        for (int i = 0; i < D; i += 32) {
+            __m512 v0 = _mm512_loadu_ps(xm + i);
+            __m512 v1f = _mm512_loadu_ps(xm + i + 16);
+            sum0 = _mm512_fmadd_ps(v0, v0, sum0);
+            sum1 = _mm512_fmadd_ps(v1f, v1f, sum1);
         }
-        float ms = _mm512_reduce_add_ps(sum) / (float)D;
+        float ms = _mm512_reduce_add_ps(_mm512_add_ps(sum0, sum1)) / (float)D;
         __m512 inv = _mm512_set1_ps(1.0f / bm_sqrtf(ms + DF_RMS_EPS));
-        for (int i = 0; i < D; i += 16) {
-            __m512 v  = _mm512_loadu_ps(xm + i);
-            __m512 wi = _mm512_loadu_ps(w + i);
-            _mm512_storeu_ps(om + i, _mm512_mul_ps(_mm512_mul_ps(v, inv), wi));
-        }
-        if (dst_u8) {
-            quantize_blocks_u8(om, dst_u8 + (size_t)m * D, dst_sc + (size_t)m * k_blks, 0, k_blks);
+        uint8_t *du = dst_u8 ? (dst_u8 + (size_t)m * D) : (uint8_t *)0;
+        float   *ds = dst_sc ? (dst_sc + (size_t)m * k_blks) : (float *)0;
+        for (int kb = 0; kb < k_blks; ++kb) {
+            int i = kb * 32;
+            __m512 o0 = _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(xm + i),      inv), _mm512_loadu_ps(w + i));
+            __m512 o1 = _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(xm + i + 16), inv), _mm512_loadu_ps(w + i + 16));
+            _mm512_storeu_ps(om + i,      o0);
+            _mm512_storeu_ps(om + i + 16, o1);
+            if (du) {
+                __m512 a0 = _mm512_andnot_ps(sign_mask, o0);
+                __m512 a1 = _mm512_andnot_ps(sign_mask, o1);
+                float amax = _mm512_reduce_max_ps(_mm512_max_ps(a0, a1));
+                float d = amax * (1.0f / 127.0f);
+                float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                ds[kb] = d;
+                __m512 vinv = _mm512_set1_ps(inv_d);
+                __m512i q0 = _mm512_add_epi32(_mm512_cvtps_epi32(_mm512_mul_ps(o0, vinv)), v128);
+                __m512i q1 = _mm512_add_epi32(_mm512_cvtps_epi32(_mm512_mul_ps(o1, vinv)), v128);
+                q0 = _mm512_min_epi32(_mm512_max_epi32(q0, v1), v255);
+                q1 = _mm512_min_epi32(_mm512_max_epi32(q1, v1), v255);
+                _mm_storeu_si128((__m128i *)(du + i),      _mm512_cvtusepi32_epi8(q0));
+                _mm_storeu_si128((__m128i *)(du + i + 16), _mm512_cvtusepi32_epi8(q1));
+            }
         }
     }
 }
@@ -1513,7 +1572,7 @@ static void exec_absorb(df_bm_state_t *S, int tid) {
             qk_norm_rope_to_bf16(k_src, S->layers[l].k_norm, S->sc_rope_cos + m * 64, S->sc_rope_sin + m * 64, k_dst);
             f32_to_bf16_128(v_src, v_dst);
         }
-        bm_barrier(S, tid);
+        if (off + 8 < n_tok_all) bm_barrier(S, tid);
     }
 
     if (tid == 0) {
@@ -1530,17 +1589,15 @@ static void exec_draft_b8_q8(df_bm_state_t *S, int tid) {
     const int nthreads = S->n_threads;
     const int pos0     = S->job_fwd_pos0;
 
-    for (int b = tid; b < 8; b += nthreads) {
-        bm_memcpy(S->sc_h + (size_t)b * 2048, S->job_emb_b8 + (size_t)b * 2048, 2048 * sizeof(float));
-    }
-    compute_rope_sincos_par(S, tid, nthreads, pos0, 8);
-    bm_barrier(S, tid);
-
+    // No sc_h copy or initial barrier needed: l==0 reads job_emb_b8 directly,
+    // and compute_rope_sincos_par runs after l==0 rmsnorm barrier (safe vs exec_absorb!).
     for (int l = 0; l < DF_CPU_N_LAYERS; ++l) {
         const df_layer_t *L = &S->layers[l];
+        const float *h_in = (l == 0) ? S->job_emb_b8 : S->sc_h;
 
-        rmsnorm_quant_par(tid, nthreads, S->sc_h, L->input_norm, S->sc_x, S->sc_a_u8, S->sc_a_scale, 8, 2048);
+        rmsnorm_quant_par(tid, nthreads, h_in, L->input_norm, S->sc_x, S->sc_a_u8, S->sc_a_scale, 8, 2048);
         bm_barrier(S, tid);
+        if (l == 0) compute_rope_sincos_par(S, tid, nthreads, pos0, 8);
 
         gemm_q8_vnni_m8((const uint32_t *)S->sc_a_u8, S->sc_a_scale, &L->attn_conv_proj, tid, S->sc_dyn, 512);
         bm_barrier(S, tid);
@@ -1575,7 +1632,7 @@ static void exec_draft_b8_q8(df_bm_state_t *S, int tid) {
         bm_barrier(S, tid);
 
         gemm_q8_vnni_m8_fused_conv1_res((const uint32_t *)S->sc_a_u8, S->sc_a_scale,
-                                        &L->o_proj, S->sc_dyn, L->attn_conv_base, S->sc_h, tid, S->sc_h2);
+                                        &L->o_proj, S->sc_dyn, L->attn_conv_base, h_in, tid, S->sc_h2);
         bm_barrier(S, tid);
 
         rmsnorm_quant_par(tid, nthreads, S->sc_h2, L->post_norm, S->sc_x, S->sc_a_u8, S->sc_a_scale, 8, 2048);
@@ -1838,6 +1895,19 @@ int df_bm_select_tokens(const float *hp_7x256,
     if (!S || !S->initialized || !S->pred_cb || !S->succ_cb ||
         !hp_7x256 || !top16_ids_7x16 || !top16_logits_7x16 || !draft_out_7) {
         return -1;
+    }
+
+    alignas(64) int32_t ids_wb[DF_CPU_DRAFT_TOKS * DF_CPU_SEL_TOPK];
+    alignas(64) float   log_wb[DF_CPU_DRAFT_TOKS * DF_CPU_SEL_TOPK];
+    if ((((uintptr_t)top16_ids_7x16 | (uintptr_t)top16_logits_7x16) & 63ULL) == 0) {
+        for (int i = 0; i < DF_CPU_DRAFT_TOKS; ++i) {
+            __m512i vi = _mm512_stream_load_si512((void *)(uintptr_t)(top16_ids_7x16 + i * 16));
+            __m512i vl = _mm512_stream_load_si512((void *)(uintptr_t)(top16_logits_7x16 + i * 16));
+            _mm512_store_si512((void *)(ids_wb + i * 16), vi);
+            _mm512_store_si512((void *)(log_wb + i * 16), vl);
+        }
+        top16_ids_7x16    = ids_wb;
+        top16_logits_7x16 = log_wb;
     }
 
     int32_t pred_id = anchor_tok;

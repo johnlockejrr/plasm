@@ -12,7 +12,7 @@ Plasm executes directly on AMD RDNA4 GPUs (Radeon AI PRO R9700 / RX 9070 XT) and
 
 | Engine | Mode | Quantization | Speculation | Measured Decode |
 | :--- | :--- | :--- | :--- | ---: |
-| `BOOTX64_QWEN4_EXL3_INT8.EFI` | **Bare-Metal UEFI (Zero OS)** — 64C Zen 5 SMP L3 VNNI + INT8 WMMA + Async GDN + Verify IB (**`13.47–13.97 ms/step`** · `16.65 GiB` VRAM · `389.94` RPW / `426.30` thread-safe LRU!) | EXL3-INT8 4.01 bpw | DFlash2 (`B=8`) | **477.09 tok/s** |
+| `BOOTX64_QWEN4_EXL3_INT8.EFI` | **Bare-Metal UEFI (Zero OS)** — 64C Zen 5 SMP L3 VNNI + INT8 WMMA + Async GDN + Verify & H=4 Draft IB (**`12.98–13.49 ms/step`** · `16.65 GiB` VRAM · **`431.46`** RPW / **`464.22`** thread-safe LRU!) | EXL3-INT8 4.01 bpw | DFlash2 (`B=8`) | **494.12 tok/s** |
 | `qwen4_exl3_int8_kfd_cpu` / `qwen4_exl3_int8_kfd` | Linux `/dev/kfd` (Hardware INT8 WMMA + 2-bit Head, `12.87 ms` ver) | EXL3-INT8 4.01 bpw | DFlash2 (`--draft cpu` / `gpu`) | **462.42 / 430.10 tok/s** |
 | `BOOTX64_QWEN4_DFLASH2.EFI` | **Bare-Metal UEFI (Zero OS)** — 64C Zen 5 SMP L3 VNNI + Async GDN + Verify IB (`14.61–14.95 ms/step` · `387.01` RPW) | GGUF UD-Q4_K_M | DFlash2 (`B=8`) | **445.90 tok/s** |
 | `qwen4_dflash2_kfd_cpu` | Linux `/dev/kfd` + AVX-512 CPU Drafter (`15.10 ms/step`) | GGUF UD-Q4_K_M | DFlash2 (`B=8`) | **441.98 tok/s** |
@@ -29,7 +29,7 @@ Plasm executes directly on AMD RDNA4 GPUs (Radeon AI PRO R9700 / RX 9070 XT) and
 | :--- | :--- | ---: | :--- | ---: | :--- |
 | **Target Trunk** | **GGUF `UD-Q4_K_M` → `Q4_0`** | `21.7 GiB` | Full greedy parity | `13.1 ms` B=8 ver · **445.90 tok/s** | Load-time `Q8_0→Q4_0` dense/LM repack; `Q8_0` HC & `Q5_K` MTP preserved |
 | **Target Trunk** | **EXL3 `4.36bpw-v3` (QTIP)** | `18.5 GiB` | `0.0206 KL` / `95.91%` top-1 | `17.6 ms` B=8 ver · **335.95 tok/s** | `K=4/5` MoE, `K=8` dense/LM, `Q8_0` HC, `-3.2 GiB` VRAM |
-| **Target Trunk** | **EXL3-INT8 `4.01bpw` (`mul24`)** | `16.65 GiB` | `0.0255 KL` / `95.85%` top-1 | `12.5 ms` B=8 ver · **477.09 tok/s** | Hardware INT8 WMMA (`v_wmma_i32_16x16x16_iu8`), `K=4` MoE/dense, `K=6` QSA/LM, `-5.05 GiB` VRAM |
+| **Target Trunk** | **EXL3-INT8 `4.01bpw` (`mul24`)** | `16.65 GiB` | `0.0255 KL` / `95.85%` top-1 | `12.3 ms` B=8 ver · **494.12 tok/s** | Hardware INT8 WMMA (`v_wmma_i32_16x16x16_iu8`), `K=4` MoE/dense, `K=6` QSA/LM, `-5.05 GiB` VRAM |
 | **LM Head** | **Lloyd-Max 2-bit `head_screen`** | `135.1 MB` | `100.0%` exact top-256 | `0.47 ms` verify (`1.42×`) | Screens 248K vocab in 2-bit, scores top-256 in exact `Q4_0` / `EXL3 K=8` |
 | **DFlash2 Drafter** | **`Q8_0` (`g32`)** | `272 MiB` | `0.99998` wt / `0.9983` e2e cos | `0.56 ms` CPU / `1.80 ms` BM-GPU | Fits 100% in 9995WX 384 MiB L3; 2-bit draft head + BAR2 auto-kick (`15.1–15.4 ms/step`) |
 | **DFlash2 Drafter** | **`FP4 (g16, FP16)` → FP8 WMMA** | `160 MiB` | `0.99561` wt cos | `1.33 ms` (`L=64`) / `1.55 ms` (`L=2048`) | `3.54×` faster than SIMT at `L=2048`; `-112 MiB` VRAM, ~10% lower `AL` |

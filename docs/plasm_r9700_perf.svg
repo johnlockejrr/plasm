@@ -79,11 +79,11 @@
   </g>
 
   <!-- 10 Rows, y starts 112, step 53px, bar height 32px -->
-  <!-- Row 1: Bare-Metal UEFI EXL3-INT8 64C Zen 5 SMP (477.09 tok/s -> 715.6 px) -->
+  <!-- Row 1: Bare-Metal UEFI EXL3-INT8 64C Zen 5 SMP (494.12 tok/s -> 741.2 px) -->
   <text x="346" y="126" fill="#f472b6" font-size="12.5" font-weight="700" text-anchor="end">Bare-Metal UEFI · EXL3-INT8 (64C SMP)</text>
   <text x="346" y="141" fill="#94a3b8" font-size="10" text-anchor="end">EXL3-INT8 4.01bpw WMMA / Q8_0 DF2 · 16.65 GiB · Zero OS</text>
-  <rect x="360" y="112" width="716" height="32" rx="5" fill="url(#barBmDf)"/>
-  <text x="1084" y="133" fill="#f472b6" font-size="13.5" font-weight="700">477.09 tok/s</text>
+  <rect x="360" y="112" width="741" height="32" rx="5" fill="url(#barBmDf)"/>
+  <text x="1093" y="133" fill="#ffffff" font-size="13.5" font-weight="700" text-anchor="end">494.12 tok/s</text>
 
   <!-- Row 2: Linux /dev/kfd EXL3-INT8 CPU Draft (462.42 tok/s -> 693.6 px) -->
   <text x="346" y="179" fill="#f8fafc" font-size="12.5" font-weight="700" text-anchor="end">Linux /dev/kfd · EXL3-INT8 (CPU Draft)</text>
@@ -160,8 +160,8 @@
   <!-- Trunk Row 1 -->
   <text x="68" y="688" fill="#f472b6" font-size="11" font-weight="700">EXL3-INT8 4.01bpw</text>
   <text x="200" y="688" fill="#e2e8f0" font-size="11">16.65 GiB</text>
-  <text x="272" y="688" fill="#f472b6" font-size="11" font-weight="700">12.5 ms</text>
-  <text x="345" y="688" fill="#f472b6" font-size="11" font-weight="700">477.09</text>
+  <text x="272" y="688" fill="#f472b6" font-size="11" font-weight="700">12.3 ms</text>
+  <text x="345" y="688" fill="#f472b6" font-size="11" font-weight="700">494.12</text>
   <text x="430" y="688" fill="#cbd5e1" font-size="10">Zero-OS #1 · WMMA · -5G</text>
 
   <!-- Trunk Row 2 -->
@@ -182,7 +182,7 @@
   <text x="68" y="770" fill="#94a3b8" font-size="10.5">• <tspan fill="#e2e8f0" font-weight="600">EXL3-INT8 (mul24):</tspan> K=4 MoE/dense, K=6 QSA/LM → direct INT8 WMMA</text>
   <text x="68" y="790" fill="#94a3b8" font-size="10.5">• <tspan fill="#e2e8f0" font-weight="600">UD-Q4_K_M repacking:</tspan> Q8_0 dense/LM → Q4_0 at load; HC kept Q8_0</text>
   <text x="68" y="810" fill="#94a3b8" font-size="10.5">• <tspan fill="#e2e8f0" font-weight="600">2-Bit head_screen:</tspan> 135.1 MB Lloyd-Max shadow (100% exact top-256).</text>
-  <text x="68" y="830" fill="#94a3b8" font-size="10.5">• <tspan fill="#e2e8f0" font-weight="600">Zero-OS UEFI:</tspan> 64C Zen 5 SMP L3 VNNI + async GDN replay (13.97ms/st).</text>
+  <text x="68" y="830" fill="#94a3b8" font-size="10.5">• <tspan fill="#e2e8f0" font-weight="600">Zero-OS UEFI:</tspan> 64C Zen 5 SMP L3 VNNI + async GDN replay (13.49ms/st).</text>
 
   <!-- Right Sub-Panel: DFlash2 Drafter Quants -->
   <rect x="598" y="618" width="530" height="232" rx="8" fill="#0f172a" stroke="#1e293b"/>

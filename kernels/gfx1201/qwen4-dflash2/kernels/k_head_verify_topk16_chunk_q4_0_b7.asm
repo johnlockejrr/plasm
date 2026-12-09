@@ -1,62 +1,69 @@
 ; ============================================================================
 ; qwen4-dflash2/kernels/k_head_verify_topk16_chunk_q4_0_b7.asm - RDNA4 (gfx1201)
-; Exact Q4_0 Top-H Chunk Verifier (All 128 Rows/Chunk -> Exact Top-16 Stage 2!)
+; Exact Q4_0 Top-H Chunk Verifier (4-Way Split: 32 Rows/WG -> 4x Occupancy!)
 ;
-; Fixes within-chunk collisions from 1-winner/chunk 2-bit screening:
-;   - Pairs with k_head_screen_2bit_b8 + k_head_pick_toph(H=16) +
-;     k_df_topk16_s2_r128(N=2048):
-;   - Grid: (B * H) WGs (e.g. 7 * 16 = 112 WGs across all 64 CUs!),
-;     block_x = 64 (2 Wave32s), 32 VGPRs, 1024 B LDS.
-;   - Evaluates ALL 128 exact Q4_0 rows of each selected chunk (zero barriers
-;     in the 128-row loop, token Q8_1 cached once in v18..v27), then writes
-;     all 128 (val, row_id) pairs coalesced to out_val / out_idx (56 KiB total,
-;     L2-resident for k_df_topk16_s2_r128!).
+; Splits each 128-row chunk across 4 WGs (32 rows/WG) so H=8 launches
+; 7 * 8 * 4 = 224 WGs (3.5 WGs/CU) instead of 56 WGs (<1 WG/CU), cutting
+; serial loop iterations 4x (32 vs 128) and LDS 4x (256 B vs 1024 B) while
+; preserving the exact out_val/out_idx[B * H * 128] layout!
 ;
-; Kernarg (56B) - identical layout to k_head_verify_q4_0_b8.asm:
+; Kernarg (56B) - identical ABI:
 ;   +0x00: u64 out_val       (f32[B * H * 128], stride H*128*4 B/tok)
 ;   +0x08: u64 out_idx       (u32[B * H * 128], stride H*128*4 B/tok)
 ;   +0x10: u64 W_q4_0        (M * 1152 bytes, K=2048)
 ;   +0x18: u64 x_q8_1_base   (B tokens, stride x_stride = 2560B)
 ;   +0x20: u64 hot_chunks    (u32[B * H])
 ;   +0x28: u32 M             (248320)
-;   +0x2C: u32 H_log2        (4 for H=16, 5 for H=32)
+;   +0x2C: u32 H_log2        (4 for H=16, 3 for H=8, 2 for H=4)
 ;   +0x30: u32 x_stride      (2560)
 ;   +0x34: u32 reserved
 ;
-; Launch: block_x = 64, grid_x = (B * H) * 64, lds_bytes = 1024
+; Launch: block_x = 64, grid_x = (B * H * 4) * 64, lds_bytes = 256
 ; ============================================================================
 bits 64
 %include "../../../../toolchain/rdna4_gfx12.inc"
 
-RDNA4_KERNEL_DESC 256, 56, 1024, 32, 0, 0x80
+RDNA4_KERNEL_DESC 256, 56, 256, 32, 0, 0x80
 times (256 - 64) db 0
 
-    R4_S_MOV_B32         2, S_TTMP9                 ; s2 = tgid (0 .. B*H - 1)
+    R4_S_MOV_B32         2, S_TTMP9                 ; s2 = tgid (0 .. B*H*4 - 1)
     R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=out_val, s[6:7]=out_idx, s[8:9]=W, s[10:11]=x0
     R4_S_LOAD_B128       12, 0, 32                  ; s[12:13]=hot_chunks, s14=M, s15=H_log2
     R4_S_LOAD_B32        16, 0, 48                  ; s16=x_stride
     R4_S_WAIT_KMCNT      0
 
-    ; t = tgid >> H_log2
-    R4_S_LSHR_B32        17, 2, 15                  ; s17 = t
+    ; chunk_idx = tgid >> 2, sub = tgid & 3 (0..3 -> 32-row sub-chunk)
+    R4_S_LSHR_B32        28, 2, R_IMM(2)            ; s28 = chunk_idx (0 .. B*H - 1)
+    R4_S_AND_B32         29, 2, R_IMM(3)            ; s29 = sub (0..3)
+
+    ; t = chunk_idx >> H_log2
+    R4_S_LSHR_B32        17, 28, 15                 ; s17 = t
     R4_S_MUL_I32         18, 17, 16                 ; t * x_stride
     R4_S_ADD_CO_U32      10, 10, 18
     R4_S_ADD_CO_CI_U32   11, 11, R_IMM(0)           ; s[10:11] = x_q8_1[t]
 
-    ; Load chunk_id = hot_chunks[tgid]
-    R4_S_LSHL_B32        19, 2, R_IMM(2)            ; tgid * 4
+    ; Load chunk_id = hot_chunks[chunk_idx]
+    R4_S_LSHL_B32        19, 28, R_IMM(2)           ; chunk_idx * 4
     R4_S_ADD_CO_U32      12, 12, 19
     R4_S_ADD_CO_CI_U32   13, 13, R_IMM(0)
     R4_S_LOAD_B32        20, 12, 0                  ; s20 = chunk_id
     R4_S_WAIT_KMCNT      0
 
-    ; row_base = chunk_id * 128, n_rows = min(M - row_base, 128)
-    R4_S_LSHL_B32        21, 20, R_IMM(7)           ; s21 = row_base
+    ; row_base = chunk_id * 128 + sub * 32, n_rows = clamp(M - row_base, 0, 32)
+    R4_S_LSHL_B32        21, 20, R_IMM(7)           ; chunk_id * 128
+    R4_S_LSHL_B32        29, 29, R_IMM(5)           ; sub * 32
+    R4_S_ADD_CO_U32      21, 21, 29                 ; s21 = row_base
+    R4_S_CMP_GE_U32      21, 14                     ; row_base >= M?
+    R4_S_CBRANCH_SCC1    .zero_rows
     R4_S_SUB_CO_U32      22, 14, 21
-    R4_S_MOV_B32_LIT     23, 128
+    R4_S_MOV_B32         23, R_IMM(32)
     R4_S_CMP_LT_U32      22, 23
     R4_S_CBRANCH_SCC1    .nr_ok
     R4_S_MOV_B32         22, 23
+    R4_S_BRANCH          .nr_ok
+.zero_rows:
+    R4_S_MOV_B32         22, R_IMM(0)
+    R4_S_BRANCH          .done_rows
 .nr_ok:
 
     ; Advance W_q4_0 pointer to row_base * 1152
@@ -69,7 +76,7 @@ times (256 - 64) db 0
     R4_V_MUL_LO_U32      1,  R_VSRC(0), R_IMM(18)   ; v1 = tid * 18
     R4_V_MUL_LO_U32      16, R_VSRC(0), R_IMM(40)   ; v16 = tid * 40
     R4_V_LSHRREV_B32_E32 2,  R_IMM(5), 0            ; v2 = wave (0 or 1)
-    R4_V_LSHLREV_B32_E32 2,  R_IMM(9), 2            ; v2 = wave * 512
+    R4_V_LSHLREV_B32_E32 2,  R_IMM(7), 2            ; v2 = wave * 128 (32 f32s per wave!)
     R4_V_MOV_B32_LIT     17, 0xC1000000             ; v17 = -8.0f
 
     ; Load token t's Q8_1 block ONCE into v18..v27!
@@ -127,7 +134,7 @@ times (256 - 64) db 0
     R4_GLOBAL_LOAD_B128  4, 1, 8, 2
 .no_pf:
 
-    ; Wave32 reduction -> lane 0 of each wave stores to lds[wave*512 + r*4]
+    ; Wave32 reduction -> lane 0 of each wave stores to lds[wave*128 + r*4]
     R4_WAVE32_SUM_F32    12, 13
     R4_S_AND_SAVEEXEC_B32 29, R_IMM(1)
     R4_V_ADD_NC_U32_E32  14, 30, 2
@@ -141,39 +148,34 @@ times (256 - 64) db 0
     R4_S_BRANCH          .row_lp
 
 .done_rows:
-    ; Single barrier, sum Wave0 + Wave1 for all 128 rows, coalesced global store!
+    ; Single barrier, Wave0 (tid < 32) sums Wave0 + Wave1 for all 32 rows, coalesced global store!
     R4_S_WAIT_DSCNT      0
     R4_S_BARRIER
 
+    R4_V_CMP_GT_U32_E32  R_IMM(32), 0               ; tid < 32?
+    R4_S_AND_SAVEEXEC_B32 29, S_VCC_LO
+    R4_S_CBRANCH_EXECZ   .exit
+
     R4_V_LSHLREV_B32_E32 3, R_IMM(2), 0             ; tid * 4
     R4_V_MOV_B32_LIT     20, 0xF1000000             ; -2^99
-    R4_V_ADD_NC_U32_E32  21, R_IMM(64), 0           ; r1 = tid + 64
-    R4_V_ADD_NC_U32_E32  22, 21, 0                  ; idx0 = row_base + tid (s21 + v0)
-    R4_V_ADD_NC_U32_E32  23, 21, 21                 ; idx1 = row_base + tid + 64 (s21 + v21)
+    R4_V_ADD_NC_U32_E32  22, 21, 0                  ; idx = row_base + tid (s21 + v0)
 
-    R4_DS_LOAD_B32       4, 3, 0                    ; wave0[r0]
-    R4_DS_LOAD_B32       5, 3, 512                  ; wave1[r0]
-    R4_DS_LOAD_B32       6, 3, 256                  ; wave0[r1]
-    R4_DS_LOAD_B32       7, 3, 768                  ; wave1[r1]
+    R4_DS_LOAD_B32       4, 3, 0                    ; wave0[tid]
+    R4_DS_LOAD_B32       5, 3, 128                  ; wave1[tid]
     R4_S_WAIT_DSCNT      0
 
-    R4_V_ADD_F32_E32     4, R_VSRC(4), 5            ; val0
-    R4_V_ADD_F32_E32     6, R_VSRC(6), 7            ; val1
-
+    R4_V_ADD_F32_E32     4, R_VSRC(4), 5            ; val = wave0 + wave1
     R4_V_CMP_GT_U32_E32  22, 0                      ; n_rows > tid
     R4_V_CNDMASK_B32_E32 4, R_VSRC(20), 4
-    R4_V_CMP_GT_U32_E32  22, 21                     ; n_rows > tid + 64
-    R4_V_CNDMASK_B32_E32 6, R_VSRC(20), 6
 
-    ; Advance out_val, out_idx by tgid * 128 * 4 = tgid * 512
-    R4_S_LSHL_B32        28, 2, R_IMM(9)
+    ; Advance out_val, out_idx by tgid * 32 * 4 = tgid * 128
+    R4_S_LSHL_B32        28, 2, R_IMM(7)
     R4_S_ADD_CO_U32      4, 4, 28
     R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
     R4_S_ADD_CO_U32      6, 6, 28
     R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
 
     R4_GLOBAL_STORE_B32  3, 4,  4, 0
-    R4_GLOBAL_STORE_B32  3, 6,  4, 256
     R4_GLOBAL_STORE_B32  3, 22, 6, 0
-    R4_GLOBAL_STORE_B32  3, 23, 6, 256
+.exit:
     R4_S_ENDPGM
