@@ -178,9 +178,9 @@ runtime_init_cpu_and_paging:
     mov [rt_idtr+2],rax
     lidt [rt_idtr]
 
-    ; 3. Enable SSE + AVX
+    ; 3. Enable SSE + AVX + AVX-512 (XCR0 = 0xE7 if AVX-512F present, else 0x07)
     mov rax,cr0
-    and rax,~(1 << 2)               ; clear EM
+    and rax,~((1 << 2) | (1 << 3))  ; clear EM & TS
     or rax,(1 << 1)                 ; set MP
     mov cr0,rax
 
@@ -188,16 +188,30 @@ runtime_init_cpu_and_paging:
     or rax,(1 << 9) | (1 << 10)     ; OSFXSR | OSXMMEXCPT
     ; Check CPUID.1:ECX.XSAVE (bit 26) before setting OSXSAVE
     push rax
+    push rbx
     mov eax,1
     cpuid
     test ecx,(1 << 26)
+    pop rbx
     pop rax
     jz .no_xsave
     or rax,(1 << 18)                ; OSXSAVE
     mov cr4,rax
+    ; Check CPUID.7.0:EBX.AVX512F (bit 16) -> XCR0 = 0xE7 else 0x07
+    push rbx
+    mov eax,7
+    xor ecx,ecx
+    cpuid
+    mov r9d,0x07                    ; x87 | SSE | AVX
+    test ebx,(1 << 16)
+    pop rbx
+    jz .set_xcr0
+    mov r9d,0xE7                    ; x87 | SSE | AVX | opmask | ZMM_Hi256 | Hi16_ZMM
+.set_xcr0:
     xor ecx,ecx
     xgetbv
-    or eax,0x07                     ; x87 | SSE | AVX
+    or eax,r9d
+    xor edx,edx
     xsetbv
     jmp .pat_init
 .no_xsave:

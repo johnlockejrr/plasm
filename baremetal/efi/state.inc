@@ -162,6 +162,24 @@ amd_m2_fence_seq:   resq 1
 amd_m2_pkt_buf:     resd 64
 
 %ifdef QWEN4_DFLASH2
+; 64-core Zen 5 SMP BSS (baremetal/efi/smp.inc)
+smp_bss_reserve
+
+; 64-core Zen 5 L3 AVX-512 VNNI DFlash2 CPU Drafter State
+alignb 64
+df_cpu_arena_pa:    resq 1          ; 384 MiB WB RAM arena (UEFI AllocatePages)
+df_cpu_enabled:     resd 1          ; 1 if 64-core CPU drafter active, 0 = GPU fallback
+                    resd 1
+df_cpu_ops:         resb 40         ; df_bm_ops_t {dispatch, barrier, arena, size, n_threads, pad}
+alignb 64
+df_cpu_taps_wb:     resb (8 * 10240 * 4)    ; 320 KiB WB buffer for vmovntdqa taps read
+alignb 64
+df_cpu_emb_b8:      resb (8 * 2048 * 4)     ; 64 KiB WB buffer for [anchor_emb, mask x 7]
+alignb 64
+df_cpu_xq8_wb:      resb (7 * 2560)         ; 17,920 B WB buffer for Q8_1 hidden states
+alignb 64
+df_cpu_hp_wb:       resb (7 * 256 * 4)      ; 7,168 B WB buffer for hp_out_7x256
+
 ; Bare-Metal Qwen4-35B-A3B + DFlash2 (B=8) Engine State (amd_qwen4_dflash2.inc)
 alignb 64
 q4_bio_cnt:         resq 1

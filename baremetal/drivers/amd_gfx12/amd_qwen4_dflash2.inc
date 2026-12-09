@@ -569,6 +569,17 @@ amd_qwen4_load_shards_uefi:
     je .done
     say k_q4_shards_ok
 
+    ; Allocate 384 MiB WB RAM arena for 64-core Zen 5 L3 AVX-512 VNNI CPU DFlash2 Drafter
+    mov qword [df_cpu_arena_pa],0
+    xor edi,edi                         ; AllocateAnyPages
+    mov esi,2                           ; EfiLoaderData
+    mov rdx,(384 * 256)                 ; 384 MiB in 4 KiB pages
+    lea rcx,[df_cpu_arena_pa]
+    boot_call 40                        ; AllocatePages
+    test rax,rax
+    jns .done
+    mov qword [df_cpu_arena_pa],0
+
 .done:
     pop r15
     pop r14
@@ -4480,7 +4491,29 @@ q4_gdn_sparse_replay:
     cmp r14d,Q4_N_LAYER
     jb .rep_lyr
 
+    ; When 64-core CPU drafter is active, kick GPU GDN replay ASYNCHRONOUSLY
+    ; (CS_PARTIAL_FLUSH + ACQUIRE_MEM + doorbell ring, NO CPU wait!) so the
+    ; ~0.28 ms GPU replay runs 100% in parallel with the 64-core CPU drafter!
+    cmp dword [df_cpu_enabled],0
+    je .rep_sync_wait
+    lea rdi,[amd_m2_pkt_buf]
+    mov dword [rdi+0*4], 0xC0004600
+    mov dword [rdi+1*4], 0x80000407     ; CS_PARTIAL_FLUSH | OFFLOAD_ENABLE
+    mov dword [rdi+2*4], 0xC0065800
+    mov dword [rdi+3*4], 0
+    mov dword [rdi+4*4], 0xFFFFFFFF
+    mov dword [rdi+5*4], 0x00FFFFFF
+    mov dword [rdi+6*4], 0
+    mov dword [rdi+7*4], 0
+    mov dword [rdi+8*4], 10
+    mov dword [rdi+9*4], 0x000101C0     ; SEQ_FORWARD|GLV_INV|GLK_INV|LOWER_WB
+    mov rsi,rdi
+    mov ecx,10
+    call amd_m2_submit
+    jmp .rep_done
+.rep_sync_wait:
     call q4_flush_ring
+.rep_done:
     add rsp,32
     pop r15
     pop r14
@@ -5395,6 +5428,146 @@ df_draft_b8_body:
     ret
 
 ; ----------------------------------------------------------------------------
+; df_gpu_lmhead_only() - Run ONLY the 4-dispatch GPU H=16 2-bit LM Head Screen
+; on DF_ST_X_Q8[1..7] (populated by 64-core CPU drafter) + wait for fence!
+; Also drains any async q4_gdn_sparse_replay ahead of it in the PM4 ring.
+; ----------------------------------------------------------------------------
+df_gpu_lmhead_only:
+    push rbx
+    mov rbx,[df_state_va]
+
+    ; Stage 1: k_head_screen_2bit_b8 (1940 WGs x 128 threads, 135.1 MB)
+    call q4_ka_alloc
+    lea rdx,[rbx+DF_ST_TOPK_PVAL]
+    mov [r9+0x00],rdx
+    lea rdx,[rbx+DF_ST_TOPK_PIDX]
+    mov [r9+0x08],rdx
+    mov rdx,[q4_w2bit_va]
+    mov [r9+0x10],rdx
+    lea rdx,[rbx+DF_ST_X_Q8]
+    mov [r9+0x18],rdx
+    mov dword [r9+0x20],Q4_N_VOCAB
+    mov dword [r9+0x24],1940
+    mov dword [r9+0x28],2560
+    mov dword [r9+0x2C],0
+    Q4_ENQ Q4_KID_HEAD_SCREEN_2BIT, 1940, 128, 0
+
+    ; Stage 2: k_head_pick_toph (7 WGs x 64 threads, H=16 top chunks = 2048 rows/tok)
+    call q4_ka_alloc
+    lea rdx,[rbx+DF_ST_TOPK_PVAL + (1940 * 4)]
+    mov [r9+0x00],rdx
+    lea rdx,[rbx+DF_ST_TOPK_PIDX + (1940 * 4)]
+    mov [r9+0x08],rdx
+    mov rdx,[q4_state_va]
+    add rdx,Q4_ACT_HOT_ROWS
+    mov [r9+0x10],rdx
+    add rdx,1024
+    mov [r9+0x18],rdx
+    mov dword [r9+0x20],1940
+    mov dword [r9+0x24],16
+    Q4_ENQ Q4_KID_HEAD_PICK_TOPH, 7, 64, 1
+
+    ; Stage 3: k_head_verify_topk16_chunk_q4_0_b7 (7*16 = 112 WGs x 64 threads)
+    call q4_ka_alloc
+    lea rdx,[rbx+DF_ST_TOPK_PVAL]
+    mov [r9+0x00],rdx
+    lea rdx,[rbx+DF_ST_TOPK_PIDX]
+    mov [r9+0x08],rdx
+    mov rdx,[q4_output_w]
+    mov [r9+0x10],rdx
+    lea rdx,[rbx+DF_ST_X_Q8+2560]
+    mov [r9+0x18],rdx
+    mov rdx,[q4_state_va]
+    add rdx,Q4_ACT_HOT_ROWS
+    mov [r9+0x20],rdx
+    mov dword [r9+0x28],Q4_N_VOCAB
+    mov dword [r9+0x2C],4
+    mov dword [r9+0x30],2560
+    mov dword [r9+0x34],0
+    Q4_ENQ DF_KID_HEAD_VERIFY_CHUNK, (7 * 16), 64, 1
+
+    ; Stage 4: k_df_topk16_s2_r128 (7 WGs x 256 threads, N=2048 -> Top-16)
+    call q4_ka_alloc
+    mov rdx,[q4_arena_va]
+    add rdx,DF_SLOT_HOST_TOPK_VAL
+    mov [r9+0x00],rdx
+    mov rdx,[q4_arena_va]
+    add rdx,DF_SLOT_HOST_TOPK_IDX
+    mov [r9+0x08],rdx
+    lea rdx,[rbx+DF_ST_TOPK_PVAL]
+    mov [r9+0x10],rdx
+    lea rdx,[rbx+DF_ST_TOPK_PIDX]
+    mov [r9+0x18],rdx
+    mov dword [r9+0x20],2048
+    mov dword [r9+0x24],0
+    Q4_ENQ DF_KID_TOPK16_S2_R128, 7, 256, 1
+
+    call q4_flush_ring
+    pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; df_cpu_init_engine() - Initialize 64-core Zen 5 L3 AVX-512 VNNI CPU Drafter
+; ----------------------------------------------------------------------------
+df_cpu_init_engine:
+    push rbx
+    mov dword [df_cpu_enabled],0
+    cmp dword [smp_online_cnt],8
+    jb .skip
+    cmp qword [df_cpu_arena_pa],0
+    je .skip
+    cmp qword [df_w_pa],0
+    je .skip
+    cmp qword [df_cb_pa],0
+    je .skip
+
+    ; Populate df_bm_ops_t
+    lea rbx,[df_cpu_ops]
+    lea rax,[smp_dispatch]
+    mov [rbx+0],rax
+    lea rax,[smp_barrier_id]
+    mov [rbx+8],rax
+    mov rax,[df_cpu_arena_pa]
+    mov [rbx+16],rax
+    mov qword [rbx+24],(384 * 1024 * 1024)
+    mov eax,[smp_online_cnt]
+    mov [rbx+32],eax
+    mov dword [rbx+36],0
+
+    ; df_bm_init(q8_raw, q8_size, cb_raw, cb_size, &df_cpu_ops)
+    mov rdi,[df_w_pa]
+    mov rsi,[df_w_size]
+    mov rdx,[df_cb_pa]
+    mov rcx,[df_cb_size]
+    mov r8,rbx
+    call df_cpu_bm_blob + 0x00
+    test eax,eax
+    jnz .skip
+
+    mov dword [df_cpu_enabled],1
+
+    ; Pre-populate df_cpu_emb_b8[1..7] with constant df_mask_emb (rows 1..7)
+    mov ecx,1
+    lea r8,[df_cpu_emb_b8]
+.cp_m:
+    mov rax,rcx
+    shl rax,13                          ; * 8192 B
+    lea rdi,[r8+rax]
+    lea rsi,[df_mask_emb]
+    push rcx
+    mov ecx,(8192 / 8)
+    rep movsq
+    pop rcx
+    inc ecx
+    cmp ecx,8
+    jb .cp_m
+
+    say k_df_cpu_active
+.skip:
+    pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
 ; q4_bake_df_ibs() - Pre-bake all 5 DFlash2 Draft B=8 Indirect Buffers
 ; (modes 0..4: L<=64, 128, 256, 1024, >1024) + record 15 patch ptrs per mode!
 ; ----------------------------------------------------------------------------
@@ -5640,6 +5813,11 @@ q4_run_prompt:
     mov qword [df_ticks_absorb],0
     mov qword [df_ticks_verify],0
 
+    cmp dword [df_cpu_enabled],0
+    je .no_cpu_rst
+    call df_cpu_bm_blob + 0x08          ; df_bm_reset_kv()
+.no_cpu_rst:
+
     mov rdi,[gpu_bar0]
     add rdi,Q4_VRAM_STATE_OFF
     xor eax,eax
@@ -5681,6 +5859,23 @@ q4_run_prompt:
     inc esi                             ; n_toks = (pos & 7) + 1
     mov edi,r14d
     sub edi,eax                         ; pos0 = pos - (pos & 7)
+    cmp dword [df_cpu_enabled],0
+    je .pf_abs_gpu
+    ; 64-core CPU absorb: vmovntdqa copy taps from BAR0 WC -> WB, then df_bm_absorb
+    push rdi
+    push rsi
+    lea rdi,[df_cpu_taps_wb]
+    mov rsi,[df_state_cpu]
+    add rsi,DF_ST_TAPS_CTX
+    mov edx,[rsp]                       ; n_toks
+    imul edx,edx,10240
+    call df_cpu_bm_blob + 0x28          ; df_bm_copy_taps_wc
+    pop rdx                             ; n_toks
+    pop rsi                             ; pos0
+    lea rdi,[df_cpu_taps_wb]
+    call df_cpu_bm_blob + 0x10          ; df_bm_absorb(taps, pos0, n_toks)
+    jmp .pf_next
+.pf_abs_gpu:
     mov edx,1                           ; do_sync = 1 during prefill
     call df_absorb_n
 .pf_next:
@@ -5724,7 +5919,12 @@ q4_run_prompt:
     add [rsp+0],rcx
     mov [rsp+8],eax
 
-    ; Try 4-gram / 3-gram suffix match on q4_tok_hist[0 .. r14] (hist_len = r14 + 1)
+    ; When 64-core CPU drafter is active (~0.7 ms), skip n-gram prompt_lookup so
+    ; neural DFlash2 maximizes AL (1 fewer 13 ms verify step >> 0.7 ms draft!)
+    cmp dword [df_cpu_enabled],0
+    jne .df_neural_draft
+
+    ; Try 4-gram suffix match on q4_tok_hist[0 .. r14] (hist_len = r14 + 1)
     lea rdi,[q4_tok_hist]
     lea esi,[r14d+1]
     lea rdx,[df_blk_toks+4]
@@ -5740,11 +5940,28 @@ q4_run_prompt:
     mov esi,[rsp+36]
     test esi,esi
     jz .pl_no_abs
+    cmp dword [df_cpu_enabled],0
+    je .pl_abs_gpu
+    ; 64-core CPU absorb (overlapped with async GPU q4_gdn_sparse_replay!)
+    lea rdi,[df_cpu_taps_wb]
+    mov rdx,[df_state_cpu]
+    add rdx,DF_ST_TAPS_CTX
+    mov rsi,rdx
+    mov edx,[rsp+36]
+    imul edx,edx,10240
+    call df_cpu_bm_blob + 0x28          ; df_bm_copy_taps_wc
+    lea rdi,[df_cpu_taps_wb]
+    mov esi,[rsp+32]                    ; pos0
+    mov edx,[rsp+36]                    ; n_acc
+    call df_cpu_bm_blob + 0x10          ; df_bm_absorb
+    mov dword [rsp+36],0
+    jmp .pl_abs_tmr
+.pl_abs_gpu:
     mov edi,[rsp+32]
     mov edx,1                           ; do_sync = 1 (keep DFlash2 KV ring fresh)
     call df_absorb_n
     mov dword [rsp+36],0
-
+.pl_abs_tmr:
     mov eax,[rsp+8]
     call q4_pm_sample
     add [rsp+0],rcx
@@ -5754,6 +5971,69 @@ q4_run_prompt:
     jmp .draft_done
 
 .df_neural_draft:
+    cmp dword [df_cpu_enabled],0
+    je .df_gpu_draft
+
+    ; --- 64-core Zen 5 L3 AVX-512 VNNI CPU DFlash2 Drafter + Async GDN Overlap ---
+    mov [df_blk_toks+0],r15d
+    mov edi,r15d
+    lea rsi,[df_cpu_emb_b8]
+    call q4_embed_token                 ; Row 0 = anchor_tok (rows 1..7 pre-filled with mask!)
+
+    mov edx,[rsp+36]                    ; pending_abs_n (0..8)
+    test edx,edx
+    jz .cpu_no_taps
+    lea rdi,[df_cpu_taps_wb]
+    mov rsi,[df_state_cpu]
+    add rsi,DF_ST_TAPS_CTX
+    imul edx,edx,10240
+    call df_cpu_bm_blob + 0x28          ; df_bm_copy_taps_wc (~10 us)
+.cpu_no_taps:
+    ; Single-wakeup fused absorb + 5-layer B=8 forward + Q8_1 quant on 64 Zen 5 cores (~0.68 ms)!
+    ; (Meanwhile GPU executes async q4_gdn_sparse_replay ~0.28 ms in parallel for FREE!)
+    mov esi,[rsp+32]                    ; arg2: abs_pos0
+    mov edx,[rsp+36]                    ; arg3: n_acc
+    mov dword [rsp+36],0
+    lea rdi,[df_cpu_taps_wb]            ; arg1: taps_f32
+    lea rcx,[df_cpu_emb_b8]             ; arg4: emb_b8_f32
+    mov r8d,r14d                        ; arg5: fwd_pos0 = ring_end
+    lea r9,[df_cpu_xq8_wb]              ; arg6: x_q8_7x2560
+    sub rsp,16                          ; keep 16B alignment; [rsp+0] = arg7
+    lea rax,[df_cpu_hp_wb]
+    mov [rsp+0],rax
+    call df_cpu_bm_blob + 0x30          ; df_bm_absorb_and_forward_b8_q8
+    add rsp,16
+
+    ; Upload 17,920 B Q8_1 hidden states -> BAR0 WC DF_ST_X_Q8 + 2560 (< 1 us)
+    mov rdi,[df_state_cpu]
+    add rdi,(DF_ST_X_Q8 + 2560)
+    lea rsi,[df_cpu_xq8_wb]
+    mov ecx,(7 * 2560 / 8)
+    rep movsq
+    sfence
+    call amd_hdp_flush
+
+    ; 4-dispatch GPU H=16 2-bit LM Head Screen (~0.18 ms) + fence wait
+    call df_gpu_lmhead_only
+
+    ; Exact CandidateSelector on CPU (< 15 us)
+    lea rdi,[df_cpu_hp_wb]
+    mov rsi,[q4_arena_cpu]
+    add rsi,DF_SLOT_HOST_TOPK_IDX
+    mov rdx,[q4_arena_cpu]
+    add rdx,DF_SLOT_HOST_TOPK_VAL
+    mov ecx,r15d                        ; anchor_tok
+    lea r8,[df_blk_toks+4]              ; draft_out_7
+    call df_cpu_bm_blob + 0x20          ; df_bm_select_tokens
+
+    mov eax,[rsp+8]
+    call q4_pm_sample
+    add [rsp+0],rcx
+    add [df_ticks_draft],rcx
+    mov [rsp+8],eax
+    jmp .draft_done
+
+.df_gpu_draft:
     mov edi,r15d
     call df_stage_h
 
@@ -6137,6 +6417,7 @@ amd_qwen4_run:
     call q4_bake_df_ibs
 %endif
     call q4_tok_init
+    call df_cpu_init_engine
 
     ; Benchmark 1: GPU explanation (56 tok)
     lea rdi,[k_df_p1_prompt]
@@ -6273,6 +6554,7 @@ k_q4_shards_ok:     db 'QWEN4-DF2: All 4 drives (Shard1+Shard2+DFlash2-Q8+Codebo
 k_q4_banner:        db '=== QWEN4-35B-A3B + DFLASH2 (B=8) ZERO-LINUX BARE-METAL RDNA4 ENGINE ===',13,10,0
 k_q4_uploading:     db 'QWEN4-DF2: Uploading Shard 1 weights to 32 GiB GDDR6 BAR0 WC VRAM: ',0
 k_df_uploading:     db 'QWEN4-DF2: Uploading DFlash2 Q8_0 weights (272 MiB) to VRAM...',13,10,0
+k_df_cpu_active:    db 'QWEN4-DF2: 64-core Zen 5 L3 AVX-512 VNNI CPU Drafter ACTIVE (async GDN overlap)!',13,10,0
 k_df_uploading_fp4: db 'QWEN4-DF2: Uploading DFlash2 FP4(g16) WMMA weights (160 MiB) to VRAM...',13,10,0
 k_q4_uploaded:      db 'QWEN4-DF2: VRAM upload complete! Repacking Q4_0 trunk + BF16 routers...',13,10,0
 k_q4_build_w2bit:   db 'QWEN4-DF2: Building 135.1 MB Lloyd-Max 2-bit head_screen shadow (W_2bit): ',0
@@ -6386,3 +6668,8 @@ Q4_INCBIN_K df_bk_head_verify_topk16,"build/qwen4_df_k/k_head_verify_topk16_q4_0
 Q4_INCBIN_K q4_bk_delta128_b8_sparse,"build/qwen4_df_k/k_delta128_b8_sparse.bin"
 Q4_INCBIN_K q4_bk_head_pick_toph,    "build/qwen4_df_k/k_head_pick_toph.bin"
 Q4_INCBIN_K df_bk_head_verify_chunk, "build/qwen4_df_k/k_head_verify_topk16_chunk_q4_0_b7.bin"
+
+; Freestanding 64-core Zen 5 AVX-512 VNNI DFlash2 CPU Drafter flat PIC binary
+align 64, db 0
+df_cpu_bm_blob:
+    incbin "build/dflash2_cpu_bm.bin"

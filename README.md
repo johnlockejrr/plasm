@@ -12,9 +12,9 @@ Plasm executes directly on AMD RDNA4 GPUs (Radeon AI PRO R9700 / RX 9070 XT) and
 
 | Engine | Mode | Quantization | Speculation | Measured Decode |
 | :--- | :--- | :--- | :--- | ---: |
-| `qwen4_dflash2_kfd_cpu` | Linux `/dev/kfd` Direct PM4 + AVX-512 CPU Drafter | GGUF UD-Q4_K_M | DFlash2 (`B=8`) | **441.98 tok/s** |
-| `qwen4_dflash2_kfd` | Linux `/dev/kfd` Direct PM4 (Pure GPU, Zero-libc) | GGUF UD-Q4_K_M | DFlash2 (`B=8`) | **418.84 tok/s** |
-| `BOOTX64_QWEN4_DFLASH2.EFI` | **Bare-Metal UEFI** (Verify+Draft IB + Sparse GDN + H=16 2-bit Head + 4-gram PL · **`14.90–15.04 ms/step`** — faster/step than Linux PM4!) | GGUF UD-Q4_K_M | DFlash2 (`B=8`) + Prompt-Lookup | **408.97 tok/s** |
+| `BOOTX64_QWEN4_DFLASH2.EFI` | **Bare-Metal UEFI (Zero OS)** — 64C Zen 5 SMP L3 VNNI Drafter + Async GDN Overlap + Verify IB + H=16 2-bit Head (**`14.61–14.95 ms/step`** · `387.01 tok/s` RPW!) | GGUF UD-Q4_K_M | DFlash2 (`B=8`) | **445.90 tok/s** |
+| `qwen4_dflash2_kfd_cpu` | Linux `/dev/kfd` Direct PM4 + AVX-512 CPU Drafter (`15.10 ms/step`) | GGUF UD-Q4_K_M | DFlash2 (`B=8`) | **441.98 tok/s** |
+| `qwen4_dflash2_kfd` | Linux `/dev/kfd` Direct PM4 (Pure GPU, Zero-libc, `15.78 ms/step`) | GGUF UD-Q4_K_M | DFlash2 (`B=8`) | **418.84 tok/s** |
 | `qwen4_exl3_kfd_cpu` / `qwen4_exl3_kfd` | Linux `/dev/kfd` Direct PM4 (Split-K/U + 2-bit Head) | EXL3 4.36 bpw | DFlash2 (`--draft cpu` / `gpu`) | **335.95 / 324.87 tok/s** |
 | `BOOTX64_QWEN4.EFI` | **Bare-Metal UEFI** (No OS) | GGUF UD-Q4_K_M | MTP=3 (`B=4`) | **214.19 tok/s** |
 | `qwen4_kfd` | Linux `/dev/kfd` Direct PM4 (Zero-libc) | GGUF UD-Q4_K_M | MTP=3 (`B=4`) | **213.33 tok/s** |
@@ -23,7 +23,7 @@ Plasm executes directly on AMD RDNA4 GPUs (Radeon AI PRO R9700 / RX 9070 XT) and
 
 | Component | Format | Size | Quality vs BF16 | Latency / Peak tok/s | Notes |
 | :--- | :--- | ---: | :--- | ---: | :--- |
-| **Target Trunk** | **GGUF `UD-Q4_K_M` → `Q4_0`** | `21.7 GiB` | Full greedy parity | `13.2 ms` B=8 ver · **441.98 tok/s** | Load-time `Q8_0→Q4_0` dense/LM repack; `Q8_0` HC & `Q5_K` MTP preserved |
+| **Target Trunk** | **GGUF `UD-Q4_K_M` → `Q4_0`** | `21.7 GiB` | Full greedy parity | `13.1 ms` B=8 ver · **445.90 tok/s** | Load-time `Q8_0→Q4_0` dense/LM repack; `Q8_0` HC & `Q5_K` MTP preserved |
 | **Target Trunk** | **EXL3 `4.36bpw-v3` (QTIP)** | `18.5 GiB` | `0.0206 KL` / `95.91%` top-1 | `17.6 ms` B=8 ver · **335.95 tok/s** | `K=4/5` MoE, `K=8` dense/LM, `Q8_0` HC, `-3.2 GiB` VRAM |
 | **LM Head** | **Lloyd-Max 2-bit `head_screen`** | `135.1 MB` | `100.0%` exact top-256 | `0.47 ms` verify (`1.42×`) | Screens 248K vocab in 2-bit, scores top-256 in exact `Q4_0` / `EXL3 K=8` |
 | **DFlash2 Drafter** | **`Q8_0` (`g32`)** | `272 MiB` | `0.99998` wt / `0.9983` e2e cos | `0.56 ms` CPU / `1.80 ms` BM-GPU | Fits 100% in 9995WX 384 MiB L3; 2-bit draft head + BAR2 auto-kick (`15.1–15.4 ms/step`) |

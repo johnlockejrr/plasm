@@ -111,11 +111,21 @@ efi_main:
     jmp efi_fatal
 
 .ebs_ok:
-    ; 5. Take over CPU: GDT, IDT, SSE/AVX, PAT WC on BAR0, 4-level identity PT + private 64 KiB stack
+    ; 5. Take over CPU: GDT, IDT, SSE/AVX/AVX-512, PAT WC on BAR0, 4-level identity PT + private 64 KiB stack
     call runtime_init_cpu_and_paging
     lea rsp,[rt_stack_top]
     and rsp,~15
     sub rsp,8                       ; align for SysV ABI call
+
+%ifdef QWEN4_DFLASH2
+    ; 5b. Wake all Zen 5 APs (up to 64 cores with AVX-512 XCR0=0xE7) for L3 CPU DFlash2 drafting
+    call smp_init
+    push rax
+    say k_plasm_smp
+    pop rax
+    call putdec64
+    say k_plasm_smp_end
+%endif
 
     ; 6. Run AMD RDNA4 bring-up + inference pipeline:
     ;    gpu_probe -> amd_m1_init -> amd_m2_init -> amd_qwen4_run / amd_m3_run
@@ -135,11 +145,20 @@ k_plasm_banner:
 %endif
 k_plasm_done:
     db 'Plasm: inference complete, shutting down via ACPI S5.',13,10,0
+%ifdef QWEN4_DFLASH2
+k_plasm_smp:
+    db 'Plasm SMP: ',0
+k_plasm_smp_end:
+    db ' Zen 5 cores online (AVX-512 XCR0=0xE7)',13,10,0
+%endif
 
 ; Core clean-room UEFI & CPU runtime modules
 %include "efi/console.inc"
 %include "efi/runtime.inc"
 %include "efi/pci_acpi.inc"
+%ifdef QWEN4_DFLASH2
+%include "efi/smp.inc"
+%endif
 
 ; 100% original AMD RDNA4 (gfx1201) drivers
 %include "drivers/amd_gfx12/pci_ids.inc"

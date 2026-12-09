@@ -3,6 +3,9 @@
 # ============================================================================
 
 NASM     ?= nasm
+CC       ?= gcc
+LD       ?= ld
+OBJCOPY  ?= objcopy
 PYTHON   ?= python3
 BUILD    ?= build
 Q4_KDIR  := ../kernels/gfx1201/qwen4/kernels
@@ -114,7 +117,16 @@ $(BUILD)/BOOTX64_QWEN4.EFI: $(EFI_SRCS) drivers/amd_gfx12/amd_qwen4.inc $(Q4_BIN
 	$(NASM) -Wall -Werror -w-unknown-warning -w-reloc-rel-dword -DQWEN4_ENGINE -f bin -o $@ efi/entry.asm
 	@echo "Built $@ ($$(stat -c%s $@) bytes)"
 
-$(BUILD)/BOOTX64_QWEN4_DFLASH2.EFI: $(EFI_SRCS) drivers/amd_gfx12/amd_qwen4_dflash2.inc drivers/amd_gfx12/prompt_lookup.inc $(DF_ALL_BINS) | $(BUILD)
+$(BUILD)/dflash2_cpu_bm.bin: drivers/amd_gfx12/dflash2_cpu_bm.c drivers/amd_gfx12/dflash2_cpu_bm.ld | $(BUILD)
+	$(CC) -O3 -march=znver5 -mavx512vnni -mavx512bf16 -ffreestanding -fno-stack-protector \
+		-fno-plt -fPIE -fvisibility=hidden -mno-red-zone -fno-jump-tables \
+		-fno-asynchronous-unwind-tables -fno-ident -fno-tree-loop-distribute-patterns \
+		-Wall -Wextra -Werror -c drivers/amd_gfx12/dflash2_cpu_bm.c -o $(BUILD)/dflash2_cpu_bm.o
+	$(LD) -T drivers/amd_gfx12/dflash2_cpu_bm.ld -nostdlib --gc-sections -o $(BUILD)/dflash2_cpu_bm.elf $(BUILD)/dflash2_cpu_bm.o
+	$(OBJCOPY) -O binary $(BUILD)/dflash2_cpu_bm.elf $@
+	@echo "Built $@ ($$(stat -c%s $@) bytes)"
+
+$(BUILD)/BOOTX64_QWEN4_DFLASH2.EFI: $(EFI_SRCS) efi/smp.inc drivers/amd_gfx12/amd_qwen4_dflash2.inc drivers/amd_gfx12/prompt_lookup.inc $(BUILD)/dflash2_cpu_bm.bin $(DF_ALL_BINS) | $(BUILD)
 	$(NASM) -Wall -Werror -w-unknown-warning -w-reloc-rel-dword -DQWEN4_DFLASH2 -f bin -o $@ efi/entry.asm
 	@echo "Built $@ ($$(stat -c%s $@) bytes)"
 
