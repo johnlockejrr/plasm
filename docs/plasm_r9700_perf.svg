@@ -50,7 +50,7 @@
   <rect width="1180" height="1006" rx="14" fill="url(#bg)"/>
 
   <!-- Header -->
-  <text x="32" y="42" fill="#f8fafc" font-size="22" font-weight="700">Plasm (pl.asm) — Qwen4-35B-A3B Direct PM4 Performance &amp; Quantization Compare</text>
+  <text x="32" y="42" fill="#f8fafc" font-size="22" font-weight="700">Plasm (pl.asm) — Qwen4-35B-A3B Performance &amp; Quantization Compare</text>
   <text x="32" y="65" fill="#94a3b8" font-size="12">AMD Radeon AI PRO R9700 (Navi 48 · gfx1201 · 32 GiB GDDR6 · 613 GB/s) + Threadripper PRO 9995WX (384 MiB L3) · Live Silicon tok/s</text>
 
   <!-- Chart Grid: x=360 is 0 tok/s, x=1110 is 500 tok/s => 750 px = 500 tok/s => 1.50 px per tok/s -->
@@ -81,30 +81,30 @@
   <!-- 8 Rows, y starts 112, step 53px, bar height 32px -->
   <!-- Row 1: Bare-Metal UEFI DFlash2 64C Zen 5 SMP (445.90 tok/s -> 668.9 px) -->
   <text x="346" y="126" fill="#f472b6" font-size="12.5" font-weight="700" text-anchor="end">Bare-Metal UEFI · DFlash2 (64C SMP)</text>
-  <text x="346" y="141" fill="#94a3b8" font-size="10" text-anchor="end">Zero-OS · 64C Zen 5 L3 VNNI + Async GDN · 14.95ms/st</text>
+  <text x="346" y="141" fill="#94a3b8" font-size="10" text-anchor="end">UD-Q4_K_M→Q4_0 / Q8_0 DF2 · 64C Zen 5 L3 + Zero OS</text>
   <rect x="360" y="112" width="669" height="32" rx="5" fill="url(#barBmDf)"/>
   <text x="1038" y="133" fill="#f472b6" font-size="13.5" font-weight="700">445.90 tok/s</text>
 
-  <!-- Row 2: Linux PM4 DFlash2 CPU Draft (441.98 tok/s -> 663.0 px) -->
-  <text x="346" y="179" fill="#f8fafc" font-size="12.5" font-weight="700" text-anchor="end">Linux PM4 · DFlash2 (CPU Draft)</text>
+  <!-- Row 2: Linux /dev/kfd DFlash2 CPU Draft (441.98 tok/s -> 663.0 px) -->
+  <text x="346" y="179" fill="#f8fafc" font-size="12.5" font-weight="700" text-anchor="end">Linux /dev/kfd · DFlash2 (CPU Draft)</text>
   <text x="346" y="194" fill="#94a3b8" font-size="10" text-anchor="end">UD-Q4_K_M→Q4_0 / Q8_0 HC + Q8_0 9995WX L3</text>
   <rect x="360" y="165" width="663" height="32" rx="5" fill="url(#bar1)"/>
   <text x="1032" y="186" fill="#6ee7b7" font-size="13.5" font-weight="700">441.98 tok/s</text>
 
-  <!-- Row 3: Linux PM4 DFlash2 GPU Draft (418.84 tok/s -> 628.3 px) -->
-  <text x="346" y="232" fill="#f8fafc" font-size="12.5" font-weight="700" text-anchor="end">Linux PM4 · DFlash2 (GPU Draft)</text>
+  <!-- Row 3: Linux /dev/kfd DFlash2 GPU Draft (418.84 tok/s -> 628.3 px) -->
+  <text x="346" y="232" fill="#f8fafc" font-size="12.5" font-weight="700" text-anchor="end">Linux /dev/kfd · DFlash2 (GPU Draft)</text>
   <text x="346" y="247" fill="#94a3b8" font-size="10" text-anchor="end">UD-Q4_K_M→Q4_0 / Q8_0 HC + Q8_0 gfx1201 ELF</text>
   <rect x="360" y="218" width="628" height="32" rx="5" fill="url(#bar2)"/>
   <text x="997" y="239" fill="#7dd3fc" font-size="13.5" font-weight="700">418.84 tok/s</text>
 
-  <!-- Row 4: Linux PM4 EXL3 4.36bpw CPU Draft (335.95 tok/s -> 503.9 px) -->
-  <text x="346" y="285" fill="#f8fafc" font-size="12.5" font-weight="700" text-anchor="end">Linux PM4 · EXL3 4.36bpw (CPU Draft)</text>
+  <!-- Row 4: Linux /dev/kfd EXL3 4.36bpw CPU Draft (335.95 tok/s -> 503.9 px) -->
+  <text x="346" y="285" fill="#f8fafc" font-size="12.5" font-weight="700" text-anchor="end">Linux /dev/kfd · EXL3 4.36bpw (CPU)</text>
   <text x="346" y="300" fill="#94a3b8" font-size="10" text-anchor="end">EXL3 K=4/5 MoE, K=8 Dense + 2-bit Head + Q8_0 DF2</text>
   <rect x="360" y="271" width="504" height="32" rx="5" fill="url(#barExlCpu)"/>
   <text x="873" y="292" fill="#fcd34d" font-size="13.5" font-weight="700">335.95 tok/s</text>
 
-  <!-- Row 5: Linux PM4 EXL3 4.36bpw GPU Draft (324.87 tok/s -> 487.3 px) -->
-  <text x="346" y="338" fill="#f8fafc" font-size="12.5" font-weight="700" text-anchor="end">Linux PM4 · EXL3 4.36bpw (GPU Draft)</text>
+  <!-- Row 5: Linux /dev/kfd EXL3 4.36bpw GPU Draft (324.87 tok/s -> 487.3 px) -->
+  <text x="346" y="338" fill="#f8fafc" font-size="12.5" font-weight="700" text-anchor="end">Linux /dev/kfd · EXL3 4.36bpw (GPU)</text>
   <text x="346" y="353" fill="#94a3b8" font-size="10" text-anchor="end">EXL3 K=4/5/8 + 2-bit Head + Q8_0 DF2 · Zero-libc</text>
   <rect x="360" y="324" width="487" height="32" rx="5" fill="url(#barExlGpu)"/>
   <text x="856" y="345" fill="#fbbf24" font-size="13.5" font-weight="700">324.87 tok/s</text>
@@ -121,8 +121,8 @@
   <rect x="360" y="430" width="321" height="32" rx="5" fill="url(#barBmMtp)"/>
   <text x="690" y="451" fill="#fda4af" font-size="13.5" font-weight="700">214.19 tok/s</text>
 
-  <!-- Row 8: Linux PM4 MTP=3 (213.33 tok/s -> 320.0 px) -->
-  <text x="346" y="497" fill="#f8fafc" font-size="12.5" font-weight="700" text-anchor="end">Linux PM4 · MTP=3 (No DF2)</text>
+  <!-- Row 8: Linux /dev/kfd MTP=3 (213.33 tok/s -> 320.0 px) -->
+  <text x="346" y="497" fill="#f8fafc" font-size="12.5" font-weight="700" text-anchor="end">Linux /dev/kfd · MTP=3 (No DF2)</text>
   <text x="346" y="512" fill="#94a3b8" font-size="10" text-anchor="end">UD-Q4_K_M→Q4_0 / Q8_0 HC / Q5_K MTP · 12.5ms/step</text>
   <rect x="360" y="483" width="320" height="32" rx="5" fill="url(#barKfdMtp)"/>
   <text x="689" y="504" fill="#a5b4fc" font-size="13.5" font-weight="700">213.33 tok/s</text>
@@ -225,6 +225,6 @@
   <text x="614" y="836" fill="#94a3b8" font-size="10.5">• <tspan fill="#e2e8f0" font-weight="600">FP4(g16) WMMA:</tspan> 3.5× faster at L=2048 (1.55ms); ~10% lower AL.</text>
 
   <!-- Footer -->
-  <text x="32" y="886" fill="#64748b" font-size="10.5">Plasm (Phase-Locked ASM) · Pure x86-64 NASM &amp; Hand-Assembled AMD RDNA4 (gfx1201) · Direct PM4 on both Linux /dev/kfd &amp; Zero-Linux UEFI</text>
+  <text x="32" y="886" fill="#64748b" font-size="10.5">Plasm (Phase-Locked ASM) · Pure x86-64 NASM &amp; Hand-Assembled AMD RDNA4 (gfx1201) · Linux /dev/kfd &amp; Zero-Linux Bare-Metal UEFI</text>
   </g>
 </svg>
