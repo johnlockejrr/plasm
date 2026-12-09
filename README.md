@@ -18,6 +18,8 @@ Plasm executes directly on AMD RDNA4 GPUs (Radeon AI PRO R9700 / RX 9070 XT) and
 | `qwen4_exl3_kfd_cpu` / `qwen4_exl3_kfd` | Linux `/dev/kfd` Direct PM4 (Split-K/U + 2-bit Head) | EXL3 4.36 bpw | DFlash2 (`--draft cpu` / `gpu`) | **335.95 / 324.87 tok/s** |
 | `BOOTX64_QWEN4.EFI` | **Bare-Metal UEFI** (No OS) | GGUF UD-Q4_K_M | MTP=3 (`B=4`) | **214.19 tok/s** |
 | `qwen4_kfd` | Linux `/dev/kfd` Direct PM4 (Zero-libc) | GGUF UD-Q4_K_M | MTP=3 (`B=4`) | **213.33 tok/s** |
+| `llama.cpp` (`9f66f52`, RADV 26.2) | Linux Vulkan (`-dev Vulkan0 -fa on`, `tg128: 95.85`) | GGUF UD-Q4_K_M | MTP=3 (`draft-mtp`) | **121.5 tok/s** |
+| `llama.cpp` (`9f66f52`, ROCm 10.0) | Linux ROCm/HIP (`ROCm0 -fa on`, `tg128: 70.52`) | GGUF UD-Q4_K_M | MTP=3 (`draft-mtp`) | **117.0 tok/s** |
 
 ### Quantization Comparison (Target Trunk & DFlash2 Drafter)
 
