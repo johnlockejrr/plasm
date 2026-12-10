@@ -75,6 +75,7 @@
 %define Q4_SLOT_HOST_ARGMAX     0x0E0000    ; u32[8]
 %define DF_SLOT_HOST_TOPK_VAL   0x0E1000    ; float[7 * 16] (448 B)
 %define DF_SLOT_HOST_TOPK_IDX   0x0E2000    ; u32[7 * 16]   (448 B)
+%define Q4_SLOT_PROF_TS         0x0E4000    ; u64[512] (4 KiB, PROFILE_VERIFY only)
 %define Q4_SLOT_KERNARG         0x100000    ; 2 MiB (16384 x 128B kernarg ring)
 
 ; --- Kernel Table Indices (0..54) ---
@@ -133,6 +134,12 @@
 %define DF_KID_GQA_SPLITKV          52
 %define DF_KID_GQA_REDUCE           53
 %define DF_KID_HEAD_VERIFY_CHUNK    54
+%define Q4_KID_HC_COMB_NORM_RED16   55
+%define Q4_KID_EXL3_FWHT_Q8_B8      56
+%define Q4_KID_EXL3_I8_K4_B8_PREQ   57
+%define Q4_KID_EXL3_I8_K6_B8_PREQ   58
+%define Q4_KID_EXL3_MOE_FWHT_Q8_B8  59
+%define Q4_KID_EXL3_I8_MOE_GU_PREQ  60
 
 ; --- Offsets inside Q4_VRAM_STATE_OFF (768 MiB) ---
 %define Q4_ST_SLOT_STRIDE       0x04000000  ; 64 MiB per checkpoint slot (9 slots: 0..8)
@@ -180,6 +187,8 @@
 %define Q4_ACT_CUR_Q8           0x2A3EC000  ; Q8_1[8 * 2048]
 %define Q4_ACT_MIX_Q8           0x2A3F4000  ; Q8_1[8 * 4096]
 %define Q4_ACT_MOE_PARTIALS     0x2A400000  ; float[16 * 8 * 2048] (2 MiB for EXL3 Split-K / Split-U)
+%define Q4_ACT_EXL3_PREQ        0x2A600000  ; 128 KiB x_q8 + 64 KiB x_amax at +0x20000 (Dense EXL3 pre-FWHT)
+%define Q4_ACT_MOE_PREQ         0x2A700000  ; 2 MiB x_q8 + 64 KiB x_amax at +0x200000 (MoE GU pre-FWHT)
 %define Q4_ACT_ARGMAX_VAL       0x2AD00000  ; float[8 * 2048]
 %define Q4_ACT_ARGMAX_IDX       0x2AD10000  ; u32[8 * 2048]
 %define Q4_ACT_HEAD_CANDS       0x2AD20000  ; u32[8 * 256] (8 KiB)
@@ -1948,6 +1957,262 @@ q4_dispatch_b:
     call q4_dispatch_b
 %endmacro
 
+%ifdef PROFILE_VERIFY
+; q4_prof_emit_ts(edi = ts_idx): emits CS_PARTIAL_FLUSH + RELEASE_MEM(data_sel=3 GPU clock) into IB
+q4_prof_emit_ts:
+    cmp dword [q4_ib_rec_mode],0
+    je .ret
+    push rax
+    push rcx
+    push rdx
+    push rdi
+    mov eax,[q4_ib_pm4_dw]
+    mov rdx,rax
+    shl rdx,2
+    add rdx,[q4_ib_pm4_cpu]
+    mov dword [rdx+0*4], 0xC0004600
+    mov dword [rdx+1*4], 0x80000407     ; CS_PARTIAL_FLUSH | OFFLOAD_ENABLE
+    mov dword [rdx+2*4], 0xC0064900     ; RELEASE_MEM (6 dw)
+    mov dword [rdx+3*4], 0x06600514     ; EOP + TC_WB
+    mov dword [rdx+4*4], 0x60000000     ; data_sel = 3 (64-bit GPU clock counter)
+    mov ecx,edi
+    shl rcx,3
+    add rcx,Q4_VRAM_ARENA_OFF + Q4_SLOT_PROF_TS
+    add rcx,[amd_fb_start]
+    mov [rdx+5*4], ecx
+    shr rcx,32
+    mov [rdx+6*4], ecx
+    mov dword [rdx+7*4], 0
+    mov dword [rdx+8*4], 0
+    mov dword [rdx+9*4], 0
+    add eax,10
+    mov [q4_ib_pm4_dw],eax
+    pop rdi
+    pop rdx
+    pop rcx
+    pop rax
+.ret:
+    ret
+
+%macro Q4_PROF_TS 1
+    push rdi
+    mov edi,(%1)
+    call q4_prof_emit_ts
+    pop rdi
+%endmacro
+
+%macro Q4_PROF_LTS 1                    ; layer ts offset (0..11), r14d = layer idx
+    push rdi
+    imul edi,r14d,12
+    add edi,(2 + (%1))
+    call q4_prof_emit_ts
+    pop rdi
+%endmacro
+
+; q4_prof_dump_report(): prints calibrated per-phase us breakdown of 1 q4_verify_b8 step
+q4_prof_dump_report:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp,160                         ; 18 x u64 accumulators [rsp+0..143]
+
+    lfence
+    xor eax,eax
+    mov ecx,20
+    mov rdi,rsp
+    rep stosq
+
+    mov r12,[q4_arena_cpu]
+    add r12,Q4_SLOT_PROF_TS             ; r12 = u64 ts[512]
+
+    ; [0] init_hc = ts[1] - ts[0]
+    mov rax,[r12 + 1*8]
+    sub rax,[r12 + 0*8]
+    mov [rsp + 0*8],rax
+
+    ; Loop 40 layers
+    xor r14d,r14d
+    lea r15,[q4_layers]
+.p_lp:
+    imul eax,r14d,12
+    add eax,2
+    lea rbx,[r12 + rax*8]               ; rbx = &ts[2 + l*12]
+
+    ; [1] ple_l1 = ts[1] - ts[0]
+    mov rax,[rbx + 1*8]
+    sub rax,[rbx + 0*8]
+    add [rsp + 1*8],rax
+
+    ; [2] hc_attn_mix = ts[2] - ts[1]
+    mov rax,[rbx + 2*8]
+    sub rax,[rbx + 1*8]
+    add [rsp + 2*8],rax
+
+    cmp dword [r15+Exl3Layer.is_full_attn],0
+    jne .p_qsa
+    ; GDN: [3] gdn_in_proj = ts[3]-ts[2], [4] gdn_core = ts[4]-ts[3], [5] gdn_out_proj = ts[5]-ts[4]
+    mov rax,[rbx + 3*8]
+    sub rax,[rbx + 2*8]
+    add [rsp + 3*8],rax
+    mov rax,[rbx + 4*8]
+    sub rax,[rbx + 3*8]
+    add [rsp + 4*8],rax
+    mov rax,[rbx + 5*8]
+    sub rax,[rbx + 4*8]
+    add [rsp + 5*8],rax
+    jmp .p_post_mix
+.p_qsa:
+    ; QSA: [6] qsa_qkv = ts[3]-ts[2], [7] qsa_core = ts[4]-ts[3], [8] qsa_o_proj = ts[5]-ts[4]
+    mov rax,[rbx + 3*8]
+    sub rax,[rbx + 2*8]
+    add [rsp + 6*8],rax
+    mov rax,[rbx + 4*8]
+    sub rax,[rbx + 3*8]
+    add [rsp + 7*8],rax
+    mov rax,[rbx + 5*8]
+    sub rax,[rbx + 4*8]
+    add [rsp + 8*8],rax
+.p_post_mix:
+    ; [9] hc_post_mix_ffn = ts[6] - ts[5]
+    mov rax,[rbx + 6*8]
+    sub rax,[rbx + 5*8]
+    add [rsp + 9*8],rax
+    ; [10] router_shexp_gu = ts[7] - ts[6]
+    mov rax,[rbx + 7*8]
+    sub rax,[rbx + 6*8]
+    add [rsp + 10*8],rax
+    ; [11] moe_gu = ts[8] - ts[7]
+    mov rax,[rbx + 8*8]
+    sub rax,[rbx + 7*8]
+    add [rsp + 11*8],rax
+    ; [12] moe_dn_shexp_d = ts[9] - ts[8]
+    mov rax,[rbx + 9*8]
+    sub rax,[rbx + 8*8]
+    add [rsp + 12*8],rax
+    ; [13] reduce_split_u = ts[10] - ts[9]
+    mov rax,[rbx + 10*8]
+    sub rax,[rbx + 9*8]
+    add [rsp + 13*8],rax
+    ; [14] hc_post_ffn = ts[11] - ts[10]
+    mov rax,[rbx + 11*8]
+    sub rax,[rbx + 10*8]
+    add [rsp + 14*8],rax
+
+    add r15,Exl3Layer_size
+    inc r14d
+    cmp r14d,Q4_N_LAYER
+    jb .p_lp
+
+    ; [15] out_hc_mix = ts[482] - ts[481]
+    mov rax,[r12 + 482*8]
+    sub rax,[r12 + 481*8]
+    mov [rsp + 15*8],rax
+    ; [16] lm_screen = ts[483] - ts[482]
+    mov rax,[r12 + 483*8]
+    sub rax,[r12 + 482*8]
+    mov [rsp + 16*8],rax
+    ; [17] lm_pick_verify = ts[485] - ts[483]
+    mov rax,[r12 + 485*8]
+    sub rax,[r12 + 483*8]
+    mov [rsp + 17*8],rax
+
+    ; Compute gpu_pm_us and gpu_ts_total = ts[485] - ts[0]
+    mov eax,[q4_prof_gpu_ticks]
+    mov rdx,1000000
+    mul rdx
+    mov r8,3579545
+    div r8
+    mov r13,rax                         ; r13 = gpu_pm_us
+
+    mov r14,[r12 + 485*8]
+    sub r14,[r12 + 0*8]                 ; r14 = gpu_ts_total
+    test r14,r14
+    jnz .ts_nz
+    mov r14,1
+.ts_nz:
+    say k_prof_hdr
+    ; host_emb_ple_us
+    mov eax,[q4_prof_host_ticks]
+    mov rdx,1000000
+    mul rdx
+    mov r8,3579545
+    div r8
+    call q4_print_dec
+    say k_prof_gpu
+    mov rax,r13
+    call q4_print_dec
+    say k_prof_ts
+    mov rax,r14
+    call q4_print_dec
+    call nl
+
+    ; Print each of the 18 buckets calibrated to us: val * r13 / r14
+%macro PROF_SHOW 2
+    say %1
+    mov rax,[rsp + (%2)*8]
+    mul r13
+    div r14
+    call q4_print_dec
+    call nl
+%endmacro
+    PROF_SHOW k_p_init,   0
+    PROF_SHOW k_p_ple,    1
+    PROF_SHOW k_p_hca,    2
+    PROF_SHOW k_p_gdn_in, 3
+    PROF_SHOW k_p_gdn_c,  4
+    PROF_SHOW k_p_gdn_o,  5
+    PROF_SHOW k_p_qsa_in, 6
+    PROF_SHOW k_p_qsa_c,  7
+    PROF_SHOW k_p_qsa_o,  8
+    PROF_SHOW k_p_hcf,    9
+    PROF_SHOW k_p_rtr,   10
+    PROF_SHOW k_p_mgu,   11
+    PROF_SHOW k_p_mdn,   12
+    PROF_SHOW k_p_rsu,   13
+    PROF_SHOW k_p_hcp,   14
+    PROF_SHOW k_p_ohc,   15
+    PROF_SHOW k_p_lms,   16
+    PROF_SHOW k_p_lmv,   17
+
+    add rsp,160
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+
+q4_prof_cnt:        dd 0
+q4_prof_t0:         dd 0
+q4_prof_host_ticks: dd 0
+q4_prof_gpu_ticks:  dd 0
+k_prof_hdr:         db 13,10,'[PROF VERIFY B=8] host_emb_ple_us=',0
+k_prof_gpu:         db ' gpu_pm_us=',0
+k_prof_ts:          db ' gpu_ts_tot=',0
+k_p_init:           db '  init_hc_us=',0
+k_p_ple:            db '  ple_l1_us=',0
+k_p_hca:            db '  hc_attn_mix_40L_us=',0
+k_p_gdn_in:         db '  gdn_in_proj_30L_us=',0
+k_p_gdn_c:          db '  gdn_core_30L_us=',0
+k_p_gdn_o:          db '  gdn_out_proj_30L_us=',0
+k_p_qsa_in:         db '  qsa_qkv_10L_us=',0
+k_p_qsa_c:          db '  qsa_core_10L_us=',0
+k_p_qsa_o:          db '  qsa_o_proj_10L_us=',0
+k_p_hcf:            db '  hc_post_mix_ffn_40L_us=',0
+k_p_rtr:            db '  router_shexp_gu_40L_us=',0
+k_p_mgu:            db '  moe_gu_40L_us=',0
+k_p_mdn:            db '  moe_dn_shexp_d_40L_us=',0
+k_p_rsu:            db '  reduce_split_u_40L_us=',0
+k_p_hcp:            db '  hc_post_ffn_40L_us=',0
+k_p_ohc:            db '  out_hc_mix_us=',0
+k_p_lms:            db '  lm_head_screen_us=',0
+k_p_lmv:            db '  lm_head_pick_ver_us=',0
+%endif
+
 ; ============================================================================
 ; EXL3-INT8 Dense Matvec Helpers (Adaptive Split-K + Explicit Split-K + Reduce)
 ; ============================================================================
@@ -2079,6 +2344,54 @@ q4_run_exl3_dense_common:
     pop rbx
     ret
 
+; q4_enq_exl3_fwht_q8 (B=8 batched 1/2/3-suh FWHT128 -> Q4_ACT_EXL3_PREQ):
+;   rdi=x_f32, rsi=suh0, rdx=suh1, rcx=suh2, r8d=K (2048/4096), r9d=n_suh (1..3), r10d=barrier
+q4_enq_exl3_fwht_q8:
+    push rbx
+    push r12
+    push r13
+    mov r12d,r9d                        ; n_suh (save before q4_ka_alloc clobbers r9!)
+    mov r13d,r10d                       ; barrier
+    call q4_ka_alloc
+    mov rbx,r9
+    mov [rbx+0x00],rdi                  ; x_f32
+    mov [rbx+0x08],rsi                  ; suh0
+    mov [rbx+0x10],rdx                  ; suh1
+    mov [rbx+0x18],rcx                  ; suh2
+    mov rax,[q4_state_va]
+    add rax,Q4_ACT_EXL3_PREQ
+    mov [rbx+0x20],rax                  ; out_q8 (+0x20000 = out_amax)
+    mov [rbx+0x28],r8d                  ; K
+    mov eax,r8d
+    shr eax,7                           ; kb_cnt = K / 128 (16 or 32)
+    bsf ecx,eax                         ; kb_shift (4 or 5)
+    mov [rbx+0x2C],ecx
+    dec eax                             ; kb_mask (15 or 31)
+    mov [rbx+0x30],eax
+    mov dword [rbx+0x34],8              ; n_tok = 8
+    mov qword [rbx+0x38],0
+    mov edx,r8d
+    shr edx,7                           ; kb_cnt
+    imul edx,r12d                       ; num_wg = n_suh * (K / 128)
+    mov edi,Q4_KID_EXL3_FWHT_Q8_B8
+    mov ecx,256
+    mov r8d,r13d                        ; barrier
+    call q4_dispatch_b
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; q4_enq_exl3_k4_preq_split / k6_preq_split (B=8 explicit Split-K using pre-quantized x_q8 + x_amax):
+;   rdi=partials_ptr, rsi=trellis, rdx=x_amax, rcx=svh, r8=x_q8,
+;   r9d=N, eax=K, r10d=split_k, r11d=barrier
+q4_enq_exl3_k6_preq_split:
+    mov dword [q4_exl3_dslot],Q4_KID_EXL3_I8_K6_B8_PREQ
+    jmp q4_enq_exl3_split_common
+q4_enq_exl3_k4_preq_split:
+    mov dword [q4_exl3_dslot],Q4_KID_EXL3_I8_K4_B8_PREQ
+    jmp q4_enq_exl3_split_common
+
 ; q4_enq_exl3_k4_split / k6_split (B=8 explicit Split-K with barrier control):
 ;   rdi=partials_ptr, rsi=trellis, rdx=suh, rcx=svh, r8=x_f32,
 ;   r9d=N, eax=K, r10d=split_k, r11d=barrier
@@ -2189,6 +2502,9 @@ q4_run_lm_head_exl3:
     mov dword [r9+0x28],2560
     mov dword [r9+0x2C],0
     Q4_ENQ Q4_KID_HEAD_SCREEN_2BIT, 1940, 128, 1
+%ifdef PROFILE_VERIFY
+    Q4_PROF_TS 483
+%endif
 
     ; Stage 2: Pick global top-128 candidate rows per token -> ACT_HEAD_CAND_ROWS
     call q4_ka_alloc
@@ -2207,6 +2523,9 @@ q4_run_lm_head_exl3:
     mov ecx,64
     mov r8d,1
     call q4_dispatch_b
+%ifdef PROFILE_VERIFY
+    Q4_PROF_TS 484
+%endif
 
     ; Stage 3: Exact Q4_0 candidate-row verify on top-32 rows -> Q4_SLOT_HOST_ARGMAX
     call q4_ka_alloc
@@ -2228,6 +2547,9 @@ q4_run_lm_head_exl3:
     mov ecx,64
     mov r8d,1
     call q4_dispatch_b
+%ifdef PROFILE_VERIFY
+    Q4_PROF_TS 485
+%endif
 
     pop r12
     pop rbx
@@ -3037,6 +3359,35 @@ q4_forward_token:
     ret
 
 
+; q4_b8_emb_worker(edi = t in 0..7, esi = n_workers, rdx = &{u64 toks_ptr, u32 base_pos})
+q4_b8_emb_worker:
+    push rbx
+    push r12
+    push r13
+    mov r12d,edi                        ; t
+    mov r13,[rdx+0]                     ; toks_ptr
+    mov ebx,[rdx+8]                     ; base_pos
+
+    mov edi,[r13+r12*4]
+    mov rsi,r12
+    shl rsi,13
+    add rsi,[q4_arena_cpu]
+    add rsi,Q4_SLOT_HOST_EMB
+    call q4_embed_token
+
+    lea rdi,[q4_tok_hist]
+    lea esi,[ebx+r12d]
+    mov rdx,r12
+    shl rdx,13
+    add rdx,[q4_arena_cpu]
+    add rdx,Q4_SLOT_HOST_PLE
+    call q4_ple_lookup
+
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
 ; ============================================================================
 ; 6. q4_verify_b8(rdi = &toks[8], esi = base_pos) + Pre-Baked 9-Slot IB +
 ;    Async Sparse GDN Replay
@@ -3052,6 +3403,25 @@ q4_verify_b8:
     mov r13d,esi
     mov rbx,[q4_state_va]
 
+%ifdef PROFILE_VERIFY
+    mov dx,[timer_port]
+    in eax,dx
+    mov [q4_prof_t0],eax
+%endif
+
+    cmp dword [smp_online_cnt],8
+    jb .b8_emb_serial
+    sub rsp,16
+    mov [rsp+0],r12
+    mov [rsp+8],r13d
+    lea rdi,[q4_b8_emb_worker]
+    mov rsi,rsp
+    mov edx,8
+    call smp_dispatch
+    add rsp,16
+    jmp .b8_emb_done
+
+.b8_emb_serial:
     xor r14d,r14d
 .b8_emb:
     mov edi,[r12+r14*4]
@@ -3072,6 +3442,14 @@ q4_verify_b8:
     inc r14d
     cmp r14d,8
     jb .b8_emb
+.b8_emb_done:
+
+%ifdef PROFILE_VERIFY
+    mov eax,[q4_prof_t0]
+    call q4_pm_sample
+    mov [q4_prof_host_ticks],ecx
+    mov [q4_prof_t0],eax
+%endif
 
     ; Allocate 8 candidate checkpoint slots in the 9-slot ring (100% PIC!)
     mov ecx,[q4_cur_slot]
@@ -3138,6 +3516,16 @@ q4_verify_b8:
     mov dword [q4_last_kid],-1
     mov dword [q4_last_block_x],0
     call q4_flush_ring
+%ifdef PROFILE_VERIFY
+    mov eax,[q4_prof_t0]
+    call q4_pm_sample
+    mov [q4_prof_gpu_ticks],ecx
+    inc dword [q4_prof_cnt]
+    cmp dword [q4_prof_cnt],5
+    jne .no_prof_dump
+    call q4_prof_dump_report
+.no_prof_dump:
+%endif
 %else
     sfence
     call amd_hdp_flush
@@ -3160,6 +3548,10 @@ q4_verify_b8_body:
     push r14
     push r15
 
+%ifdef PROFILE_VERIFY
+    Q4_PROF_TS 0
+%endif
+
     call q4_ka_alloc
     lea rdx,[rbx+Q4_ACT_RES_HC]
     mov [r9+0x00],rdx
@@ -3168,10 +3560,17 @@ q4_verify_b8_body:
     mov [r9+0x08],rdx
     Q4_ENQ Q4_KID_INIT_HC, (8 * Q4_N_EMBD / 256), 256, 1
 
+%ifdef PROFILE_VERIFY
+    Q4_PROF_TS 1
+%endif
+
     xor r14d,r14d
     lea r15,[q4_layers]
 
 .b8_layer_lp:
+%ifdef PROFILE_VERIFY
+    Q4_PROF_LTS 0
+%endif
     cmp r14d,1
     jne .b8_skip_ple
 
@@ -3283,6 +3682,9 @@ q4_verify_b8_body:
     Q4_ENQ Q4_KID_PLE_CONV_ADD_B8, (Q4_HC_DIM / 256), 256, 1
 
 .b8_skip_ple:
+%ifdef PROFILE_VERIFY
+    Q4_PROF_LTS 1
+%endif
     mov rdi,[r15+Exl3Layer.hc_attn_norm]
     mov rsi,[r15+Exl3Layer.hc_attn_down_inject]
     mov rdx,[r15+Exl3Layer.hc_attn_up]
@@ -3294,6 +3696,9 @@ q4_verify_b8_body:
 .b8_pre_attn_fused:
     call q4_run_hc_mix_b8_after_norm
 .b8_pre_attn_done:
+%ifdef PROFILE_VERIFY
+    Q4_PROF_LTS 2
+%endif
 
     ; --- DFlash2 Tap Capture for ALL 8 tokens at layers 20, 24, 28, 32, 36 ---
     mov r11d,1                          ; default: mixer needs barrier=1 after HC_UP_MIX_B8
@@ -3331,30 +3736,17 @@ q4_verify_b8_body:
     cmp dword [r15+Exl3Layer.is_full_attn],0
     jne .b8_full_attn
 
-    ; === Gated DeltaNet (B=8, EXL3-INT8 K=4, overlapped qkv + z + beta_alpha!) ===
-    lea rdi,[rbx+Q4_ACT_MOE_PARTIALS]
-    mov rsi,[r15+Exl3Layer.mix_q_trellis]
-    mov rdx,[r15+Exl3Layer.mix_q_suh]
-    mov rcx,[r15+Exl3Layer.mix_q_svh]
-    lea r8,[rbx+Q4_ACT_CUR]
-    mov r9d,8192
-    mov eax,Q4_N_EMBD
-    mov r10d,2
-    ; r11d = 1 (normal) or 0 (overlapped with tap capture COPY_F32!)
-    call q4_enq_exl3_k4_split
-
-    lea rdi,[rbx+Q4_ACT_MOE_PARTIALS+0x80000]
-    mov rsi,[r15+Exl3Layer.mix_k_trellis]
+    ; === Gated DeltaNet (B=8, Pre-Quantized EXL3-INT8 K=4, batched FWHT128 + overlapped qkv + z + ba!) ===
+    lea rdi,[rbx+Q4_ACT_CUR]
+    mov rsi,[r15+Exl3Layer.mix_q_suh]
     mov rdx,[r15+Exl3Layer.mix_k_suh]
-    mov rcx,[r15+Exl3Layer.mix_k_svh]
-    lea r8,[rbx+Q4_ACT_CUR]
-    mov r9d,4096
-    mov eax,Q4_N_EMBD
-    mov r10d,4
-    xor r11d,r11d                       ; barrier=0 (overlaps with qkv!)
-    call q4_enq_exl3_k4_split
+    xor ecx,ecx
+    mov r8d,Q4_N_EMBD
+    mov r9d,2
+    mov r10d,r11d                       ; barrier=1 (normal) or 0 (overlapped with tap capture!)
+    call q4_enq_exl3_fwht_q8
 
-    ; ssm_beta_alpha -> per-layer Q4_ACT_GDN_BA_SAVE for sparse GDN replay!
+    ; ssm_beta_alpha -> overlaps with batched FWHT128!
     mov eax,[r15+Exl3Layer.state_idx]
     shl rax,11                          ; state_idx * 2048 B
     lea rdi,[rbx+Q4_ACT_GDN_BA_SAVE]
@@ -3363,10 +3755,33 @@ q4_verify_b8_body:
     lea rdx,[rbx+Q4_ACT_CUR_Q8]
     mov ecx,64
     mov r8d,Q4_N_EMBD
-    xor r9d,r9d                         ; barrier=0 (overlaps with qkv+z!)
+    xor r9d,r9d                         ; barrier=0 (overlaps with fwht_q8!)
     mov eax,256
     mov r10d,2560
     call q4_run_gemv_q8_b8
+
+    ; High-occupancy Split-K (256 WGs total: qkv split_k=2 + z split_k=4) with Pre-Quantized K=4!
+    lea rdi,[rbx+Q4_ACT_MOE_PARTIALS]
+    mov rsi,[r15+Exl3Layer.mix_q_trellis]
+    lea rdx,[rbx+Q4_ACT_EXL3_PREQ+0x20000]
+    mov rcx,[r15+Exl3Layer.mix_q_svh]
+    lea r8,[rbx+Q4_ACT_EXL3_PREQ]
+    mov r9d,8192
+    mov eax,Q4_N_EMBD
+    mov r10d,2
+    mov r11d,1
+    call q4_enq_exl3_k4_preq_split
+
+    lea rdi,[rbx+Q4_ACT_MOE_PARTIALS+0x80000]
+    mov rsi,[r15+Exl3Layer.mix_k_trellis]
+    lea rdx,[rbx+Q4_ACT_EXL3_PREQ+0x20000+512]
+    mov rcx,[r15+Exl3Layer.mix_k_svh]
+    lea r8,[rbx+Q4_ACT_EXL3_PREQ+16384]
+    mov r9d,4096
+    mov eax,Q4_N_EMBD
+    mov r10d,4
+    xor r11d,r11d                       ; barrier=0 (overlaps with qkv!)
+    call q4_enq_exl3_k4_preq_split
 
     lea rdi,[rbx+Q4_ACT_QKVZ]
     lea rsi,[rbx+Q4_ACT_MOE_PARTIALS]
@@ -3383,6 +3798,10 @@ q4_verify_b8_body:
     mov r8d,4
     xor r9d,r9d                         ; barrier=0 (overlaps with qkv reduce!)
     call q4_enq_exl3_red_split
+
+%ifdef PROFILE_VERIFY
+    Q4_PROF_LTS 3
+%endif
 
     ; conv4_silu_b8 -> writes directly to per-layer Q4_ACT_GDN_QKV_SAVE!
     mov eax,[r15+Exl3Layer.state_idx]
@@ -3453,53 +3872,76 @@ q4_verify_b8_body:
     Q4_ENQ Q4_KID_DELTA128_B8_SPARSE, 256, 32, 1
     Q4_ENQ Q4_KID_GDN_NORM_GATE_F32, 256, 32, 1
 
-    ; out_proj: EXL3-INT8 K=4 [4096 -> 2048]
-    lea rdi,[rbx+Q4_ACT_BLOCK_OUT]
+%ifdef PROFILE_VERIFY
+    Q4_PROF_LTS 4
+%endif
+
+    ; out_proj: Pre-Quantized EXL3-INT8 K=4 [4096 -> 2048], split_k=16 -> ACT_MOE_PARTIALS
+    lea rdi,[rbx+Q4_ACT_GDN_OUT]
+    mov rsi,[r15+Exl3Layer.mix_o_suh]
+    xor edx,edx
+    xor ecx,ecx
+    mov r8d,Q4_SSM_VAL_DIM
+    mov r9d,1
+    mov r10d,1
+    call q4_enq_exl3_fwht_q8
+
+    lea rdi,[rbx+Q4_ACT_MOE_PARTIALS]
     mov rsi,[r15+Exl3Layer.mix_o_trellis]
-    mov rdx,[r15+Exl3Layer.mix_o_suh]
+    lea rdx,[rbx+Q4_ACT_EXL3_PREQ+0x20000]
     mov rcx,[r15+Exl3Layer.mix_o_svh]
-    lea r8,[rbx+Q4_ACT_GDN_OUT]
+    lea r8,[rbx+Q4_ACT_EXL3_PREQ]
     mov r9d,Q4_N_EMBD
     mov eax,Q4_SSM_VAL_DIM
-    mov r10d,8192
-    mov r11d,8
-    call q4_run_exl3_dense_k4
+    mov r10d,16
+    mov r11d,1
+    call q4_enq_exl3_k4_preq_split
     jmp .b8_after_mixer
 
 .b8_full_attn:
-    ; QSA: q_proj K=4, k_proj & v_proj K=6 (ALL 3 overlapped!)
+    ; QSA: batched 3-suh FWHT128 -> Pre-Quantized q_proj K=4, k_proj & v_proj K=6 (ALL 3 overlapped!)
+    lea rdi,[rbx+Q4_ACT_CUR]
+    mov rsi,[r15+Exl3Layer.mix_q_suh]
+    mov rdx,[r15+Exl3Layer.mix_k_suh]
+    mov rcx,[r15+Exl3Layer.mix_v_suh]
+    mov r8d,Q4_N_EMBD
+    mov r9d,3
+    mov r10d,r11d
+    call q4_enq_exl3_fwht_q8
+
+    ; q_proj: split_k=2 (128 WGs), k/v: split_k=16 (64 WGs each) -> 256 WGs overlapped!
     lea rdi,[rbx+Q4_ACT_MOE_PARTIALS]
     mov rsi,[r15+Exl3Layer.mix_q_trellis]
-    mov rdx,[r15+Exl3Layer.mix_q_suh]
+    lea rdx,[rbx+Q4_ACT_EXL3_PREQ+0x20000]
     mov rcx,[r15+Exl3Layer.mix_q_svh]
-    lea r8,[rbx+Q4_ACT_CUR]
+    lea r8,[rbx+Q4_ACT_EXL3_PREQ]
     mov r9d,8192
     mov eax,Q4_N_EMBD
     mov r10d,2
     mov r11d,1
-    call q4_enq_exl3_k4_split
+    call q4_enq_exl3_k4_preq_split
 
     lea rdi,[rbx+Q4_ACT_MOE_PARTIALS+0x80000]
     mov rsi,[r15+Exl3Layer.mix_k_trellis]
-    mov rdx,[r15+Exl3Layer.mix_k_suh]
+    lea rdx,[rbx+Q4_ACT_EXL3_PREQ+0x20000+512]
     mov rcx,[r15+Exl3Layer.mix_k_svh]
-    lea r8,[rbx+Q4_ACT_CUR]
+    lea r8,[rbx+Q4_ACT_EXL3_PREQ+16384]
     mov r9d,512
     mov eax,Q4_N_EMBD
     mov r10d,16
     xor r11d,r11d
-    call q4_enq_exl3_k6_split
+    call q4_enq_exl3_k6_preq_split
 
     lea rdi,[rbx+Q4_ACT_MOE_PARTIALS+0xC0000]
     mov rsi,[r15+Exl3Layer.mix_v_trellis]
-    mov rdx,[r15+Exl3Layer.mix_v_suh]
+    lea rdx,[rbx+Q4_ACT_EXL3_PREQ+0x20000+1024]
     mov rcx,[r15+Exl3Layer.mix_v_svh]
-    lea r8,[rbx+Q4_ACT_CUR]
+    lea r8,[rbx+Q4_ACT_EXL3_PREQ+32768]
     mov r9d,512
     mov eax,Q4_N_EMBD
     mov r10d,16
     xor r11d,r11d
-    call q4_enq_exl3_k6_split
+    call q4_enq_exl3_k6_preq_split
 
     lea rdi,[rbx+Q4_ACT_ATTN_QFULL]
     lea rsi,[rbx+Q4_ACT_MOE_PARTIALS]
@@ -3524,6 +3966,10 @@ q4_verify_b8_body:
     mov r8d,16
     xor r9d,r9d
     call q4_enq_exl3_red_split
+
+%ifdef PROFILE_VERIFY
+    Q4_PROF_LTS 3
+%endif
 
     mov eax,[r15+Exl3Layer.state_idx]
     shl rax,22
@@ -3595,23 +4041,39 @@ q4_verify_b8_body:
     Q4_ENQ Q4_KID_GQA_GATE_FAST, (8 * 16), 32, 1
     add rsp,16
 
-    ; o_proj: EXL3-INT8 K=6 [4096 -> 2048]
-    lea rdi,[rbx+Q4_ACT_BLOCK_OUT]
+%ifdef PROFILE_VERIFY
+    Q4_PROF_LTS 4
+%endif
+
+    ; o_proj: Pre-Quantized EXL3-INT8 K=6 [4096 -> 2048], split_k=16 -> ACT_MOE_PARTIALS
+    lea rdi,[rbx+Q4_ACT_ATTN_OUT]
+    mov rsi,[r15+Exl3Layer.mix_o_suh]
+    xor edx,edx
+    xor ecx,ecx
+    mov r8d,4096
+    mov r9d,1
+    mov r10d,1
+    call q4_enq_exl3_fwht_q8
+
+    lea rdi,[rbx+Q4_ACT_MOE_PARTIALS]
     mov rsi,[r15+Exl3Layer.mix_o_trellis]
-    mov rdx,[r15+Exl3Layer.mix_o_suh]
+    lea rdx,[rbx+Q4_ACT_EXL3_PREQ+0x20000]
     mov rcx,[r15+Exl3Layer.mix_o_svh]
-    lea r8,[rbx+Q4_ACT_ATTN_OUT]
+    lea r8,[rbx+Q4_ACT_EXL3_PREQ]
     mov r9d,Q4_N_EMBD
     mov eax,4096
-    mov r10d,8192
-    mov r11d,8
-    call q4_run_exl3_dense_k6
+    mov r10d,16
+    mov r11d,1
+    call q4_enq_exl3_k6_preq_split
 
 .b8_after_mixer:
+%ifdef PROFILE_VERIFY
+    Q4_PROF_LTS 5
+%endif
     call q4_ka_alloc
     lea rdx,[rbx+Q4_ACT_RES_HC]
     mov [r9+0x00],rdx
-    lea rdx,[rbx+Q4_ACT_BLOCK_OUT]
+    lea rdx,[rbx+Q4_ACT_MOE_PARTIALS]
     mov [r9+0x08],rdx
     lea rdx,[rbx+Q4_ACT_HC_LO_INJ+1024]
     mov [r9+0x10],rdx
@@ -3623,12 +4085,16 @@ q4_verify_b8_body:
     mov [r9+0x30],rdx
     lea rdx,[rbx+Q4_ACT_XN_Q8]
     mov [r9+0x38],rdx
-    Q4_ENQ Q4_KID_HC_COMB_NORM, 32, 256, 1
+    Q4_ENQ Q4_KID_HC_COMB_NORM_RED16, 32, 256, 1
 
     mov rsi,[r15+Exl3Layer.hc_ffn_down_inject]
     mov rdx,[r15+Exl3Layer.hc_ffn_up]
     mov ecx,260
     call q4_run_hc_mix_b8_after_norm
+
+%ifdef PROFILE_VERIFY
+    Q4_PROF_LTS 6
+%endif
 
     ; Wave 1: Router (BF16) + Shared Expert Gate (F32) + Shared Expert G/U (EXL3-INT8 K=4) ALL overlapped!
     lea rdi,[rbx+Q4_ACT_ROUTER_LOGITS]
@@ -3705,7 +4171,23 @@ q4_verify_b8_body:
     xor r9d,r9d                         ; overlaps with router_dedup + shexp_g reduce!
     call q4_enq_exl3_red_split
 
-    ; Wave 3: shexp SwiGLU overlapped with EXL3-INT8 MoE Gate+Up+SwiGLU!
+    ; Wave 2.5: 512-WG double-buffered MoE GU pre-FWHT128 overlapped with shexp SwiGLU!
+    call q4_ka_alloc
+    lea rdx,[rbx+Q4_ACT_CUR]
+    mov [r9+0x00],rdx
+    mov rdx,[r15+Exl3Layer.exp_g_suh]
+    mov [r9+0x08],rdx
+    mov rdx,[r15+Exl3Layer.exp_u_suh]
+    mov [r9+0x10],rdx
+    lea rdx,[rbx+Q4_ACT_UNIQ_IDS]
+    mov [r9+0x18],rdx
+    lea rdx,[rbx+Q4_ACT_UNIQ_MASK]
+    mov [r9+0x20],rdx
+    lea rdx,[rbx+Q4_ACT_MOE_PREQ]
+    mov [r9+0x28],rdx
+    mov qword [r9+0x30],0
+    Q4_ENQ Q4_KID_EXL3_MOE_FWHT_Q8_B8, 512, 256, 1
+
     call q4_ka_alloc
     lea rdx,[rbx+Q4_ACT_SHEXP_G]
     mov [r9+0x00],rdx
@@ -3714,8 +4196,13 @@ q4_verify_b8_body:
     mov [r9+0x10],rdx
     mov dword [r9+0x18],(8 * Q4_N_FF_SHEXP)
     mov qword [r9+0x20],0
-    Q4_ENQ Q4_KID_SWIGLU, (8 * Q4_N_FF_SHEXP / 256), 256, 1
+    Q4_ENQ Q4_KID_SWIGLU, (8 * Q4_N_FF_SHEXP / 256), 256, 0
 
+%ifdef PROFILE_VERIFY
+    Q4_PROF_LTS 7
+%endif
+
+    ; Wave 3: Pre-Quantized EXL3-INT8 MoE Gate+Up+SwiGLU!
     call q4_ka_alloc
     lea rdx,[rbx+Q4_ACT_EXP_GATE]
     mov [r9+0x00],rdx
@@ -3723,16 +4210,14 @@ q4_verify_b8_body:
     mov [r9+0x08],rdx
     mov rdx,[r15+Exl3Layer.exp_u_trellis]
     mov [r9+0x10],rdx
-    mov rdx,[r15+Exl3Layer.exp_g_suh]
+    lea rdx,[rbx+Q4_ACT_MOE_PREQ]
     mov [r9+0x18],rdx
     mov rdx,[r15+Exl3Layer.exp_g_svh]
     mov [r9+0x20],rdx
-    mov rdx,[r15+Exl3Layer.exp_u_suh]
-    mov [r9+0x28],rdx
+    mov qword [r9+0x28],0
     mov rdx,[r15+Exl3Layer.exp_u_svh]
     mov [r9+0x30],rdx
-    lea rdx,[rbx+Q4_ACT_CUR]
-    mov [r9+0x38],rdx
+    mov qword [r9+0x38],0
     lea rdx,[rbx+Q4_ACT_UNIQ_IDS]
     mov [r9+0x40],rdx
     lea rdx,[rbx+Q4_ACT_UNIQ_MASK]
@@ -3742,7 +4227,11 @@ q4_verify_b8_body:
     mov eax,[r15+Exl3Layer.stride_trellis]
     mov [r9+0x58],eax
     mov dword [r9+0x5C],Q4_N_EMBD
-    Q4_ENQ Q4_KID_EXL3_I8_MOE_GU_K4_B8, (64 * 4), 256, 0
+    Q4_ENQ Q4_KID_EXL3_I8_MOE_GU_PREQ, (64 * 4), 256, 1
+
+%ifdef PROFILE_VERIFY
+    Q4_PROF_LTS 8
+%endif
 
     ; Wave 4: shexp_down (split_k=1 direct -> ACT_SHEXP_OUT, 16 WGs) overlapped with EXL3 MoE Down-Reduce!
     lea rdi,[rbx+Q4_ACT_SHEXP_OUT]
@@ -3782,7 +4271,14 @@ q4_verify_b8_body:
     mov dword [r9+0x50],16              ; split_u = 16 (256 WGs = 4 WGs/CU)
     Q4_ENQ Q4_KID_EXL3_I8_MOE_DN_K4_B8, (16 * 16), 256, 0
 
-    ; Reduce Split-U partials -> ACT_MOE_OUT (n_tok=8)
+%ifdef PROFILE_VERIFY
+    Q4_PROF_LTS 9
+%endif
+
+    ; Layer 0 uses HC_COMBINE (needs REDUCE_SPLIT_U); Layers 1..39 fuse 16-split reduction directly into HC_COMB_NORM_RED16!
+    test r14d,r14d
+    jnz .b8_post_ffn_fused
+
     call q4_ka_alloc
     lea rdx,[rbx+Q4_ACT_MOE_OUT]
     mov [r9+0x00],rdx
@@ -3792,8 +4288,9 @@ q4_verify_b8_body:
     mov dword [r9+0x14],8
     Q4_ENQ Q4_KID_REDUCE_SPLIT_U, 16, 256, 1
 
-    test r14d,r14d
-    jnz .b8_post_ffn_fused
+%ifdef PROFILE_VERIFY
+    Q4_PROF_LTS 10
+%endif
 
     call q4_ka_alloc
     lea rdx,[rbx+Q4_ACT_RES_HC]
@@ -3810,6 +4307,9 @@ q4_verify_b8_body:
     jmp .b8_layer_next
 
 .b8_post_ffn_fused:
+%ifdef PROFILE_VERIFY
+    Q4_PROF_LTS 10
+%endif
     mov rax,[q4_out_hc_norm]
     cmp r14d,(Q4_N_LAYER - 1)
     je .b8_next_norm_ok
@@ -3818,7 +4318,7 @@ q4_verify_b8_body:
     call q4_ka_alloc
     lea rdx,[rbx+Q4_ACT_RES_HC]
     mov [r9+0x00],rdx
-    lea rdx,[rbx+Q4_ACT_MOE_OUT]
+    lea rdx,[rbx+Q4_ACT_MOE_PARTIALS]
     mov [r9+0x08],rdx
     lea rdx,[rbx+Q4_ACT_HC_LO_INJ+1024]
     mov [r9+0x10],rdx
@@ -3831,9 +4331,12 @@ q4_verify_b8_body:
     mov [r9+0x30],rdx
     lea rdx,[rbx+Q4_ACT_XN_Q8]
     mov [r9+0x38],rdx
-    Q4_ENQ Q4_KID_HC_COMB_NORM, 32, 256, 1
+    Q4_ENQ Q4_KID_HC_COMB_NORM_RED16, 32, 256, 1
 
 .b8_layer_next:
+%ifdef PROFILE_VERIFY
+    Q4_PROF_LTS 11
+%endif
     add r15,Exl3Layer_size
     inc r14d
     cmp r14d,Q4_N_LAYER
@@ -3843,6 +4346,10 @@ q4_verify_b8_body:
     mov rdx,[q4_out_hc_up]
     mov ecx,256
     call q4_run_hc_mix_b8_after_norm
+
+%ifdef PROFILE_VERIFY
+    Q4_PROF_TS 482
+%endif
 
     ; 2-bit head_screen + top-128 Q4_0 candidate verify for all 8 tokens!
     mov edi,8
@@ -5988,6 +6495,12 @@ amd_qwen4_run:
     Q4_LOAD_K DF_KID_GQA_SPLITKV,          df_bk_gqa_splitkv
     Q4_LOAD_K DF_KID_GQA_REDUCE,           df_bk_gqa_reduce
     Q4_LOAD_K DF_KID_HEAD_VERIFY_CHUNK,    df_bk_head_verify_chunk
+    Q4_LOAD_K Q4_KID_HC_COMB_NORM_RED16,   q4_bk_hc_comb_norm_red16
+    Q4_LOAD_K Q4_KID_EXL3_FWHT_Q8_B8,      q4_bk_exl3_fwht_q8_b8
+    Q4_LOAD_K Q4_KID_EXL3_I8_K4_B8_PREQ,   q4_bk_exl3_i8_k4_b8_preq
+    Q4_LOAD_K Q4_KID_EXL3_I8_K6_B8_PREQ,   q4_bk_exl3_i8_k6_b8_preq
+    Q4_LOAD_K Q4_KID_EXL3_MOE_FWHT_Q8_B8,  q4_bk_exl3_moe_fwht_q8_b8
+    Q4_LOAD_K Q4_KID_EXL3_I8_MOE_GU_PREQ,  q4_bk_exl3_i8_moe_gu_preq
 
     sfence
     call amd_hdp_flush
@@ -6188,6 +6701,12 @@ Q4_INCBIN_K df_bk_wmma_fp4_b8,       "build/qwen4_exl3_k/k_df_wmma_fp4_b8.bin"
 Q4_INCBIN_K df_bk_gqa_splitkv,       "build/qwen4_exl3_k/k_df_causal_gqa_splitkv.bin"
 Q4_INCBIN_K df_bk_gqa_reduce,        "build/qwen4_exl3_k/k_df_gqa_reduce.bin"
 Q4_INCBIN_K df_bk_head_verify_chunk, "build/qwen4_exl3_k/k_head_verify_topk16_chunk_q4_0_b7.bin"
+Q4_INCBIN_K q4_bk_hc_comb_norm_red16,"build/qwen4_exl3_k/k_hc_comb_norm_red16.bin"
+Q4_INCBIN_K q4_bk_exl3_fwht_q8_b8,   "build/qwen4_exl3_k/k_exl3_fwht_q8_b8.bin"
+Q4_INCBIN_K q4_bk_exl3_i8_k4_b8_preq,"build/qwen4_exl3_k/k_exl3_i8_k4_b8_preq.bin"
+Q4_INCBIN_K q4_bk_exl3_i8_k6_b8_preq,"build/qwen4_exl3_k/k_exl3_i8_k6_b8_preq.bin"
+Q4_INCBIN_K q4_bk_exl3_moe_fwht_q8_b8,"build/qwen4_exl3_k/k_exl3_moe_fwht_q8_b8.bin"
+Q4_INCBIN_K q4_bk_exl3_i8_moe_gu_preq,"build/qwen4_exl3_k/k_exl3_i8_moe_gu_k4_b8_preq.bin"
 
 ; Freestanding 64-core Zen 5 AVX-512 VNNI DFlash2 CPU Drafter flat PIC binary
 align 64, db 0

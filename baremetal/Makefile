@@ -86,7 +86,9 @@ EXL3_EXTRA_KERNELS := \
 EXL3_I8_KERNELS := \
 	k_exl3_i8_k4_b8 k_exl3_i8_k6_b8 \
 	k_exl3_i8_moe_gu_k4_b8 k_exl3_i8_moe_dn_k4_b8 \
-	k_reduce_split_u k_reduce_split_k \
+	k_reduce_split_u k_reduce_split_k k_hc_comb_norm_red16 \
+	k_exl3_fwht_q8_b8 k_exl3_i8_k4_b8_preq k_exl3_i8_k6_b8_preq \
+	k_exl3_moe_fwht_q8_b8 k_exl3_i8_moe_gu_k4_b8_preq \
 	k_head_screen_2bit_b8_wmma k_head_pick_toph k_head_verify_rows_q4_0_b8
 
 EXL3_B16_I8_KERNELS := \
