@@ -350,8 +350,9 @@ def pack_model(safetensors_path: str, out_path: str):
 
 
 if __name__ == "__main__":
+    model_dir = os.environ.get("PLASM_MODEL_DIR", "models")
     ap = argparse.ArgumentParser()
-    ap.add_argument("--input", default="/home/anush/github/llmasm/models/qwen4-dflash2/model.safetensors")
-    ap.add_argument("--out", default="/home/anush/github/llmasm/models/qwen4-dflash2/dflash2_fp4_g16.bin")
+    ap.add_argument("--input", default=os.path.join(model_dir, "qwen4-dflash2/model.safetensors"))
+    ap.add_argument("--out", default=os.path.join(model_dir, "qwen4-dflash2/dflash2_fp4_g16.bin"))
     args = ap.parse_args()
     pack_model(args.input, args.out)

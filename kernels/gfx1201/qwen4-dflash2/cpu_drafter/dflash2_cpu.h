@@ -75,6 +75,7 @@ typedef int  (*df_bridge_lmhead_topk16_fn)(const float *h_out_7x2048,
                                            int32_t *top16_ids_7x16,
                                            float *top16_logits_7x16);
 void df_cpu_bridge_set_paths(const char *q8_0_path, const char *codebooks_path, int n_threads);
+void df_cpu_bridge_set_model_dir(const char *model_dir);
 void df_cpu_bridge_set_hooks(df_bridge_embed_fn embed_fn, df_bridge_lmhead_topk16_fn lmhead_fn);
 void df_cpu_bridge_shutdown(void);
 

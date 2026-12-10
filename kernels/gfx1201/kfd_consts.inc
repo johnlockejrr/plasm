@@ -11,10 +11,14 @@
 %define SYS_mmap                9
 %define SYS_munmap              11
 %define SYS_ioctl               16
+%define SYS_access              21
 %define SYS_exit                60
+%define SYS_clock_gettime       228
 %define SYS_openat              257
 
 %define AT_FDCWD                -100
+%define R_OK                    4
+%define CLOCK_MONOTONIC         1
 %define O_RDONLY                0
 %define O_RDWR                  2
 %define O_CLOEXEC               0x80000

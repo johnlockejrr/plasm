@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 // Weakly linked symbols from qwen4_dflash2_kfd (gguf_qwen4.o + kfd.o).
 // Resolved automatically when linked into qwen4_dflash2_kfd; NULL in standalone unit tests.
@@ -33,13 +34,14 @@ __attribute__((weak)) extern int64_t  kfd_sync(void);
 #define KFD_ALLOC_GTT_COHERENT  (KFD_MEM_GTT | KFD_MEM_WRITABLE | KFD_MEM_PUBLIC | KFD_MEM_COHERENT | KFD_MEM_UNCACHED)
 #define KFD_ALLOC_VRAM_PUBLIC   (KFD_MEM_VRAM | KFD_MEM_WRITABLE | KFD_MEM_PUBLIC | KFD_MEM_NO_SUBSTITUTE)
 
-#define DF_DEF_Q8_PATH "/home/anush/github/plasm/models/qwen4-dflash2/dflash2_q8_0.bin"
-#define DF_DEF_CB_PATH "/home/anush/github/plasm/models/qwen4-dflash2/dflash2_codebooks.bin"
+#define DF_REL_Q8_PATH "qwen4-dflash2/dflash2_q8_0.bin"
+#define DF_REL_CB_PATH "qwen4-dflash2/dflash2_codebooks.bin"
 
 #define DF_LMHEAD_N_CHUNKS (DF_CPU_VOCAB_SIZE / 128) // 1940
 
 static const char *g_q8_path   = NULL;
 static const char *g_cb_path   = NULL;
+static const char *g_model_dir = NULL;
 static int         g_n_threads = 0; // 0 = auto (64T sweet spot on 9995WX)
 
 static df_bridge_embed_fn         g_embed_hook  = NULL;
@@ -68,6 +70,27 @@ void df_cpu_bridge_set_paths(const char *q8_0_path, const char *codebooks_path, 
     g_q8_path   = q8_0_path;
     g_cb_path   = codebooks_path;
     g_n_threads = n_threads;
+}
+
+void df_cpu_bridge_set_model_dir(const char *model_dir) {
+    g_model_dir = model_dir;
+}
+
+static const char *resolve_model_path(char *dst, size_t dst_sz, const char *rel) {
+    const char *dir = g_model_dir;
+    if (!dir || !dir[0]) dir = getenv("PLASM_MODEL_DIR");
+    if (dir && dir[0]) {
+        snprintf(dst, dst_sz, "%s/%s", dir, rel);
+        return dst;
+    }
+    snprintf(dst, dst_sz, "models/%s", rel);
+    if (access(dst, R_OK) == 0) return dst;
+    snprintf(dst, dst_sz, "../../../models/%s", rel);
+    if (access(dst, R_OK) == 0) return dst;
+    snprintf(dst, dst_sz, "../../../../models/%s", rel);
+    if (access(dst, R_OK) == 0) return dst;
+    snprintf(dst, dst_sz, "models/%s", rel);
+    return dst;
 }
 
 void df_cpu_bridge_set_hooks(df_bridge_embed_fn embed_fn, df_bridge_lmhead_topk16_fn lmhead_fn) {
@@ -185,10 +208,17 @@ static int run_gpu_lmhead_topk16(const float *h_out_7x2048,
 static int ensure_bridge_init(void) {
     if (g_bridge_ready) return 0;
 
-    const char *q8 = g_q8_path ? g_q8_path : getenv("DF_CPU_Q8_PATH");
-    const char *cb = g_cb_path ? g_cb_path : getenv("DF_CPU_CB_PATH");
-    if (!q8 || !q8[0]) q8 = DF_DEF_Q8_PATH;
-    if (!cb || !cb[0]) cb = DF_DEF_CB_PATH;
+    char q8_buf[512];
+    char cb_buf[512];
+    const char *q8 = g_q8_path;
+    if (!q8 || !q8[0]) q8 = getenv("DF_Q8_PATH");
+    if (!q8 || !q8[0]) q8 = getenv("DF_CPU_Q8_PATH");
+    if (!q8 || !q8[0]) q8 = resolve_model_path(q8_buf, sizeof(q8_buf), DF_REL_Q8_PATH);
+
+    const char *cb = g_cb_path;
+    if (!cb || !cb[0]) cb = getenv("DF_CB_PATH");
+    if (!cb || !cb[0]) cb = getenv("DF_CPU_CB_PATH");
+    if (!cb || !cb[0]) cb = resolve_model_path(cb_buf, sizeof(cb_buf), DF_REL_CB_PATH);
 
     int rc = df_cpu_init_ex(q8, cb, g_n_threads);
     if (rc < 0) return rc;

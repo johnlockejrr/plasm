@@ -203,7 +203,11 @@ static std::vector<TensorInfo> parse_header(const std::string& hdr) {
 }
 
 int main(int argc, char** argv) {
-    const char* path = argc > 1 ? argv[1] : "/home/anush/github/plasm/models/qwen4-dflash2/model.safetensors";
+    const char* env_dir = std::getenv("PLASM_MODEL_DIR");
+    std::string default_path = (env_dir && env_dir[0])
+        ? (std::string(env_dir) + "/qwen4-dflash2/model.safetensors")
+        : std::string("models/qwen4-dflash2/model.safetensors");
+    const char* path = argc > 1 ? argv[1] : default_path.c_str();
     std::ifstream f(path, std::ios::binary);
     if (!f) { fprintf(stderr, "Failed to open %s\n", path); return 1; }
     uint64_t hdr_len = 0;

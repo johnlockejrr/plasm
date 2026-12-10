@@ -7,6 +7,25 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
+
+static const char *resolve_bench_model_path(char *dst, size_t dst_sz,
+                                            const char *cli_dir, const char *rel) {
+    const char *dir = cli_dir;
+    if (!dir || !dir[0]) dir = getenv("PLASM_MODEL_DIR");
+    if (dir && dir[0]) {
+        snprintf(dst, dst_sz, "%s/%s", dir, rel);
+        return dst;
+    }
+    snprintf(dst, dst_sz, "models/%s", rel);
+    if (access(dst, R_OK) == 0) return dst;
+    snprintf(dst, dst_sz, "../../../models/%s", rel);
+    if (access(dst, R_OK) == 0) return dst;
+    snprintf(dst, dst_sz, "../../../../models/%s", rel);
+    if (access(dst, R_OK) == 0) return dst;
+    snprintf(dst, dst_sz, "models/%s", rel);
+    return dst;
+}
 
 static double now_us(void) {
     struct timespec ts;
@@ -211,8 +230,11 @@ static void bench_one_config(const char *q8_path, const char *cb_path,
 }
 
 int main(int argc, char **argv) {
-    const char *q8_path = "/home/anush/github/plasm/models/qwen4-dflash2/dflash2_q8_0.bin";
-    const char *cb_path = "/home/anush/github/plasm/models/qwen4-dflash2/dflash2_codebooks.bin";
+    char q8_buf[512];
+    char cb_buf[512];
+    const char *q8_path = getenv("DF_Q8_PATH");
+    const char *cb_path = getenv("DF_CB_PATH");
+    const char *model_dir = NULL;
     const char *ref_dir = "/tmp/df2_cpu_ref";
     int threads_list[16] = {32, 48, 64, 96};
     int n_thread_cfgs = 4;
@@ -224,6 +246,8 @@ int main(int argc, char **argv) {
             q8_path = argv[++i];
         } else if (strcmp(argv[i], "--codebooks") == 0 && i + 1 < argc) {
             cb_path = argv[++i];
+        } else if (strcmp(argv[i], "--model-dir") == 0 && i + 1 < argc) {
+            model_dir = argv[++i];
         } else if (strcmp(argv[i], "--ref-dir") == 0 && i + 1 < argc) {
             ref_dir = argv[++i];
         } else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {
@@ -240,6 +264,15 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--iters") == 0 && i + 1 < argc) {
             iters = atoi(argv[++i]);
         }
+    }
+
+    if (!q8_path || !q8_path[0]) {
+        q8_path = resolve_bench_model_path(q8_buf, sizeof(q8_buf), model_dir,
+                                           "qwen4-dflash2/dflash2_q8_0.bin");
+    }
+    if (!cb_path || !cb_path[0]) {
+        cb_path = resolve_bench_model_path(cb_buf, sizeof(cb_buf), model_dir,
+                                           "qwen4-dflash2/dflash2_codebooks.bin");
     }
 
     for (int i = 0; i < n_thread_cfgs; ++i) {

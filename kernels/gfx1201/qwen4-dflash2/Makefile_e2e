@@ -60,13 +60,13 @@ MAIN_NASM_DEFS := -DMTP_K=3
 EXTRA_LINK_OBJS :=
 endif
 
-$(BUILD)/dflash2_main.o: dflash2_main.asm qwen4_consts.inc ../kfd_consts.inc $(ALL_BINS) | $(BUILD)
+$(BUILD)/dflash2_main.o: dflash2_main.asm qwen4_consts.inc ../kfd_consts.inc ../model_paths.inc $(ALL_BINS) | $(BUILD)
 	nasm -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs $(MAIN_NASM_DEFS) -I.. -I. -f elf64 $< -o $@
 
 $(BUILD)/qwen4_dflash2_kfd: $(BUILD)/dflash2_main.o $(BUILD)/gguf_qwen4.o $(BUILD)/tokenizer_qwen4.o $(BUILD)/kfd.o $(EXTRA_LINK_OBJS)
 	ld -static -nostdlib -z noexecstack -o $@ $^
 
-$(BUILD)/dflash2_main_cpu.o: dflash2_main.asm qwen4_consts.inc ../kfd_consts.inc $(ALL_BINS) | $(BUILD)
+$(BUILD)/dflash2_main_cpu.o: dflash2_main.asm qwen4_consts.inc ../kfd_consts.inc ../model_paths.inc $(ALL_BINS) | $(BUILD)
 	nasm -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DMTP_K=3 -DWITH_CPU_DRAFTER -I.. -I. -f elf64 $< -o $@
 
 $(BUILD)/dflash2_main_crt.o: $(BUILD)/dflash2_main_cpu.o

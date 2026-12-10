@@ -2,7 +2,7 @@
 ; kernels/gfx1201/kfd.asm - Pure x86-64 NASM Zero-Libc /dev/kfd Direct PM4 Driver
 ;
 ; Zero ROCm, zero libhsa, zero libc, zero C code.
-; Talks directly to /dev/kfd + /dev/dri/renderD130 via raw Linux syscalls
+; Talks directly to /dev/kfd + /dev/dri/renderD<minor> via raw Linux syscalls
 ; for AMD RDNA4 (gfx1201 / Navi 48) Direct PM4 compute dispatch
 ; (KFD_QUEUE_TYPE_COMPUTE = 0).
 ;
@@ -33,9 +33,16 @@ default rel
 %define KFD_CTL_STACK_SZ    0x7000
 
 section .rodata
-p_kfd:          db '/dev/kfd',0
-p_gpu_id:       db '/sys/class/kfd/kfd/topology/nodes/1/gpu_id',0
-p_render:       db '/dev/dri/renderD130',0
+p_kfd:              db '/dev/kfd',0
+p_environ:          db '/proc/self/environ',0
+p_kfd_nodes_pfx:    db '/sys/class/kfd/kfd/topology/nodes/',0
+p_suf_props:        db '/properties',0
+p_suf_gpu_id:       db '/gpu_id',0
+p_render_pfx:       db '/dev/dri/renderD',0
+k_env_kfd_node:     db 'PLASM_KFD_NODE=',0
+k_env_render_node:  db 'PLASM_RENDER_NODE=',0
+k_prop_gfx_ver:     db 'gfx_target_version ',0
+k_prop_drm_minor:   db 'drm_render_minor ',0
 
 section .bss
 align 16
@@ -69,6 +76,10 @@ align 16
 sysfs_buf:      resb 64
 ioc_buf:        resb 128
 hex_buf:        resb 32
+path_buf:       resb 128
+render_path_buf:resb 128
+props_buf:      resb 4096
+env_buf:        resb 8192
 
 section .text
 global kfd_init
@@ -133,6 +144,164 @@ parse_u32:
     inc rdi
     jmp .lp
 .done:
+    ret
+
+; kfd_read_file(rdi = path, rsi = dst, edx = max_len) -> rax (bytes read, <0 on open err)
+kfd_read_file:
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r13,rsi                 ; dst
+    mov r14d,edx                ; max_len
+    mov rsi,rdi                 ; path
+    mov edi,AT_FDCWD
+    mov edx,O_RDONLY
+    xor r10d,r10d
+    mov eax,SYS_openat
+    syscall
+    test rax,rax
+    js .err
+    mov r12,rax                 ; fd
+    xor r15d,r15d               ; total
+.rd_lp:
+    mov edx,r14d
+    sub edx,r15d
+    jle .rd_done
+    mov rdi,r12
+    lea rsi,[r13 + r15]
+    mov eax,SYS_read
+    syscall
+    test rax,rax
+    jle .rd_done
+    add r15,rax
+    jmp .rd_lp
+.rd_done:
+    mov byte [r13 + r15],0
+    mov rdi,r12
+    mov eax,SYS_close
+    syscall
+    mov rax,r15
+    jmp .out
+.err:
+    mov rax,-1
+.out:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    ret
+
+; kfd_copy_str(rdi = dst, rsi = src) -> rax (ptr to NUL terminator in dst)
+kfd_copy_str:
+.lp:
+    mov al,[rsi]
+    mov [rdi],al
+    test al,al
+    jz .done
+    inc rdi
+    inc rsi
+    jmp .lp
+.done:
+    mov rax,rdi
+    ret
+
+; kfd_fmt_u32(rdi = dst, esi = val) -> rax (ptr to NUL terminator in dst)
+kfd_fmt_u32:
+    mov eax,esi
+    xor ecx,ecx
+    mov r8d,10
+.dig:
+    xor edx,edx
+    div r8d
+    add dl,'0'
+    push rdx
+    inc ecx
+    test eax,eax
+    jnz .dig
+.out:
+    pop rdx
+    mov [rdi],dl
+    inc rdi
+    dec ecx
+    jnz .out
+    mov byte [rdi],0
+    mov rax,rdi
+    ret
+
+; kfd_find_env(rdi = buf, rsi = buf_len, rdx = key_with_eq) -> rax (ptr to val or 0)
+kfd_find_env:
+    lea r8,[rdi + rsi]
+.entry:
+    cmp rdi,r8
+    jae .not_found
+    cmp byte [rdi],0
+    je .skip_nul
+    mov r9,rdi
+    mov r10,rdx
+.cmp:
+    mov al,[r10]
+    test al,al
+    jz .matched
+    cmp r9,r8
+    jae .not_found
+    cmp [r9],al
+    jne .next_entry
+    inc r9
+    inc r10
+    jmp .cmp
+.matched:
+    cmp r9,r8
+    jae .not_found
+    cmp byte [r9],0
+    je .not_found
+    mov rax,r9
+    ret
+.next_entry:
+    cmp rdi,r8
+    jae .not_found
+    cmp byte [rdi],0
+    je .skip_nul
+    inc rdi
+    jmp .next_entry
+.skip_nul:
+    inc rdi
+    jmp .entry
+.not_found:
+    xor eax,eax
+    ret
+
+; kfd_parse_prop_u32(rdi = props_buf, rsi = key_with_space) -> rax (u32 value or -1)
+kfd_parse_prop_u32:
+.line:
+    cmp byte [rdi],0
+    je .not_found
+    mov r9,rdi
+    mov r10,rsi
+.cmp:
+    mov al,[r10]
+    test al,al
+    jz .matched
+    cmp [r9],al
+    jne .next_line
+    inc r9
+    inc r10
+    jmp .cmp
+.matched:
+    mov rdi,r9
+    call parse_u32
+    mov eax,eax
+    ret
+.next_line:
+    mov al,[rdi]
+    test al,al
+    jz .not_found
+    inc rdi
+    cmp al,10
+    jne .next_line
+    jmp .line
+.not_found:
+    mov rax,-1
     ret
 
 ; ----------------------------------------------------------------------------
@@ -222,32 +391,131 @@ kfd_alloc_at:
 ; ----------------------------------------------------------------------------
 kfd_init:
     push rbx
+    push rbp
     push r12
     push r13
+    push r14
+    push r15
+    sub rsp,32
+    ; Stack locals:
+    ;   [rsp+0]  qword env_len
+    ;   [rsp+8]  dword node_end
+    ;   [rsp+12] dword found_gpu_id
+    ;   [rsp+16] dword found_minor
+    ;   [rsp+20] dword fallback_gpu_id
+    ;   [rsp+24] dword fallback_minor
 
-    ; 1. Read gpu_id from sysfs
-    mov edi,AT_FDCWD
-    lea rsi,[p_gpu_id]
-    mov edx,O_RDONLY
-    xor r10d,r10d
-    mov eax,SYS_openat
-    syscall
+    ; 1. Read /proc/self/environ for optional PLASM_KFD_NODE / PLASM_RENDER_NODE
+    lea rdi,[p_environ]
+    lea rsi,[env_buf]
+    mov edx,8191
+    call kfd_read_file
     test rax,rax
-    js .e1
-    mov r12,rax
-    mov rdi,r12
+    jns .env_ok
+    xor eax,eax
+.env_ok:
+    mov [rsp+0],rax
+    mov dword [rsp+12],0
+    mov dword [rsp+16],0
+    mov dword [rsp+20],0
+    mov dword [rsp+24],0
+
+    ; Check PLASM_KFD_NODE=<N> override
+    lea rdi,[env_buf]
+    mov rsi,[rsp+0]
+    lea rdx,[k_env_kfd_node]
+    call kfd_find_env
+    test rax,rax
+    jz .scan_all
+    mov rdi,rax
+    call parse_u32
+    mov r12d,eax                ; node_cur = N
+    mov [rsp+8],eax             ; node_end = N
+    jmp .node_lp
+.scan_all:
+    xor r12d,r12d               ; node_cur = 0
+    mov dword [rsp+8],15        ; node_end = 15
+
+    ; Dynamic KFD topology scan: prefer gfx_target_version == 120001 (gfx1201)
+.node_lp:
+    cmp r12d,[rsp+8]
+    ja .node_done
+
+    ; Read /sys/class/kfd/kfd/topology/nodes/<N>/gpu_id
+    lea rdi,[path_buf]
+    lea rsi,[p_kfd_nodes_pfx]
+    call kfd_copy_str
+    mov rdi,rax
+    mov esi,r12d
+    call kfd_fmt_u32
+    mov rdi,rax
+    lea rsi,[p_suf_gpu_id]
+    call kfd_copy_str
+
+    lea rdi,[path_buf]
     lea rsi,[sysfs_buf]
     mov edx,63
-    mov eax,SYS_read
-    syscall
+    call kfd_read_file
     test rax,rax
-    jle .e1
-    mov byte [sysfs_buf+rax],0
-    mov rdi,r12
-    mov eax,SYS_close
-    syscall
+    jle .node_next
     lea rdi,[sysfs_buf]
     call parse_u32
+    test eax,eax
+    jz .node_next
+    mov r13d,eax                ; cur_gpu_id
+
+    ; Read /sys/class/kfd/kfd/topology/nodes/<N>/properties
+    lea rdi,[path_buf]
+    lea rsi,[p_kfd_nodes_pfx]
+    call kfd_copy_str
+    mov rdi,rax
+    mov esi,r12d
+    call kfd_fmt_u32
+    mov rdi,rax
+    lea rsi,[p_suf_props]
+    call kfd_copy_str
+
+    lea rdi,[path_buf]
+    lea rsi,[props_buf]
+    mov edx,4095
+    call kfd_read_file
+    test rax,rax
+    jle .node_next
+
+    lea rdi,[props_buf]
+    lea rsi,[k_prop_drm_minor]
+    call kfd_parse_prop_u32
+    cmp rax,128
+    jl .node_next
+    mov r14d,eax                ; cur_minor
+
+    lea rdi,[props_buf]
+    lea rsi,[k_prop_gfx_ver]
+    call kfd_parse_prop_u32
+    cmp rax,120001
+    jne .save_fallback
+    mov [rsp+12],r13d           ; found_gpu_id
+    mov [rsp+16],r14d           ; found_minor
+    jmp .node_done
+.save_fallback:
+    cmp dword [rsp+20],0
+    jne .node_next
+    mov [rsp+20],r13d           ; fallback_gpu_id
+    mov [rsp+24],r14d           ; fallback_minor
+.node_next:
+    inc r12d
+    jmp .node_lp
+
+.node_done:
+    mov eax,[rsp+12]
+    mov r14d,[rsp+16]
+    test eax,eax
+    jnz .have_node
+    mov eax,[rsp+20]
+    mov r14d,[rsp+24]
+    test eax,eax
+    jz .e1
+.have_node:
     mov [gpu_id],eax
 
     ; 2. Open /dev/kfd
@@ -261,9 +529,23 @@ kfd_init:
     js .e2
     mov [fd_kfd],eax
 
-    ; 3. Open /dev/dri/renderD130
+    ; 3. Open /dev/dri/renderD<minor> (or PLASM_RENDER_NODE override)
+    lea rdi,[env_buf]
+    mov rsi,[rsp+0]
+    lea rdx,[k_env_render_node]
+    call kfd_find_env
+    test rax,rax
+    jnz .use_env_render
+    lea rdi,[render_path_buf]
+    lea rsi,[p_render_pfx]
+    call kfd_copy_str
+    mov rdi,rax
+    mov esi,r14d
+    call kfd_fmt_u32
+    lea rax,[render_path_buf]
+.use_env_render:
     mov edi,AT_FDCWD
-    lea rsi,[p_render]
+    mov rsi,rax
     mov edx,O_RDWR | O_CLOEXEC
     xor r10d,r10d
     mov eax,SYS_openat
@@ -493,8 +775,12 @@ kfd_init:
       jmp .ret
 .e12: mov rax,-12
 .ret:
+    add rsp,32
+    pop r15
+    pop r14
     pop r13
     pop r12
+    pop rbp
     pop rbx
     ret
 
@@ -750,6 +1036,9 @@ kfd_kick:
 kfd_sync:
     push rbx
     push r12
+    push r13
+    push r14
+    sub rsp,40                  ; [rsp+0] = ts_start (16B), [rsp+16] = ts_now (16B)
 
     mov r12,[fence_seq]
     inc r12
@@ -805,19 +1094,37 @@ kfd_sync:
     sfence
 
     mov rbx,[va_sig]
-    mov rcx,500000000
+    mov r13,r10                 ; preserve wptr_val across syscalls
+    mov edi,CLOCK_MONOTONIC
+    lea rsi,[rsp]               ; &ts_start
+    mov eax,SYS_clock_gettime
+    syscall
+    xor r14d,r14d               ; spin counter
 .wait:
     cmp qword [rbx],r12
     jae .done
-    test ecx,0xFFFFF
-    jnz .no_reknock
+    inc r14d
+    test r14d,0xFFFF
+    jnz .spin_pause
+    ; Every 65,536 iterations (~5-10 ms): check 15s wall-clock timeout
+    mov edi,CLOCK_MONOTONIC
+    lea rsi,[rsp+16]            ; &ts_now
+    mov eax,SYS_clock_gettime
+    syscall
+    mov rax,[rsp+16]            ; ts_now.tv_sec
+    sub rax,[rsp]               ; - ts_start.tv_sec
+    cmp rax,15
+    jge .timeout
+    ; Every 1,048,576 iterations: re-knock BAR2 doorbell
+    test r14d,0xFFFFF
+    jnz .spin_pause
     mov rax,[doorbell_ptr]
-    mov [rax],r10
+    mov [rax],r13
     sfence
-.no_reknock:
+.spin_pause:
     pause
-    dec rcx
-    jnz .wait
+    jmp .wait
+.timeout:
     ; Debug: print rptr, wptr, cur_sig, exp_seq on timeout
     mov rax,[va_ptrs]
     mov rdi,[rax+0x40]
@@ -835,6 +1142,9 @@ kfd_sync:
     mov dword [queued_disps],0
     xor eax,eax
 .ret:
+    add rsp,40
+    pop r14
+    pop r13
     pop r12
     pop rbx
     ret

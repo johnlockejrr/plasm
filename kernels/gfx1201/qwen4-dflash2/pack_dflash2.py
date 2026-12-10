@@ -224,8 +224,9 @@ def pack_model(safetensors_path: str, out_path: str, quant: str, codebooks_path:
 
 
 if __name__ == "__main__":
+    model_dir = os.environ.get("PLASM_MODEL_DIR", "models")
     ap = argparse.ArgumentParser()
-    ap.add_argument("--input", default="/home/anush/github/plasm/models/qwen4-dflash2/model.safetensors")
+    ap.add_argument("--input", default=os.path.join(model_dir, "qwen4-dflash2/model.safetensors"))
     ap.add_argument("--out", required=True)
     ap.add_argument("--quant", choices=["q4_0", "q8_0"], default="q4_0")
     ap.add_argument("--codebooks", default=None)

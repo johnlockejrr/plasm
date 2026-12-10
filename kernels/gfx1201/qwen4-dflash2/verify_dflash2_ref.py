@@ -254,10 +254,11 @@ def cosine_sim(a: np.ndarray, b: np.ndarray) -> float:
 
 
 def main():
+    model_dir = os.environ.get("PLASM_MODEL_DIR", "models")
     ap = argparse.ArgumentParser()
-    ap.add_argument("--safetensors", default="/home/anush/github/plasm/models/qwen4-dflash2/model.safetensors")
-    ap.add_argument("--q4", default="/home/anush/github/plasm/models/qwen4-dflash2/dflash2_q4_0.bin")
-    ap.add_argument("--q8", default="/home/anush/github/plasm/models/qwen4-dflash2/dflash2_q8_0.bin")
+    ap.add_argument("--safetensors", default=os.path.join(model_dir, "qwen4-dflash2/model.safetensors"))
+    ap.add_argument("--q4", default=os.path.join(model_dir, "qwen4-dflash2/dflash2_q4_0.bin"))
+    ap.add_argument("--q8", default=os.path.join(model_dir, "qwen4-dflash2/dflash2_q8_0.bin"))
     ap.add_argument("--dump-dir", default=None)
     ap.add_argument("--ctx-len", type=int, default=16)
     args = ap.parse_args()

@@ -3,6 +3,7 @@
 on actual RadixArk/Qwen4-35B-A3B-Dflash2 weights (model.safetensors).
 """
 import json
+import os
 import struct
 import sys
 import numpy as np
@@ -81,7 +82,9 @@ def cos_sim(a: np.ndarray, b: np.ndarray) -> float:
 
 
 def main():
-    path = sys.argv[1] if len(sys.argv) > 1 else "/home/anush/github/plasm/models/qwen4-dflash2/model.safetensors"
+    default_path = os.path.join(os.environ.get("PLASM_MODEL_DIR", "models"),
+                                "qwen4-dflash2/model.safetensors")
+    path = sys.argv[1] if len(sys.argv) > 1 else default_path
     with open(path, "rb") as f:
         hdr_len = struct.unpack("<Q", f.read(8))[0]
         hdr = json.loads(f.read(hdr_len).decode("utf-8"))

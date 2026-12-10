@@ -51,8 +51,8 @@ extern tok_print
 extern g_tok_im_end
 
 section .rodata
-def_s1:         db '/home/anush/github/plasm/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf',0
-def_s2:         db '/home/anush/github/plasm/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf',0
+rel_s1:         db 'qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf',0
+rel_s2:         db 'qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf',0
 def_prompt:     db 'Explain in two short sentences what a GPU is.',0
 
 m_banner:       db '=== QWEN4-35B-A3B PURE-NASM RDNA4 (gfx1201) ZERO-LIBC /dev/kfd ENGINE ===',10,0
@@ -158,6 +158,8 @@ mtp_steps:      resq 1
 ts_start:       resq 2
 ts_end:         resq 2
 dec_buf:        resb 32
+path_s1:        resb 512
+path_s2:        resb 512
 
 section .text
 global _start
@@ -2504,6 +2506,8 @@ qwen4_forward_batch4:
     mov rdi,0xE022
     jmp fatal
 
+%include "../model_paths.inc"
+
 ; ============================================================================
 ; _start
 ; ============================================================================
@@ -2511,13 +2515,41 @@ _start:
     lea rdi,[m_banner]
     call kfd_print_str
 
-    ; Optional argv[1] = prompt
+    ; Parse argv: [--model-dir <dir>] [prompt]
     lea r12,[def_prompt]
-    mov rax,[rsp]               ; argc
-    cmp rax,2
-    jb .no_arg
-    mov r12,[rsp+16]            ; argv[1]
-.no_arg:
+    xor ebx,ebx                 ; positional arg count
+    mov r13,[rsp]               ; argc
+    mov r14d,1                  ; i = 1
+.arg_lp:
+    cmp r14,r13
+    jae .args_done
+    mov r15,[rsp + 8 + r14*8]   ; argv[i]
+    mov rdi,r15
+    lea rsi,[mp_s_opt_model_dir]
+    call mp_str_eq
+    test eax,eax
+    jz .arg_pos
+    inc r14
+    cmp r14,r13
+    jae .arg_bad_mdir
+    mov rdi,[rsp + 8 + r14*8]
+    call mp_set_model_dir
+    jmp .arg_next
+.arg_bad_mdir:
+    lea rdi,[mp_m_bad_model_dir]
+    call kfd_print_str
+    mov edi,1
+    mov eax,SYS_exit
+    syscall
+.arg_pos:
+    test ebx,ebx
+    jnz .arg_next
+    mov r12,r15
+    inc ebx
+.arg_next:
+    inc r14
+    jmp .arg_lp
+.args_done:
 
     call kfd_init
     test rax,rax
@@ -2634,8 +2666,14 @@ _start:
     rep stosq
 
     ; Load both GGUF shards (uploads 21.7 GiB to VRAM + mmaps 11.5 GiB Shard 2)
-    lea rdi,[def_s1]
-    lea rsi,[def_s2]
+    lea rdi,[path_s1]
+    lea rsi,[rel_s1]
+    call mp_resolve_path
+    lea rdi,[path_s2]
+    lea rsi,[rel_s2]
+    call mp_resolve_path
+    lea rdi,[path_s1]
+    lea rsi,[path_s2]
     call qwen4_load_models
 
     ; Warm up AQL queue (1 empty BARRIER_AND) so first prefill packet never hits cold MES wakeup
