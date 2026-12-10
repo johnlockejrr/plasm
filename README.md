@@ -148,3 +148,8 @@ flowchart TD
 ## License
 
 [MIT](LICENSE)
+
+## gfx1151 (Strix Halo) port
+
+`kernels/gfx1151/` is a generated port of `kernels/gfx1201/` for RDNA 3.5 — see
+`kernels/gfx1151/README.md` for status (dense and qwen4 hardware-verified; the INT8 WMMA kernels of exl3/dflash2 are ported through a layout bridge and still need a hardware test; FP8 WMMA has no gfx11 equivalent).
