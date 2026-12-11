@@ -39,4 +39,20 @@ The model is loaded once at start-up and stays resident. One request runs at a t
   `thinking.type="disabled"` (Anthropic); reasoning comes back as `reasoning_content` / a `thinking` block.
 * Context: `/v1/models` reports `max_model_len`; an over-long request gets HTTP 400 `context_length_exceeded`;
   `/v1/messages/count_tokens` counts prompt tokens. Conversation compaction is the client's job.
-* Not supported yet: tool calls, images, `n > 1`, logprobs.
+* Tool calls: OpenAI `tools` / `tool_calls` / `role:"tool"` and Anthropic `tools` / `tool_use` / `tool_result`, streaming
+  included. The model's `<tool_call>` output is parsed in both the JSON and the `<function=..><parameter=..>` styles
+  (argument types are coerced from the tool's JSON schema). `tool_choice` supports `none`; `required` / a named tool
+  are treated as `auto` (no constrained decoding yet).
+* Not supported yet: images, `n > 1`, logprobs, constrained / JSON-schema decoding.
+
+## Operations
+
+* `GET /metrics` (Prometheus): requests by endpoint/status, prompt/completion tokens, finish reasons, queue depth,
+  running requests, TTFT, decode tokens/s, tokens per speculative step (speculation acceptance), queue wait.
+* `GET /props`: model, context window, engine protocol info, queue state, the sampling profiles in effect.
+* `POST /tokenize` `{"prompt":...}` or `{"messages":[...]}` and `POST /detokenize` `{"tokens":[...]}`.
+* Logs: one JSON object per finished generation (`event: generation`, request id, token counts, queue/TTFT/total ms,
+  tok/s, tokens per step) and per aborted request; `--log-level`, `--log-file`. Every response carries `x-request-id`
+  (your own is echoed back).
+* Back-pressure: one request runs at a time, up to `--max-queue` (default 16) wait; more get HTTP 429 with `Retry-After`.
+  A client that disconnects while waiting or generating frees the engine.
