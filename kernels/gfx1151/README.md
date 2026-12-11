@@ -28,7 +28,7 @@ NOT verified: anything that actually runs on the GPU. Expect first-run bugs.
 | `kfd_smoke` | ported, **hardware PASS** |
 | `dense` | ported, no WMMA, **hardware PASS (8/8 kernels)** |
 | `qwen4` | ported, no WMMA, **hardware PASS (end-to-end generation)** |
-| `qwen4-dflash2` | **hardware PASS** (end-to-end generation). `q4_kernels/k_gemv_q4_0_b16_wmma` has the INT8 WMMA bridge but no engine builds or calls it, so it is only statically verified; the FP8 kernel `k_df_wmma_fp4_b8` is left out (FP8 WMMA does not exist on gfx11) |
+| `qwen4-dflash2` | **hardware PASS** (end-to-end generation). `q4_kernels/k_gemv_q4_0_b16_wmma` has the INT8 WMMA bridge but no engine builds or calls it, but its standalone test passes on hardware (16 tokens x 128 rows, K=512, max rel err 1.5e-7); the FP8 kernel `k_df_wmma_fp4_b8` is left out (FP8 WMMA does not exist on gfx11) |
 | `qwen4-exl3` | builds; all 13 `k_exl3_i8_*` / `k_head_screen_*_wmma` kernels use the INT8 WMMA bridge (**hardware PASS, B=8 and B=16**) |
 | `dflash-fp4` | not copied (HIP/OpenCL FP8 benchmarks, no gfx11 equivalent) |
 
@@ -74,6 +74,13 @@ better choice on this machine. With the CPU drafter (`--draft cpu`) B=8 reaches 
   `ctl_stack_size` from the KFD node (the kernel requires exact/≥ values);
   `RELEASE_MEM` adds GLM_WB|GLM_INV; `CS_PARTIAL_FLUSH` = 0x407;
   VRAM requests retry as GTT when the BIOS carve-out is too small.
+
+## Testing `k_gemv_q4_0_b16_wmma` on its own
+
+No engine builds this kernel, so it has its own hardware test (16 tokens x 128 rows, K=512, against a
+float64 reference; a wrong token/row layout prints which tokens are off; **hardware PASS**, max rel err 1.5e-7):
+
+    cd kernels/gfx1151/qwen4-dflash2 && make -f Makefile_wmma_test test
 
 ## Performance notes / experiment: SMEM waits
 
