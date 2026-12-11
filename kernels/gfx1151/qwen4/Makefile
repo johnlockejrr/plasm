@@ -2,9 +2,9 @@ BUILD := build
 MTP_K ?= 3
 # experiments for the host layer, e.g. make NASM_EXTRA='-DPLASM_BAR_ALL -DPLASM_GCR_BAR=0x103C0'
 NASM_EXTRA ?=
-# KV cache element type: f32 (default until validated on hardware) or f16 (half the memory and attention traffic).
-# Changing it needs a 'make clean'.   make KV_TYPE=f16
-KV_TYPE ?= f32
+# KV cache element type: f16 (default: half the memory, split-KV attention) or f32 (old 4-byte cache).
+# Changing it needs a 'make clean'.   make KV_TYPE=f32
+KV_TYPE ?= f16
 ifeq ($(KV_TYPE),f16)
 KVDEF := -DKV_F16
 else ifeq ($(KV_TYPE),f32)
