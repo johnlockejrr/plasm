@@ -67,6 +67,10 @@ m_stats_mtp:    db '  MTP steps: ',0
 m_stats_acc:    db '  Avg tok/step (x100): ',0
 m_fail:         db 'QWEN4-KFD FAIL code=0x',0
 m_nl:           db 10,0
+%ifdef PLASM_SNAP_VERIFY
+m_snap_ok:      db 'SNAPCOPY OK',10,0
+m_snap_bad:     db 'SNAPCOPY MISMATCH',10,0
+%endif
 s_opt_serve:    db '--serve',0
 
 %macro INCBIN_K 2
@@ -3602,16 +3606,42 @@ serve_sample_verify:
     ret
 
 
+%ifdef PLASM_SNAP_VERIFY
+%ifndef PLASM_SNAP_SYNC
+%define PLASM_SNAP_SYNC 1
+%endif
+%endif
+
 ; ---------------------------------------------------------------------------
 ; Prefix cache (serve mode)
 ; ---------------------------------------------------------------------------
 ; snap_copy(rdi = dst, rsi = src): copy one 64 MiB state slot on the GPU queue
+; Debug builds: -DPLASM_SNAP_SYNC waits for the copy to finish; -DPLASM_SNAP_VERIFY also compares dst with src on the CPU
+; and prints SNAPCOPY OK / SNAPCOPY MISMATCH to the engine log.
 snap_copy:
+%ifdef PLASM_SNAP_SYNC
+    push rdi
+    push rsi
+%endif
     ALLOC_KA r9
     mov [r9+0x00],rdi
     mov [r9+0x08],rsi
     mov dword [r9+0x10],(ST_SLOT_STRIDE/4)
     ENQ KSLOT_COPY_F32, (ST_SLOT_STRIDE/16), 256, 0, 1
+%ifdef PLASM_SNAP_SYNC
+    call kfd_sync
+    pop rsi                     ; src
+    pop rdi                     ; dst
+%ifdef PLASM_SNAP_VERIFY
+    mov ecx,(ST_SLOT_STRIDE/8)
+    repe cmpsq
+    lea rdi,[m_snap_ok]
+    je .say
+    lea rdi,[m_snap_bad]
+.say:
+    call kfd_print_str
+%endif
+%endif
     ret
 
 ; snap_next_pos -> eax = smallest requested snapshot position > r14d and < r13d, else 0x7fffffff
