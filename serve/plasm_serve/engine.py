@@ -83,7 +83,7 @@ class Engine:
         except subprocess.TimeoutExpired:
             self.proc.terminate()
 
-    def generate(self, prompt_ids, params: SamplingParams, max_new, stop_ids=(), top_k_cands=64, stats=None):
+    def generate(self, prompt_ids, params: SamplingParams, max_new, stop_ids=(), top_k_cands=64, stats=None, trace=None):
         """Yield token ids.  Stops at max_new, a stop id (not yielded) or on GeneratorExit
         (cancels the engine).  `stats` (dict) receives engine DONE info."""
         params.validate()
@@ -125,6 +125,8 @@ class Engine:
                             lg = struct.unpack("<%df" % k, struct.pack("<%dI" % k, *raw[1::2]))
                             cands.append((ids, lg))
                             off += 8 * k
+                        if trace is not None:
+                            trace(drafts, cands)
                         if nd == 0:
                             emitted = [sample(cands[0][0], cands[0][1], state).token]
                         else:
