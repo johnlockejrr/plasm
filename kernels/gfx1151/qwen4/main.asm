@@ -67,6 +67,7 @@ m_stats_mtp:    db '  MTP steps: ',0
 m_stats_acc:    db '  Avg tok/step (x100): ',0
 m_fail:         db 'QWEN4-KFD FAIL code=0x',0
 m_nl:           db 10,0
+s_opt_serve:    db '--serve',0
 
 %macro INCBIN_K 2
 align 64
@@ -138,6 +139,8 @@ INCBIN_K bk_argmax_partials,"build/k_argmax_partials.bin"
 INCBIN_K bk_gqa_gate_fast, "build/k_gqa_gate_fast.bin"
 INCBIN_K bk_gemv_q8_b4_k256,"build/k_gemv_q8_b4_k256.bin"
 INCBIN_K bk_gemv_q8_b4_k8192,"build/k_gemv_q8_b4_k8192.bin"
+INCBIN_K bk_topk_s1,"build/k_topk_s1.bin"
+INCBIN_K bk_topk_s2,"build/k_topk_s2.bin"
 
 section .bss
 align 16
@@ -155,6 +158,23 @@ g_h_mtp_ptr:    resq 1          ; GPU VA of post-L39 h for next MTP Draft 1
 tok_hist:       resd Q4_MAX_SEQ
 batch_toks:     resd 6          ; [t0, d1, d2, d3, d4, d5]
 mtp_steps:      resq 1
+; --- serve mode (see docs/SERVE_DESIGN.md) ---
+g_serve:        resb 1          ; 1 = resident request loop on fds 3 (in) / 4 (out)
+g_sample:       resb 1          ; 1 = current request is sampled by the frontend (candidates exchange)
+g_cand_now:     resb 1          ; 1 = forward_token must also produce top-K candidates
+g_cancel:       resb 1
+g_shutdown:     resb 1
+alignb 4
+g_proto_in:     resd 1
+g_proto_out:    resd 1
+g_max_new:      resd 1
+g_topk_k:       resd 1
+g_frame_hdr:    resd 2
+g_frame_len:    resd 1
+g_pollfd:       resd 2
+g_tok_out:      resd 1
+g_req_buf:      resb (16 + Q4_MAX_SEQ*4)
+g_out_buf:      resb 4096
 ts_start:       resq 2
 ts_end:         resq 2
 dec_buf:        resb 32
@@ -1210,6 +1230,12 @@ qwen4_forward_token:
     lea rdx,[rbx+ACT_ARGMAX_IDX]
     mov [r9+0x10],rdx
     ENQ KSLOT_ARGMAX_S2, 256, 256, 2048, 1
+
+    cmp byte [g_cand_now],0
+    je .no_cand1
+    mov edi,1
+    call enq_topk_rows
+.no_cand1:
 
     ; Single GPU sync per token!
     call kfd_sync
@@ -2417,6 +2443,8 @@ qwen4_forward_batch4:
 
     ; 5. B3: Chunked R=128 248K Q4_0 LM Head (1940 WGs, 577 GB/s!) + 1-dispatch Stage-2 Argmax!
 %if B_VERIFY == 4
+    cmp byte [g_sample],0
+    jne .b4_head_sample
     ALLOC_KA r9
     lea rdx,[rbx+ACT_ARGMAX_VAL]
     mov [r9+0x00],rdx
@@ -2443,6 +2471,22 @@ qwen4_forward_batch4:
     mov dword [r9+0x18],1940
     mov dword [r9+0x1C],0
     ENQ KSLOT_ARGMAX_PARTIALS, (4*256), 256, 2048, 1
+    jmp .b4_head_done
+.b4_head_sample:
+    ; Sampled request: materialise the full logits of all B_VERIFY rows, then extract
+    ; the exact top-K candidates of every row on the GPU (k_topk_s1 / k_topk_s2).
+    lea rdi,[rbx+ACT_LOGITS]
+    mov rsi,[g_output_w]
+    lea rdx,[rbx+ACT_CUR_Q8]
+    mov ecx,Q4_N_VOCAB
+    mov r8d,Q4_N_EMBD
+    mov r9d,1
+    mov eax,(Q4_N_VOCAB * 4)
+    mov r10d,2560
+    call run_gemv_q4_0_b4
+    mov edi,B_VERIFY
+    call enq_topk_rows
+.b4_head_done:
 %else
     lea rdi,[rbx+ACT_LOGITS]
     mov rsi,[g_output_w]
@@ -2512,6 +2556,8 @@ qwen4_forward_batch4:
 ; _start
 ; ============================================================================
 _start:
+    mov dword [g_max_new],80
+    mov dword [g_topk_k],64
     lea rdi,[m_banner]
     call kfd_print_str
 
@@ -2524,6 +2570,14 @@ _start:
     cmp r14,r13
     jae .args_done
     mov r15,[rsp + 8 + r14*8]   ; argv[i]
+    mov rdi,r15
+    lea rsi,[s_opt_serve]
+    call mp_str_eq
+    test eax,eax
+    jz .not_serve
+    mov byte [g_serve],1
+    jmp .arg_next
+.not_serve:
     mov rdi,r15
     lea rsi,[mp_s_opt_model_dir]
     call mp_str_eq
@@ -2641,6 +2695,8 @@ _start:
     LOAD_K KSLOT_GQA_GATE_FAST,    bk_gqa_gate_fast
     LOAD_K KSLOT_GEMV_Q8_B4_K256,  bk_gemv_q8_b4_k256
     LOAD_K KSLOT_GEMV_Q8_B4_K8192, bk_gemv_q8_b4_k8192
+    LOAD_K KSLOT_TOPK_S1,          bk_topk_s1
+    LOAD_K KSLOT_TOPK_S2,          bk_topk_s2
 
     ; Allocate 512 MiB VRAM state + activation + 5-slot checkpoint ring
     mov rdi,ST_TOTAL_SIZE
@@ -2682,6 +2738,9 @@ _start:
     ; Initialize BPE tokenizer & encode chat prompt
     call tok_init
 
+    cmp byte [g_serve],0
+    jne serve_start
+
     lea rdi,[m_prompt_hdr]
     call kfd_print_str
     mov rdi,r12
@@ -2694,12 +2753,18 @@ _start:
     call tok_encode_chat_prompt
     mov r13,rax                 ; n_prompt
 
+.have_prompt:
     lea rdi,[m_prefill]
     call kfd_print_str
 
     ; Prefill prompt tokens (pos = 0 .. n_prompt - 1)
     xor r14d,r14d               ; pos
 .pf_lp:
+    lea rax,[r14+1]
+    cmp rax,r13
+    sete al
+    and al,[g_sample]
+    mov [g_cand_now],al
     mov edi,[tok_hist+r14*4]
     mov esi,r14d
     call qwen4_forward_token
@@ -2735,7 +2800,19 @@ _start:
 
     ; === MTP=3 Speculative Decode Loop (100% Exact Greedy!) ===
     xor r12d,r12d               ; decoded count
+    cmp byte [g_sample],0
+    je .dec_lp
+    call serve_sample_first     ; frontend samples t_0 from the prefill logits
+    cmp eax,-1
+    je .dec_done
+    mov r15d,eax
 .dec_lp:
+    cmp byte [g_serve],0
+    je .no_poll
+    call serve_poll_cancel      ; eax = 1 -> client cancelled
+    test eax,eax
+    jnz .dec_done
+.no_poll:
     cmp r15d,Q4_EOS_ID
     je .dec_done
     cmp r15d,[g_tok_im_end]
@@ -2747,9 +2824,9 @@ _start:
     mov [tok_hist+r14*4],r15d
     mov [batch_toks+0],r15d
     mov edi,r15d
-    call tok_print
+    call emit_token
     inc r12d
-    cmp r12d,80
+    cmp r12d,[g_max_new]
     jae .dec_done
 
     ; Draft d_1 .. d_{MTP_K} using blk.40 (MTP)
@@ -2780,6 +2857,12 @@ _start:
     mov esi,r14d
     call qwen4_forward_batch4
     inc qword [mtp_steps]
+    cmp byte [g_sample],0
+    je .no_sv
+    call serve_sample_verify    ; frontend samples; fills KSLOT_HOST_ARGMAX[0..B-1]
+    cmp eax,-1
+    je .dec_done
+.no_sv:
 
     ; Count accepted drafts k (0..MTP_K) in ebx
     mov r8,[g_arena]
@@ -2810,12 +2893,12 @@ _start:
     push rbx
     push r8
     mov edi,eax
-    call tok_print
+    call emit_token
     pop r8
     pop rbx
     pop rcx
     inc r12d
-    cmp r12d,80
+    cmp r12d,[g_max_new]
     jae .dec_done
     inc ecx
     jmp .emit_lp
@@ -2920,6 +3003,9 @@ _start:
     lea rdi,[m_nl]
     call kfd_print_str
 
+    cmp byte [g_serve],0
+    jne serve_finish_request
+
     call kfd_fini
     xor edi,edi
     mov eax,SYS_exit
@@ -2931,3 +3017,498 @@ _start:
 .e_alloc:
     mov rdi,0xE101
     jmp fatal
+
+; ============================================================================
+; Serve mode: resident request loop (docs/SERVE_DESIGN.md)
+;   protocol on fd 3 (requests in) / fd 4 (responses out), frames = u32 type, u32 len, payload
+;   in : 1 REQUEST {flags, max_new, K, n, ids[n]}   2 ACCEPT {n, toks[n]}   3 CANCEL   4 SHUTDOWN
+;   out: 10 READY {ver, vocab, max_k, max_ctx}  11 CANDS {npos, K, ndrafts, drafts[], npos*K*(id,f32)}
+;        12 TOKEN {tok}   13 DONE {reason(0 stop,1 length,2 cancel), n, ms, steps}   14 ERROR {code}
+; ============================================================================
+%define FR_REQUEST   1
+%define FR_ACCEPT    2
+%define FR_CANCEL    3
+%define FR_SHUTDOWN  4
+%define FR_READY     10
+%define FR_CANDS     11
+%define FR_TOKEN     12
+%define FR_DONE      13
+%define FR_ERROR     14
+%define SYS_poll     7
+%define SRV_MAX_K    64
+%define REQ_HDR      16
+
+; io_write_all(edi = fd, rsi = buf, rdx = len) -> eax = 0 ok / -1
+io_write_all:
+    push rbx
+    mov ebx,edi
+.lp:
+    test rdx,rdx
+    jz .ok
+    mov edi,ebx
+    mov eax,SYS_write
+    syscall
+    test rax,rax
+    jle .fail
+    add rsi,rax
+    sub rdx,rax
+    jmp .lp
+.ok:
+    xor eax,eax
+    pop rbx
+    ret
+.fail:
+    mov eax,-1
+    pop rbx
+    ret
+
+; io_read_all(edi = fd, rsi = buf, rdx = len) -> eax = 0 ok / -1 (EOF or error)
+io_read_all:
+    push rbx
+    mov ebx,edi
+.lp:
+    test rdx,rdx
+    jz .ok
+    mov edi,ebx
+    mov eax,SYS_read
+    syscall
+    test rax,rax
+    jle .fail
+    add rsi,rax
+    sub rdx,rax
+    jmp .lp
+.ok:
+    xor eax,eax
+    pop rbx
+    ret
+.fail:
+    mov eax,-1
+    pop rbx
+    ret
+
+; send_frame(edi = type, rsi = payload, edx = len)
+send_frame:
+    push r12
+    push r13
+    mov [g_frame_hdr],edi
+    mov [g_frame_hdr+4],edx
+    mov r12,rsi
+    mov r13d,edx
+    mov edi,[g_proto_out]
+    lea rsi,[g_frame_hdr]
+    mov edx,8
+    call io_write_all
+    test eax,eax
+    jnz .out
+    test r13d,r13d
+    jz .out
+    mov edi,[g_proto_out]
+    mov rsi,r12
+    mov edx,r13d
+    call io_write_all
+.out:
+    pop r13
+    pop r12
+    ret
+
+; recv_frame(rsi = buf, edx = maxlen) -> eax = type, or -1 on EOF / error / oversize; [g_frame_len] = len
+recv_frame:
+    push r12
+    push r13
+    mov r12,rsi
+    mov r13d,edx
+    mov edi,[g_proto_in]
+    lea rsi,[g_frame_hdr]
+    mov edx,8
+    call io_read_all
+    test eax,eax
+    jnz .bad
+    mov eax,[g_frame_hdr+4]
+    mov [g_frame_len],eax
+    cmp eax,r13d
+    ja .bad
+    test eax,eax
+    jz .ok
+    mov edi,[g_proto_in]
+    mov rsi,r12
+    mov edx,eax
+    call io_read_all
+    test eax,eax
+    jnz .bad
+.ok:
+    mov eax,[g_frame_hdr]
+    pop r13
+    pop r12
+    ret
+.bad:
+    mov eax,-1
+    pop r13
+    pop r12
+    ret
+
+; emit_token(edi = tok): stdout text in normal mode, TOKEN frame in serve mode. Preserves rbx, r8, r12-r15.
+emit_token:
+    cmp byte [g_serve],0
+    jne .serve
+    jmp tok_print
+.serve:
+    mov [g_tok_out],edi
+    lea rsi,[g_tok_out]
+    mov edi,FR_TOKEN
+    mov edx,4
+    jmp send_frame
+
+; serve_poll_cancel -> eax = 1 if the client sent CANCEL / SHUTDOWN or closed the pipe
+serve_poll_cancel:
+    mov eax,[g_proto_in]
+    mov [g_pollfd],eax
+    mov dword [g_pollfd+4],1    ; events = POLLIN, revents = 0
+    lea rdi,[g_pollfd]
+    mov esi,1
+    xor edx,edx
+    mov eax,SYS_poll
+    syscall
+    test eax,eax
+    jle .no
+    lea rsi,[g_req_buf]
+    mov edx,64
+    call recv_frame
+    cmp eax,FR_CANCEL
+    je .yes
+    cmp eax,FR_SHUTDOWN
+    je .shut
+    cmp eax,-1
+    je .shut
+.no:
+    xor eax,eax
+    ret
+.shut:
+    mov byte [g_shutdown],1
+.yes:
+    mov byte [g_cancel],1
+    mov eax,1
+    ret
+
+; enq_topk_rows(edi = nrows): enqueue k_topk_s1 / k_topk_s2 for logits rows 0..nrows-1
+; (rows at ACT_LOGITS + row*Q4_N_VOCAB*4); results land in the arena at KSLOT_HOST_TOPK + row*0x400.
+enq_topk_rows:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12d,edi
+    mov rbx,[g_state]
+    xor r13d,r13d
+.s1:
+    ALLOC_KA r9
+    mov rdx,r13
+    shl rdx,18                  ; row * 0x40000 (stage-1 scratch per row)
+    lea rax,[rbx+rdx]
+    lea rcx,[rax+ACT_TOPK_VAL]
+    mov [r9+0x00],rcx
+    lea rcx,[rax+ACT_TOPK_IDX]
+    mov [r9+0x08],rcx
+    imul rdx,r13,(Q4_N_VOCAB * 4)
+    lea rcx,[rbx+rdx+ACT_LOGITS]
+    mov [r9+0x10],rcx
+    mov dword [r9+0x18],Q4_N_VOCAB
+    mov eax,[g_topk_k]
+    mov [r9+0x1C],eax
+    test r13d,r13d
+    jnz .s1_nb
+    ENQ KSLOT_TOPK_S1, (256*256), 256, 2048, 1
+    jmp .s1_next
+.s1_nb:
+    ENQ KSLOT_TOPK_S1, (256*256), 256, 2048, 0
+.s1_next:
+    inc r13d
+    cmp r13d,r12d
+    jb .s1
+    xor r13d,r13d
+.s2:
+    ALLOC_KA r9
+    mov rdx,r13
+    shl rdx,10                  ; row * 0x400 (host result slot)
+    mov rax,[g_arena]
+    lea rax,[rax+rdx+KSLOT_HOST_TOPK]
+    mov [r9+0x00],rax
+    add rax,0x100
+    mov [r9+0x08],rax
+    mov rdx,r13
+    shl rdx,18
+    lea rax,[rbx+rdx]
+    lea rcx,[rax+ACT_TOPK_VAL]
+    mov [r9+0x10],rcx
+    lea rcx,[rax+ACT_TOPK_IDX]
+    mov [r9+0x18],rcx
+    mov eax,[g_topk_k]
+    mov [r9+0x20],eax
+    mov dword [r9+0x24],0
+    test r13d,r13d
+    jnz .s2_nb
+    ENQ KSLOT_TOPK_S2, 256, 256, 2048, 1
+    jmp .s2_next
+.s2_nb:
+    ENQ KSLOT_TOPK_S2, 256, 256, 2048, 0
+.s2_next:
+    inc r13d
+    cmp r13d,r12d
+    jb .s2
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; send_cands(edi = npos, esi = ndrafts): CANDS frame from the arena top-K rows; drafts = batch_toks[1..ndrafts]
+send_cands:
+    push rbx
+    push r12
+    push r13
+    mov r12d,edi
+    mov r13d,esi
+    mov ebx,[g_topk_k]
+    lea rdi,[g_out_buf]
+    mov [rdi],r12d
+    mov [rdi+4],ebx
+    mov [rdi+8],r13d
+    add rdi,12
+    xor ecx,ecx
+.dr:
+    cmp ecx,r13d
+    jae .dr_done
+    mov eax,[batch_toks+4+rcx*4]
+    stosd
+    inc ecx
+    jmp .dr
+.dr_done:
+    mov r8,[g_arena]
+    add r8,KSLOT_HOST_TOPK
+    xor r9d,r9d
+.pp:
+    cmp r9d,r12d
+    jae .pp_done
+    mov rax,r9
+    shl rax,10
+    lea rsi,[r8+rax]
+    xor ecx,ecx
+.rr:
+    cmp ecx,ebx
+    jae .rr_done
+    mov eax,[rsi+0x100+rcx*4]
+    stosd
+    mov eax,[rsi+rcx*4]
+    stosd
+    inc ecx
+    jmp .rr
+.rr_done:
+    inc r9d
+    jmp .pp
+.pp_done:
+    lea rsi,[g_out_buf]
+    mov rdx,rdi
+    sub rdx,rsi
+    mov edi,FR_CANDS
+    call send_frame
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; recv_accept -> eax = n tokens (tokens at g_req_buf+4), 0 on cancel / error
+recv_accept:
+    lea rsi,[g_req_buf]
+    mov edx,64
+    call recv_frame
+    cmp eax,FR_ACCEPT
+    jne .bad
+    mov eax,[g_req_buf]
+    cmp eax,B_VERIFY
+    ja .bad
+    ret
+.bad:
+    cmp eax,FR_CANCEL
+    je .cancel
+    mov byte [g_shutdown],1
+.cancel:
+    mov byte [g_cancel],1
+    xor eax,eax
+    ret
+
+; serve_sample_first -> eax = token sampled by the frontend from the prefill logits, -1 on cancel
+serve_sample_first:
+    mov edi,1
+    xor esi,esi
+    call send_cands
+    call recv_accept
+    cmp eax,1
+    jne .cancel
+    mov eax,[g_req_buf+4]
+    ret
+.cancel:
+    mov eax,-1
+    ret
+
+; serve_sample_verify -> eax = 0 ok / -1 cancel; fills KSLOT_HOST_ARGMAX[0..B_VERIFY-1] with the
+; frontend's emitted tokens (padding 0xFFFFFFFF) so the greedy accept logic yields k = n-1.
+serve_sample_verify:
+    mov edi,B_VERIFY
+    mov esi,MTP_K
+    call send_cands
+    call recv_accept
+    test eax,eax
+    jz .cancel
+    mov ecx,eax
+    lea r8d,[rcx-1]
+    xor esi,esi
+.chk:                           ; accepted drafts must equal the drafts we verified
+    cmp esi,r8d
+    jae .chk_done
+    mov eax,[g_req_buf+4+rsi*4]
+    cmp eax,[batch_toks+4+rsi*4]
+    jne .cancel
+    inc esi
+    jmp .chk
+.chk_done:
+    mov rdx,[g_arena]
+    add rdx,KSLOT_HOST_ARGMAX
+    xor esi,esi
+.fill:
+    cmp esi,B_VERIFY
+    jae .done
+    mov eax,0xFFFFFFFF
+    cmp esi,ecx
+    jae .st
+    mov eax,[g_req_buf+4+rsi*4]
+.st:
+    mov [rdx+rsi*4],eax
+    inc esi
+    jmp .fill
+.done:
+    xor eax,eax
+    ret
+.cancel:
+    mov byte [g_cancel],1
+    mov eax,-1
+    ret
+
+; serve_reset_state: same state initialisation as at engine start
+serve_reset_state:
+    mov rax,[g_state]
+    mov dword [g_cur_slot],0
+    lea rdx,[rax+ST_GDN_STATE]
+    mov [g_gdn_cur],rdx
+    lea rdx,[rax+ST_GDN_CONV]
+    mov [g_conv_cur],rdx
+    lea rdx,[rax+ST_PLE_CONV]
+    mov [g_ple_cur],rdx
+    lea rdx,[rax+ACT_H_MTP]
+    mov [g_h_mtp_ptr],rdx
+    mov qword [mtp_steps],0
+    mov rdi,rax
+    xor eax,eax
+    mov rcx,0x04000000 / 8
+    rep stosq
+    ret
+
+serve_start:
+    mov dword [g_proto_in],3
+    mov dword [g_proto_out],4
+    mov dword [g_out_buf],1
+    mov dword [g_out_buf+4],Q4_N_VOCAB
+    mov dword [g_out_buf+8],SRV_MAX_K
+    mov dword [g_out_buf+12],Q4_MAX_SEQ
+    lea rsi,[g_out_buf]
+    mov edi,FR_READY
+    mov edx,16
+    call send_frame
+
+serve_wait:
+    lea rsi,[g_req_buf]
+    mov edx,(REQ_HDR + Q4_MAX_SEQ*4)
+    call recv_frame
+    cmp eax,FR_REQUEST
+    je serve_request
+    cmp eax,FR_CANCEL
+    je serve_wait               ; stale cancel while idle
+    jmp serve_exit
+
+serve_request:
+    mov eax,[g_frame_len]
+    cmp eax,REQ_HDR
+    jb serve_bad_request
+    mov r13d,[g_req_buf+12]     ; n prompt tokens
+    test r13d,r13d
+    jz serve_bad_request
+    lea eax,[REQ_HDR + r13*4]
+    cmp eax,[g_frame_len]
+    jne serve_bad_request
+    mov ecx,[g_req_buf+4]       ; max_new
+    test ecx,ecx
+    jz serve_bad_request
+    lea eax,[r13 + rcx + 8]
+    cmp eax,Q4_MAX_SEQ
+    ja serve_bad_request
+    mov [g_max_new],ecx
+    mov eax,[g_req_buf+8]       ; K
+    test eax,eax
+    jnz .k_lo
+    mov eax,1
+.k_lo:
+    cmp eax,SRV_MAX_K
+    jbe .k_ok
+    mov eax,SRV_MAX_K
+.k_ok:
+    mov [g_topk_k],eax
+    mov eax,[g_req_buf]
+    and eax,1
+    mov [g_sample],al
+    lea rsi,[g_req_buf+REQ_HDR]
+    lea rdi,[tok_hist]
+    mov ecx,r13d
+    rep movsd
+    call serve_reset_state
+    mov byte [g_cancel],0
+    jmp _start.have_prompt      ; r13 = n_prompt
+
+serve_bad_request:
+    mov dword [g_out_buf],1
+    lea rsi,[g_out_buf]
+    mov edi,FR_ERROR
+    mov edx,4
+    call send_frame
+    jmp serve_wait
+
+; reached from _start.dec_done in serve mode: r12 = decoded tokens, r13 = elapsed ms
+serve_finish_request:
+    xor eax,eax
+    cmp byte [g_cancel],0
+    je .chk
+    mov eax,2
+    jmp .have
+.chk:
+    cmp r12d,[g_max_new]
+    jb .have
+    mov eax,1
+.have:
+    lea rdi,[g_out_buf]
+    mov [rdi],eax
+    mov [rdi+4],r12d
+    mov [rdi+8],r13d
+    mov rax,[mtp_steps]
+    mov [rdi+12],eax
+    lea rsi,[g_out_buf]
+    mov edi,FR_DONE
+    mov edx,16
+    call send_frame
+    cmp byte [g_shutdown],0
+    jne serve_exit
+    jmp serve_wait
+
+serve_exit:
+    call kfd_fini
+    xor edi,edi
+    mov eax,SYS_exit
+    syscall

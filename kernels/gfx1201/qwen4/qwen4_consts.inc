@@ -163,6 +163,9 @@ endstruc
 %define ACT_ARGMAX_VAL      0x22A00000  ; float[6 * 2048] (48 KiB: holds 4x1940 R=128 LM head partials!)
 %define ACT_ARGMAX_IDX      0x22A10000  ; u32[6 * 2048]   (48 KiB)
 %define ACT_ARGMAX_OUT      0x22A20000  ; u32[6]
+; GPU top-K candidate scratch (serve/sampling mode): per row 256 lists x 64 entries
+%define ACT_TOPK_VAL        0x22B00000  ; float[6 * 256 * 64] (1.5 MiB)
+%define ACT_TOPK_IDX        0x22C00000  ; u32[6 * 256 * 64]   (1.5 MiB)
 %define ST_TOTAL_SIZE       0x28000000  ; 640 MiB
 
 ; --- Executable Kernel & Kernarg GTT Arena (256 KiB = 0x40000) ---
@@ -214,6 +217,7 @@ endstruc
 %define KSLOT_HOST_EMB      0x30000     ; float[6 * 2048] (48 KiB) written by CPU
 %define KSLOT_HOST_PLE      0x3C000     ; float[6 * 2048] (48 KiB) written by CPU
 %define KSLOT_HOST_ARGMAX   0x48000     ; u32[6] read by CPU
+%define KSLOT_HOST_TOPK     0x20000     ; per row 0x400: f32 val[64] @+0, u32 idx[64] @+0x100 (arena, read by CPU)
 %define KSLOT_HC_UP_MIX_B4      0x49000     ; 4 KiB
 %define KSLOT_RTR_DEDUP_B4      0x4A000     ; 4 KiB
 %define KSLOT_MOE_GU_Q4K_B128   0x4C000     ; 4 KiB (B1: R=1 b128 Q4_K GU, 1.75x faster!)
@@ -231,6 +235,8 @@ endstruc
 %define KSLOT_GQA_GATE_FAST     0x58000     ; 4 KiB (VGPR-resident b128 GQA + sigmoid gate, 0 B LDS, 36 VGPRs)
 %define KSLOT_GEMV_Q8_B4_K256   0x59000     ; 4 KiB (4-row/Wave32 b128 Q8_0 B=4, K=256 hc_up, 0 B LDS)
 %define KSLOT_GEMV_Q8_B4_K8192  0x5A000     ; 4 KiB (8-wave b128 zero-K-loop Q8_0 B=4, K=8192 hc_dn, 128 B LDS)
+%define KSLOT_TOPK_S1           0x5B000     ; 4 KiB (serve: per-WG top-K, K <= 64)
+%define KSLOT_TOPK_S2           0x5C000     ; 4 KiB (serve: 256-way top-K merge)
 %define KSLOT_CODE_SIZE         0x60000     ; 384 KiB code arena
 %define KSLOT_KERNARG           0x4B000
 %define KSLOT_KERNARG_BASE  0x50000     ; 5632 * 128B = 704 KiB kernarg ring for B=6 async AQL
