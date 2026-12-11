@@ -82,14 +82,24 @@ float64 reference; a wrong token/row layout prints which tokens are off; **hardw
 
     cd kernels/gfx1151/qwen4-dflash2 && make -f Makefile_wmma_test test
 
+## Experiment: what does the WMMA B conversion cost?
+
+`-DR35_WMMA_NOCONV` skips the `v_permlanex16` / `v_cndmask` B conversion (results are WRONG, timing only).
+Compare the `verify=` microseconds per step of the normal and the experiment build:
+
+    cd kernels/gfx1151/qwen4-exl3
+    make -f Makefile_exl3 clean && make -f Makefile_exl3 int8 NASMDEFS=-DR35_WMMA_NOCONV
+    ./build_exl3/qwen4_exl3_int8_kfd --model-dir ../../../models "Explain in two sentences what a GPU does." 64
+    make -f Makefile_exl3 clean && make -f Makefile_exl3 int8         # back to the correct build
+
 ## Performance notes / experiment: SMEM waits
 
 gfx12 kernels use `s_wait_kmcnt(n)` with n > 0 to overlap scalar loads. SMEM returns out of order
-on gfx11, so the port always waits `lgkmcnt(0)`. Only `qwen4/kernels/k_moe_gu_q4k_r4.asm`
-(7 sites, also the copy in `qwen4-dflash2/q4_kernels`) and `qwen4-exl3/kernels/k_head_screen_2bit_b8.asm`
-(3 sites) use n > 0; every other wait is already 0. To bound what a smarter schedule could gain
-you can build once with the gfx12 counts (UNSAFE: may race, results must not be trusted without
-a token-exact comparison against the normal build):
+on gfx11, so the port always waits `lgkmcnt(0)`. Only two kernels in the tree have n > 0 sites:
+`k_moe_gu_q4k_r4` (7 sites, in `qwen4/kernels` and `qwen4-dflash2/q4_kernels`) is not built or used
+by any engine, and `qwen4-exl3/kernels/k_head_screen_2bit_b8.asm` (3 sites) is the only one that runs:
+the head screen is ~0.5 ms of a ~29 ms verify step, so there is nothing material to gain.
+An opt-in experiment is still available (UNSAFE: may race, results must not be trusted):
 
     make clean && make NASMDEFS=-DR35_UNSAFE_KMCNT      # experiment only
     make clean && make                                  # back to the safe build

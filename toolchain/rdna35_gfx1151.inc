@@ -646,6 +646,11 @@
 
 ; vdst (8 acc VGPRs), A slot, B = 2 VGPRs R_VSRC(n), src2 (R_VSRC(acc) or R_IMM(0))
 %macro R35_WMMA_I8 4
+%ifdef R35_WMMA_NOCONV
+    ; EXPERIMENT ONLY (-DR35_WMMA_NOCONV): skip the B conversion to measure its cost. Results are WRONG.
+    dd (0xCC444000 | ((%1) & 0xFF))
+    dd (0x78000000 | (((%4) & 0x1FF) << 18) | ((%3) << 9) | (256 + R35_SA(%2)))
+%else
     R35_V_PERMLANEX16    R35_SX,     (%3) - 256,       102, 103
     R35_V_PERMLANEX16    R35_SX + 1, (%3) - 256 + 1,   102, 103
     R35_V_CNDMASK        R35_SB,     (%3) - 256,       R35_SX,     104
@@ -654,4 +659,5 @@
     R35_V_CNDMASK        R35_SB + 3, R35_SX + 1,       (%3) - 256 + 1, 104
     dd (0xCC444000 | ((%1) & 0xFF))
     dd (0x78000000 | (((%4) & 0x1FF) << 18) | ((256 + R35_SB) << 9) | (256 + R35_SA(%2)))
+%endif
 %endmacro
