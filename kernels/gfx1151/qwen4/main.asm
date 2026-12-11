@@ -160,6 +160,16 @@ g_h_mtp_ptr:    resq 1          ; GPU VA of post-L39 h for next MTP Draft 1
 g_kv_k:         resq 1          ; attention K cache (KV_TOTAL_BYTES)
 g_kv_v:         resq 1          ; attention V cache (KV_TOTAL_BYTES)
 g_attn_part:    resq 1          ; split-KV partials (ATTN_PART_BYTES)
+; Prefix cache (serve mode): SNAP_N snapshots of the recurrent state (GDN + conv + PLE conv, one 64 MiB slot each).
+; The KV rows [0,len) stay in the live KV cache; a snapshot is dropped as soon as a request overwrites them.
+g_snap_base:    resq 1          ; GPU VA of the SNAP_N * 64 MiB pool
+g_snap_len:     resd SNAP_N     ; L = tokens processed (0 = empty); valid for prompts that share tokens [0, L]
+g_snap_age:     resd SNAP_N
+g_snap_clock:   resd 1
+g_snap_nreq:    resd 1          ; snapshot positions requested by the frontend for this request
+g_snap_req:     resd 8
+g_cached:       resd 1          ; prompt tokens restored from a snapshot for this request (prefill starts here)
+g_snap_toks:    resd (SNAP_N*Q4_MAX_SEQ)
 tok_hist:       resd Q4_MAX_SEQ
 batch_toks:     resd 6          ; [t0, d1, d2, d3, d4, d5]
 mtp_steps:      resq 1
@@ -179,7 +189,7 @@ g_frame_hdr:    resd 2
 g_frame_len:    resd 1
 g_pollfd:       resd 2
 g_tok_out:      resd 1
-g_req_buf:      resb (16 + Q4_MAX_SEQ*4)
+g_req_buf:      resb (REQ_HDR + REQ_EXT_MAX + Q4_MAX_SEQ*4)
 g_out_buf:      resb 4096
 ts_start:       resq 2
 ts_end:         resq 2
@@ -2892,8 +2902,8 @@ _start:
     lea rdi,[m_prefill]
     call kfd_print_str
 
-    ; Prefill prompt tokens (pos = 0 .. n_prompt - 1)
-    xor r14d,r14d               ; pos
+    ; Prefill prompt tokens (pos = g_cached .. n_prompt - 1); g_cached > 0 when a prefix-cache snapshot was restored
+    mov r14d,[g_cached]         ; pos
 %ifndef PLASM_NO_BATCH_PREFILL
     ; Batched prefill: B_VERIFY prompt tokens per pass through the batched trunk (weights are read once for
     ; all of them). The last prompt token always goes through the single-token path below, which also
@@ -2902,6 +2912,10 @@ _start:
     lea rax,[r14 + B_VERIFY]
     cmp rax,r13
     jae .pf_lp                  ; fewer than B_VERIFY+1 tokens left
+    call snap_next_pos          ; eax = next requested snapshot position above r14d
+    lea ecx,[r14d + B_VERIFY]
+    cmp ecx,eax
+    ja .pf_lp                   ; the batch would step over it: go one token at a time
     mov byte [g_skip_head],1
     mov byte [g_cand_now],0
     lea rdi,[tok_hist+r14*4]
@@ -2932,6 +2946,7 @@ _start:
     cmp r15d,B_VERIFY
     jb .pfb_mtp
     add r14d,B_VERIFY
+    call snap_check
     jmp .pfb_lp
 %endif
 .pf_lp:
@@ -2964,8 +2979,13 @@ _start:
     call qwen4_mtp_step
 .pf_no_mtp:
     inc r14d
+    call snap_check
     cmp r14,r13
+%ifndef PLASM_NO_BATCH_PREFILL
+    jb .pfb_lp                  ; back to the batched loop (it falls through to .pf_lp near the end)
+%else
     jb .pf_lp
+%endif
 
     mov byte [g_skip_head],0
     mov qword [mtp_steps],0
@@ -3220,7 +3240,6 @@ _start:
 %define FR_ERROR     14
 %define SYS_poll     7
 %define SRV_MAX_K    64
-%define REQ_HDR      16
 
 ; io_write_all(edi = fd, rsi = buf, rdx = len) -> eax = 0 ok / -1
 io_write_all:
@@ -3582,6 +3601,198 @@ serve_sample_verify:
     mov eax,-1
     ret
 
+
+; ---------------------------------------------------------------------------
+; Prefix cache (serve mode)
+; ---------------------------------------------------------------------------
+; snap_copy(rdi = dst, rsi = src): copy one 64 MiB state slot on the GPU queue
+snap_copy:
+    ALLOC_KA r9
+    mov [r9+0x00],rdi
+    mov [r9+0x08],rsi
+    mov dword [r9+0x10],(ST_SLOT_STRIDE/4)
+    ENQ KSLOT_COPY_F32, (ST_SLOT_STRIDE/16), 256, 0, 1
+    ret
+
+; snap_next_pos -> eax = smallest requested snapshot position > r14d and < r13d, else 0x7fffffff
+snap_next_pos:
+    mov eax,0x7fffffff
+    mov ecx,[g_snap_nreq]
+    lea rsi,[g_snap_req]
+.lp:
+    test ecx,ecx
+    jz .done
+    mov edx,[rsi]
+    add rsi,4
+    dec ecx
+    cmp edx,r14d
+    jbe .lp
+    cmp edx,r13d
+    jae .lp
+    cmp edx,eax
+    jae .lp
+    mov eax,edx
+    jmp .lp
+.done:
+    ret
+
+; snap_check: r14d = position just completed; saves a snapshot if the frontend asked for one here
+snap_check:
+    mov ecx,[g_snap_nreq]
+    test ecx,ecx
+    jz .no
+    cmp r14d,[g_cached]
+    jbe .no                     ; the restored snapshot already covers it
+    cmp r14d,r13d
+    jae .no
+    lea rsi,[g_snap_req]
+.lp:
+    cmp [rsi],r14d
+    je snap_save
+    add rsi,4
+    dec ecx
+    jnz .lp
+.no:
+    ret
+
+; snap_save: snapshot the live recurrent state after r14d tokens (tokens [0, r14d] are in tok_hist)
+snap_save:
+    push rbx
+    push r12
+    ; already stored? (same length and tokens) -> just refresh its age
+    xor ebx,ebx
+.dup:
+    cmp [g_snap_len+rbx*4],r14d
+    jne .dnext
+    mov rax,rbx
+    imul rax,SNAP_TOKSTRIDE
+    lea rsi,[g_snap_toks+rax]
+    lea rdi,[tok_hist]
+    lea ecx,[r14d+1]
+    repe cmpsd
+    jne .dnext
+    inc dword [g_snap_clock]
+    mov eax,[g_snap_clock]
+    mov [g_snap_age+rbx*4],eax
+    jmp .out
+.dnext:
+    inc ebx
+    cmp ebx,SNAP_N
+    jb .dup
+    ; victim: an empty slot, else the oldest
+    xor ebx,ebx                 ; best index
+    mov r12d,-1                 ; best key (empty -> 0, else age)
+    xor ecx,ecx
+.pick:
+    mov eax,[g_snap_len+rcx*4]
+    test eax,eax
+    jnz .used
+    mov ebx,ecx
+    jmp .picked
+.used:
+    mov eax,[g_snap_age+rcx*4]
+    cmp eax,r12d
+    jae .pnext
+    mov r12d,eax
+    mov ebx,ecx
+.pnext:
+    inc ecx
+    cmp ecx,SNAP_N
+    jb .pick
+.picked:
+    mov dword [g_snap_len+rbx*4],0 ; invalid while being rewritten
+    mov rdi,rbx
+    shl rdi,26                  ; * 64 MiB
+    add rdi,[g_snap_base]
+    mov rsi,[g_gdn_cur]
+    call snap_copy
+    mov rax,rbx
+    imul rax,SNAP_TOKSTRIDE
+    lea rdi,[g_snap_toks+rax]
+    lea rsi,[tok_hist]
+    lea ecx,[r14d+1]
+    rep movsd
+    inc dword [g_snap_clock]
+    mov eax,[g_snap_clock]
+    mov [g_snap_age+rbx*4],eax
+    mov [g_snap_len+rbx*4],r14d
+.out:
+    pop r12
+    pop rbx
+    ret
+
+; serve_prefix_lookup: r13d = n prompt tokens (tokens already in tok_hist).  Restores the longest matching snapshot
+; into state slot 0 (or resets the state when there is none), drops snapshots whose KV rows are about to be
+; overwritten, and sets [g_cached] = tokens already processed.
+serve_prefix_lookup:
+    push rbx
+    push r12
+    push r15
+    xor r12d,r12d               ; best L
+    mov r15d,-1                 ; best slot
+    xor ebx,ebx
+.sl:
+    mov eax,[g_snap_len+rbx*4]
+    test eax,eax
+    jz .snext
+    cmp eax,r13d
+    jae .snext                  ; the last prompt token must still be processed
+    cmp eax,r12d
+    jbe .snext
+    mov rdx,rbx
+    imul rdx,SNAP_TOKSTRIDE
+    lea rsi,[g_snap_toks+rdx]
+    lea rdi,[tok_hist]
+    lea ecx,[rax+1]
+    repe cmpsd
+    jne .snext
+    mov r12d,[g_snap_len+rbx*4]
+    mov r15d,ebx
+.snext:
+    inc ebx
+    cmp ebx,SNAP_N
+    jb .sl
+    ; snapshots longer than the restored prefix lose KV rows to this request
+    xor ebx,ebx
+.inv:
+    cmp [g_snap_len+rbx*4],r12d
+    jbe .inext
+    mov dword [g_snap_len+rbx*4],0
+.inext:
+    inc ebx
+    cmp ebx,SNAP_N
+    jb .inv
+    mov [g_cached],r12d
+    test r15d,r15d
+    js .miss
+    inc dword [g_snap_clock]
+    mov eax,[g_snap_clock]
+    mov [g_snap_age+r15*4],eax
+    mov rsi,r15
+    shl rsi,26
+    add rsi,[g_snap_base]
+    mov rdi,[g_state]           ; state slot 0
+    call snap_copy
+    mov rax,[g_state]
+    mov dword [g_cur_slot],0
+    lea rdx,[rax+ST_GDN_STATE]
+    mov [g_gdn_cur],rdx
+    lea rdx,[rax+ST_GDN_CONV]
+    mov [g_conv_cur],rdx
+    lea rdx,[rax+ST_PLE_CONV]
+    mov [g_ple_cur],rdx
+    lea rdx,[rax+ACT_H_MTP]
+    mov [g_h_mtp_ptr],rdx
+    mov qword [mtp_steps],0
+    jmp .ret
+.miss:
+    call serve_reset_state
+.ret:
+    pop r15
+    pop r12
+    pop rbx
+    ret
+
 ; serve_reset_state: same state initialisation as at engine start
 serve_reset_state:
     mov rax,[g_state]
@@ -3602,20 +3813,27 @@ serve_reset_state:
     ret
 
 serve_start:
+    mov rdi,(SNAP_N * ST_SLOT_STRIDE)
+    mov rsi,KFD_ALLOC_VRAM_PUBLIC
+    call kfd_alloc
+    test rax,rax
+    jz _start.e_alloc
+    mov [g_snap_base],rax
     mov dword [g_proto_in],3
     mov dword [g_proto_out],4
     mov dword [g_out_buf],1
     mov dword [g_out_buf+4],Q4_N_VOCAB
     mov dword [g_out_buf+8],SRV_MAX_K
     mov dword [g_out_buf+12],Q4_MAX_SEQ
+    mov dword [g_out_buf+16],1  ; features: bit 0 = prefix cache (request flag REQ_F_SNAP)
     lea rsi,[g_out_buf]
     mov edi,FR_READY
-    mov edx,16
+    mov edx,20
     call send_frame
 
 serve_wait:
     lea rsi,[g_req_buf]
-    mov edx,(REQ_HDR + Q4_MAX_SEQ*4)
+    mov edx,(REQ_HDR + REQ_EXT_MAX + Q4_MAX_SEQ*4)
     call recv_frame
     cmp eax,FR_REQUEST
     je serve_request
@@ -3630,7 +3848,23 @@ serve_request:
     mov r13d,[g_req_buf+12]     ; n prompt tokens
     test r13d,r13d
     jz serve_bad_request
+    xor r10d,r10d               ; bytes of extended header
+    mov dword [g_snap_nreq],0
+    test byte [g_req_buf],REQ_F_SNAP
+    jz .no_ext
+    cmp dword [g_frame_len],(REQ_HDR + 4)
+    jb serve_bad_request
+    mov ecx,[g_req_buf+REQ_HDR] ; number of snapshot positions
+    cmp ecx,8
+    ja serve_bad_request
+    mov [g_snap_nreq],ecx
+    lea r10d,[4 + rcx*4]
+    lea rsi,[g_req_buf+REQ_HDR+4]
+    lea rdi,[g_snap_req]
+    rep movsd
+.no_ext:
     lea eax,[REQ_HDR + r13*4]
+    add eax,r10d
     cmp eax,[g_frame_len]
     jne serve_bad_request
     mov ecx,[g_req_buf+4]       ; max_new
@@ -3654,10 +3888,11 @@ serve_request:
     and eax,1
     mov [g_sample],al
     lea rsi,[g_req_buf+REQ_HDR]
+    add rsi,r10
     lea rdi,[tok_hist]
     mov ecx,r13d
     rep movsd
-    call serve_reset_state
+    call serve_prefix_lookup    ; restores a matching snapshot or resets the state; sets [g_cached]
     mov byte [g_cancel],0
     jmp _start.have_prompt      ; r13 = n_prompt
 
@@ -3687,9 +3922,11 @@ serve_finish_request:
     mov [rdi+8],r13d
     mov rax,[mtp_steps]
     mov [rdi+12],eax
+    mov eax,[g_cached]
+    mov [rdi+16],eax            ; prompt tokens served from the prefix cache
     lea rsi,[g_out_buf]
     mov edi,FR_DONE
-    mov edx,16
+    mov edx,20
     call send_frame
     cmp byte [g_shutdown],0
     jne serve_exit

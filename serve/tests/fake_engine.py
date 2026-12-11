@@ -21,7 +21,8 @@ def cands(ctx, K):
     lg = logits(ctx); idx = np.argsort(-lg, kind="stable")[:K]
     return b"".join(struct.pack("<If", int(i), float(lg[i])) for i in idx)
 
-send(10, struct.pack("<4I", 1, VOCAB, 64, MAXCTX))
+send(10, struct.pack("<5I", 1, VOCAB, 64, MAXCTX, 1))
+snaps = {}
 cancel = False
 def poll_cancel():
     import select
@@ -34,7 +35,14 @@ while True:
     t, p = recv()
     if t == 4: break
     if t != 1: continue
-    flags, max_new, K, n = struct.unpack("<4I", p[:16]); ctx = list(struct.unpack("<%dI" % n, p[16:16 + 4 * n]))
+    flags, max_new, K, n = struct.unpack("<4I", p[:16]); off = 16; snap_req = []
+    if flags & 2:
+        ns = struct.unpack("<I", p[16:20])[0]; snap_req = list(struct.unpack("<%dI" % ns, p[20:20 + 4 * ns])); off = 20 + 4 * ns
+    ctx = list(struct.unpack("<%dI" % n, p[off:off + 4 * n])); flags &= 1
+    prompt = list(ctx)
+    # fake prefix cache: longest stored snapshot L < n whose tokens [0, L] match; positions asked for are stored
+    cached = max([L for L in snaps if L < n and snaps[L] == tuple(prompt[:L + 1])], default=0)
+    for L in [L for L in snaps if L > cached]: del snaps[L]
     cancel = False; out = []; reason = 0
     if not flags:
         while len(out) < max_new and not cancel:
@@ -65,4 +73,7 @@ while True:
                 assert toks[:-1] == drafts[:m - 1], "accepted drafts must equal the verified drafts"
                 ctx += toks; out += toks
             if reason == 0: reason = 1
-    send(13, struct.pack("<4I", reason, len(out), n, 0))
+    for L in snap_req:
+        if cached < L < n: snaps[L] = tuple(prompt[:L + 1])
+    snaps = {L: t for L, t in list(snaps.items())[-6:]}
+    send(13, struct.pack("<5I", reason, len(out), n, 0, cached))

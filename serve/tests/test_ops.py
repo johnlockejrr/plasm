@@ -64,3 +64,20 @@ async def main():
     print("ops tests OK")
 
 asyncio.run(main())
+
+
+def test_snap_positions():
+    from types import SimpleNamespace
+    from plasm_serve.server import Service
+    me = SimpleNamespace(prefix_cache=True, im_start=7)
+    # system message, user message, assistant history, user turn, generation prompt
+    ids = [7, 1, 2, 3, 7, 1, 2, 7, 1, 2, 3, 7, 1, 2, 7, 5]
+    assert Service.snap_positions(me, ids) == [4, 14, 15]
+    assert Service.snap_positions(me, [7, 1, 2]) == [2]                 # single message: only the end
+    assert Service.snap_positions(SimpleNamespace(prefix_cache=False, im_start=7), ids) == ()
+    assert Service.snap_positions(SimpleNamespace(prefix_cache=True, im_start=None), ids) == ()
+    print("snap positions OK")
+
+
+if __name__ == "__main__":
+    test_snap_positions()

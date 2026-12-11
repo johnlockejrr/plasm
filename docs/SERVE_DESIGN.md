@@ -102,3 +102,25 @@ rejects requests with `prompt + max_new + 8 > max_ctx` with "context length exce
 The attention kernels take the position count at run time, so no kernel changed.
 Known limits at long context: prefill is one token per pass (slow) and decode attention uses
 16 single-wave workgroups; both are tracked as follow-up tasks.
+
+## Prefix cache (protocol v1 extension)
+
+The engine keeps up to `SNAP_N` (6) snapshots of the recurrent state (GDN state, conv state, PLE conv: one 64 MiB slot each,
+a GPU copy that takes about a millisecond). The attention K/V rows of the snapshotted prefix simply stay in the live KV cache;
+a snapshot is dropped the moment a request starts overwriting rows below its length.
+
+* READY carries a fifth word, `features` (bit 0 = prefix cache). Older clients ignore it.
+* REQUEST flag bit 1 (value 2) adds an extended header after the 16 byte header: `u32 n_snap (<= 8)` and `u32 pos[n_snap]`.
+  While prefilling, the engine saves a snapshot after `pos` tokens have been processed (the batched prefill never steps over
+  a requested position).
+* A snapshot of length L is usable by a new prompt whose tokens `[0, L]` (L + 1 tokens, because the MTP layer's K/V row
+  L-1 depends on token L) are identical and which has more than L tokens. The engine restores the longest such snapshot and
+  prefills only the rest.
+* DONE carries a fifth word: the number of prompt tokens served from the cache.
+
+`plasm_serve.server` asks for snapshots at the end of the system message, at the start of the last message (the next turn of a
+conversation shares everything before it) and at the last prompt token (exact repeats). `usage.prompt_tokens_details.cached_tokens`,
+the generation log (`cached_tokens`) and `plasm_prompt_cached_tokens_total` report the hits. `--no-prefix-cache` turns it off.
+
+Numerics: a cache hit regroups the remaining prompt tokens into different batches than a cold prefill, so logits can move by
+the same few tenths as any other batching change; greedy output is normally identical.

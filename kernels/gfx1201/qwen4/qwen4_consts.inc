@@ -267,3 +267,10 @@ endstruc
 %define ATTN_NCH_MAX            (1 << (Q4_MAX_SEQ_LOG2 - 7))                ; chunks of 128 positions
 %define ATTN_PART_O_BYTES       (64 * ATTN_NCH_MAX * 1024)                  ; 64 (token,head) ids x nch x 256 f32
 %define ATTN_PART_BYTES         (ATTN_PART_O_BYTES + 64 * ATTN_NCH_MAX * 8) ; + (m, l) pairs
+
+; Serve protocol / prefix cache
+%define REQ_HDR                 16
+%define REQ_EXT_MAX             64          ; extended request header: u32 n_snap (<= 8), u32 pos[n_snap]
+%define REQ_F_SNAP              2           ; request flags bit 1: extended header present
+%define SNAP_N                  6           ; prefix-cache snapshots (64 MiB each)
+%define SNAP_TOKSTRIDE          (Q4_MAX_SEQ*4)

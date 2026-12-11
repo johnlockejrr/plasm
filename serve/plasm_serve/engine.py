@@ -45,6 +45,7 @@ class Engine:
         if t != FR_READY:
             raise EngineError("engine did not send READY (got frame %d)" % t)
         ver, self.vocab, self.max_k, self.max_ctx = struct.unpack("<4I", p[:16])
+        self.features = struct.unpack("<I", p[16:20])[0] if len(p) >= 20 else 0  # bit 0: prefix cache
         if ver != 1:
             raise EngineError("unsupported serve protocol version %d" % ver)
 
@@ -83,9 +84,12 @@ class Engine:
         except subprocess.TimeoutExpired:
             self.proc.terminate()
 
-    def generate(self, prompt_ids, params: SamplingParams, max_new, stop_ids=(), top_k_cands=64, stats=None, trace=None):
+    def generate(self, prompt_ids, params: SamplingParams, max_new, stop_ids=(), top_k_cands=64, stats=None, trace=None,
+                 snap_positions=()):
         """Yield token ids.  Stops at max_new, a stop id (not yielded) or on GeneratorExit
-        (cancels the engine).  `stats` (dict) receives engine DONE info."""
+        (cancels the engine).  `stats` (dict) receives engine DONE info.
+        `snap_positions`: prompt positions at which the engine should keep a prefix-cache snapshot (the engine
+        restores the longest snapshot whose tokens match the start of a later prompt)."""
         params.validate()
         n = len(prompt_ids)
         if n < 1:
@@ -97,7 +101,12 @@ class Engine:
                        and params.repetition_penalty == 1.0)
         K = max(1, min(top_k_cands, self.max_k))
         with self.lock:
-            self._send(FR_REQUEST, struct.pack("<4I", 1 if sampled else 0, max_new, K, n) + struct.pack("<%dI" % n, *prompt_ids))
+            pos = sorted({int(x) for x in snap_positions if 0 < int(x) < n})[:8] if self.features & 1 else []
+            if pos:
+                head = struct.pack("<4I", (1 if sampled else 0) | 2, max_new, K, n) + struct.pack("<I%dI" % len(pos), len(pos), *pos)
+            else:
+                head = struct.pack("<4I", 1 if sampled else 0, max_new, K, n)
+            self._send(FR_REQUEST, head + struct.pack("<%dI" % n, *prompt_ids))
             state = SamplerState(params, prompt_ids) if sampled else None
             finished = False
             produced = 0
@@ -171,6 +180,7 @@ class Engine:
         if stats is not None:
             reason, n_dec, aux, mtp = struct.unpack("<4I", p[:16])
             stats.update(reason=REASONS.get(reason, str(reason)), n_decoded=n_dec, mtp_steps=mtp)
+            stats["cached_tokens"] = struct.unpack("<I", p[16:20])[0] if len(p) >= 20 else 0
 
     def _drain(self, stats):
         """Read frames until DONE (after a cancel), answering CANDS with an empty ACCEPT."""

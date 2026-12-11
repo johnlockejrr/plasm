@@ -54,7 +54,7 @@ def _flat(content, what="content"):
 
 
 class Service:
-    def __init__(self, engine, tok, model_name, api_key=None, profiles=None, max_queue=16):
+    def __init__(self, engine, tok, model_name, api_key=None, profiles=None, max_queue=16, prefix_cache=True):
         self.engine, self.tok, self.model_name, self.api_key, self.profiles = engine, tok, model_name, api_key, profiles
         self.max_queue = max_queue
         self.sem = asyncio.Semaphore(1)       # the engine runs one sequence at a time
@@ -66,6 +66,7 @@ class Service:
         for n, t in (("plasm_requests_total", "HTTP requests by endpoint and status"),
                      ("plasm_generations_total", "finished generations by finish reason"),
                      ("plasm_prompt_tokens_total", "prompt tokens processed"),
+                     ("plasm_prompt_cached_tokens_total", "prompt tokens served from the prefix cache"),
                      ("plasm_completion_tokens_total", "completion tokens generated"),
                      ("plasm_engine_steps_total", "speculative engine steps (one verify pass each)"),
                      ("plasm_queue_wait_seconds", "time a request waited for the engine"),
@@ -85,7 +86,22 @@ class Service:
         self.created = int(time.time())
         extra = [tok.vocab[t] for t in ("<|im_end|>", "<|endoftext|>") if t in tok.vocab]
         self.stop_ids = set(tok.eos_ids) | set(extra)
+        self.prefix_cache = prefix_cache
+        self.im_start = tok.vocab.get("<|im_start|>")
         self.window = engine.max_ctx - 8  # prompt + completion tokens
+
+    def snap_positions(self, ids):
+        """Where the engine should keep prefix-cache snapshots for this prompt: the end of the system message,
+        the start of the last message (the next turn of a conversation shares everything before it) and the end of
+        the prompt (exact repeats)."""
+        if not self.prefix_cache or self.im_start is None or len(ids) < 2:
+            return ()
+        starts = [i for i, t in enumerate(ids) if t == self.im_start]
+        pos = {len(ids) - 1}
+        if len(starts) >= 2:
+            pos.add(starts[1])   # end of the first (system) message
+            pos.add(starts[-1])  # the generation prompt of this turn / the last message
+        return sorted(p for p in pos if 0 < p < len(ids))
 
     # ---- request preparation -------------------------------------------------------------
     def prepare(self, kind, body):
@@ -192,6 +208,7 @@ class Service:
         m = self.m
         m.inc("plasm_generations_total", finish=info["finish"])
         m.inc("plasm_prompt_tokens_total", info["prompt_tokens"])
+        m.inc("plasm_prompt_cached_tokens_total", info.get("cached_tokens", 0))
         m.inc("plasm_completion_tokens_total", info["completion_tokens"])
         m.observe("plasm_queue_wait_seconds", info["queue_ms"] / 1000)
         if info["ttft_ms"] is not None:
@@ -224,7 +241,8 @@ class Service:
 
         def worker():
             try:
-                gen = self.engine.generate(req["ids"], req["params"], req["max_new"], stop_ids=self.stop_ids, stats=stats)
+                gen = self.engine.generate(req["ids"], req["params"], req["max_new"], stop_ids=self.stop_ids, stats=stats,
+                                           snap_positions=self.snap_positions(req["ids"]))
                 n = 0
                 for t in gen:
                     n += 1
@@ -285,6 +303,8 @@ class Service:
             info = dict(finish=finish, prompt_tokens=len(req["ids"]), completion_tokens=n_out,
                         queue_ms=round((t_start - t_arrive) * 1000), total_ms=round((t_end - t_start) * 1000),
                         ttft_ms=round((t_first - t_start) * 1000) if t_first else None)
+            if stats.get("cached_tokens"):
+                info["cached_tokens"] = stats["cached_tokens"]
             if t_first and n_out > 1 and t_end > t_first:
                 info["tok_s"] = round((n_out - 1) / (t_end - t_first), 2)
             if stats.get("mtp_steps"):
@@ -456,7 +476,8 @@ def make_app(svc: Service):
                     elif kind == "content":
                         await send(chunk(text=val))
                 usage = {"prompt_tokens": info["prompt_tokens"], "completion_tokens": info["completion_tokens"],
-                         "total_tokens": info["prompt_tokens"] + info["completion_tokens"]}
+                         "total_tokens": info["prompt_tokens"] + info["completion_tokens"],
+                         "prompt_tokens_details": {"cached_tokens": info.get("cached_tokens", 0)}}
                 await send(chunk(finish=info["finish"]))
                 if (body.get("stream_options") or {}).get("include_usage"):
                     u = chunk(usage=usage)
@@ -482,7 +503,8 @@ def make_app(svc: Service):
         except ApiError as e:
             return _openai_error(e)
         usage = {"prompt_tokens": info["prompt_tokens"], "completion_tokens": info["completion_tokens"],
-                 "total_tokens": info["prompt_tokens"] + info["completion_tokens"]}
+                 "total_tokens": info["prompt_tokens"] + info["completion_tokens"],
+                 "prompt_tokens_details": {"cached_tokens": info.get("cached_tokens", 0)}}
         if chat_mode:
             msg = {"role": "assistant", "content": content if (content or not calls) else None}
             if reasoning:
@@ -646,6 +668,7 @@ def main(argv=None):
     ap.add_argument("--api-key", help="require this key (Authorization: Bearer or x-api-key)")
     ap.add_argument("--engine-log", default="/tmp/plasm-engine.log")
     ap.add_argument("--max-queue", type=int, default=16, help="requests allowed to wait for the engine before HTTP 429")
+    ap.add_argument("--no-prefix-cache", action="store_true", help="do not keep prefix-cache snapshots in the engine")
     ap.add_argument("--log-level", default="info", choices=["debug", "info", "warning", "error"])
     ap.add_argument("--log-file", help="write access/generation logs (one JSON object per line) here instead of stderr")
     a = ap.parse_args(argv)
@@ -653,7 +676,7 @@ def main(argv=None):
                         **({"filename": a.log_file} if a.log_file else {}))
     tok = Tokenizer.from_gguf(a.gguf)
     eng = Engine([a.engine, "--serve"] + (["--model-dir", a.model_dir] if a.model_dir else []), log=open(a.engine_log, "wb"))
-    svc = Service(eng, tok, a.model_name, a.api_key, max_queue=a.max_queue)
+    svc = Service(eng, tok, a.model_name, a.api_key, max_queue=a.max_queue, prefix_cache=not a.no_prefix_cache)
     print("model %s ready, context %d tokens, listening on http://%s:%d" % (a.model_name, svc.window, a.host, a.port), flush=True)
     try:
         web.run_app(make_app(svc), host=a.host, port=a.port, print=None, handler_cancellation=True,

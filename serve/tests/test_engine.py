@@ -56,4 +56,28 @@ def main():
     eng.close()
     print("engine client tests OK")
 
+def test_prefix_cache():
+    eng = Engine([sys.executable, "-I", os.path.join(HERE, "fake_engine.py")])
+    assert eng.features & 1
+    G = SamplingParams(temperature=0.0)
+    a = list(range(10, 60))                       # 50-token prompt, snapshots at 20 and 49
+    st = {}; list(eng.generate(a, G, 5, stats=st, snap_positions=[20, 49])); assert st["cached_tokens"] == 0
+    # same prompt again: restores the longest snapshot below n (49)
+    st = {}; list(eng.generate(a, G, 5, stats=st, snap_positions=[20, 49])); assert st["cached_tokens"] == 49, st
+    # an extension of the prompt reuses 49 (tokens [0, 49] match)
+    b = a + [900, 901, 902]
+    st = {}; list(eng.generate(b, G, 5, stats=st, snap_positions=[52])); assert st["cached_tokens"] == 49, st
+    # a prompt that diverges at 30 reuses only the snapshot at 20 (needs tokens [0, 20])
+    c = a[:30] + [777] * 10
+    st = {}; list(eng.generate(c, G, 5, stats=st, snap_positions=[39])); assert st["cached_tokens"] == 20, st
+    # diverging at 20 itself: that snapshot depends on token 20, so nothing matches
+    d = a[:20] + [888] * 10
+    st = {}; list(eng.generate(d, G, 5, stats=st)); assert st["cached_tokens"] == 0, st
+    # no positions requested: nothing is stored, nothing breaks
+    st = {}; list(eng.generate([1, 2, 3, 4], G, 3, stats=st)); assert st["cached_tokens"] == 0
+    eng.close()
+    print("prefix cache OK")
+
+
 main()
+test_prefix_cache()
