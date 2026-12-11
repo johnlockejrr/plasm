@@ -24,23 +24,31 @@ def main(argv=None):
     print("rendered prompt (%d tokens):\n%s\n---" % (len(ids), text))
     print("ids:", ids)
     eng = Engine([a.engine, "--serve"] + (["--model-dir", a.model_dir] if a.model_dir else []), log=open(a.engine_log, "wb"))
-    greedy = list(eng.generate(ids, SamplingParams(temperature=0.0), a.n))
-    print("\nengine greedy :", greedy)
-    print("              :", repr(tok.decode(greedy)))
+    def run(label, params, trace=None):
+        out = list(eng.generate(ids, params, a.n, trace=trace))
+        print("%-14s: %s" % (label, out))
+        print("%-14s  %r" % ("", tok.decode(out)))
+        return out
+
+    g = SamplingParams(temperature=0.0)
+    s_ = SamplingParams(temperature=0.0, repetition_penalty=1.0001)
+    greedy = run("greedy #1", g)
+    greedy2 = run("greedy #2", g)
     first = []
 
     def trace(drafts, cands):
-        if len(first) < 3:
+        if len(first) < 2:
             first.append(1)
             print("  cands step %d: drafts=%s" % (len(first), drafts))
             for i, (ids_, lg) in enumerate(cands):
                 print("    pos %d top5: %s" % (i, [(int(t), round(float(l), 2), tok.decode([int(t)])) for t, l in list(zip(ids_, lg))[:5]]))
 
-    samp = list(eng.generate(ids, SamplingParams(temperature=0.0, repetition_penalty=1.0001), a.n, trace=trace))
-    print("sampled path  :", samp)
-    print("              :", repr(tok.decode(samp)))
-    d = next((i for i in range(min(len(greedy), len(samp))) if greedy[i] != samp[i]), None)
-    print("\nRESULT:", "IDENTICAL" if d is None and len(greedy) == len(samp) else "first difference at token index %s" % d)
+    samp = run("sampled #1", s_, trace)
+    samp2 = run("sampled #2", s_)
+    print()
+    for name, x in (("greedy #2", greedy2), ("sampled #1", samp), ("sampled #2", samp2)):
+        d = next((i for i in range(min(len(greedy), len(x))) if greedy[i] != x[i]), None)
+        print("%-10s vs greedy #1: %s" % (name, "IDENTICAL" if d is None and len(x) == len(greedy) else "first difference at index %s" % d))
     eng.close()
 
 

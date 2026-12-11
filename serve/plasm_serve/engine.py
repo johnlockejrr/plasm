@@ -104,6 +104,8 @@ class Engine:
             try:
                 while True:
                     t, p = self._recv()
+                    if t == FR_TOKEN and sampled:
+                        continue  # sampled requests: tokens come from our own draws
                     if t == FR_TOKEN:  # greedy free-run
                         tok = struct.unpack("<I", p[:4])[0]
                         if tok in stop:

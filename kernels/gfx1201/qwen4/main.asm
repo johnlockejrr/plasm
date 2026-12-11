@@ -3168,11 +3168,15 @@ emit_token:
     jne .serve
     jmp tok_print
 .serve:
+    cmp byte [g_sample],0
+    jne .quiet                  ; sampled requests: the frontend already knows every token
     mov [g_tok_out],edi
     lea rsi,[g_tok_out]
     mov edi,FR_TOKEN
     mov edx,4
     jmp send_frame
+.quiet:
+    ret
 
 ; serve_poll_cancel -> eax = 1 if the client sent CANCEL / SHUTDOWN or closed the pipe
 serve_poll_cancel:
