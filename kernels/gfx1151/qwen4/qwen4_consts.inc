@@ -32,7 +32,16 @@
 %define Q4_N_HEAD_KV            2
 %define Q4_HEAD_DIM             256
 %define Q4_ROPE_DIM             64
-%define Q4_MAX_SEQ              2048
+; Context length: a power of two, set with -DQ4_MAX_SEQ_LOG2=n (default 15 -> 32768 tokens).
+; The attention KV cache (fp32, 2 KV heads x 256, 11 attention layers incl. the MTP block)
+; costs 44 KiB per token position for K+V together: 32768 tokens = 1.4 GiB, 131072 = 5.5 GiB.
+; The cache lives in its own buffers (g_kv_k / g_kv_v), not inside the state BO.
+%ifndef Q4_MAX_SEQ_LOG2
+%define Q4_MAX_SEQ_LOG2         15
+%endif
+%define Q4_MAX_SEQ              (1 << Q4_MAX_SEQ_LOG2)
+%define KV_LAYER_SHIFT          (Q4_MAX_SEQ_LOG2 + 11)      ; bytes per layer = max_seq * 2 heads * 256 * 4
+%define KV_TOTAL_BYTES          (11 << KV_LAYER_SHIFT)      ; per buffer (K or V)
 %define Q4_SSM_D_CONV           4
 %define Q4_SSM_D_STATE          128
 %define Q4_SSM_N_K_HEADS        16
@@ -107,8 +116,8 @@ endstruc
 %define ST_GDN_STATE        0x00000000  ; +0x0000000: 30 * 32 * 128 * 128 * 4 = 60 MiB
 %define ST_GDN_CONV         0x03C00000  ; +0x3C00000: 30 * 3 * 8192 * 4       = 2.88 MiB
 %define ST_PLE_CONV         0x03F00000  ; +0x3F00000: 9 * 8192 * 4            = 288 KiB
-%define ST_KV_K             0x1C000000  ; 11 * 2048 * 2 * 256 * 4 = 44 MiB (10 trunk + 1 MTP)
-%define ST_KV_V             0x1EC00000  ; 11 * 2048 * 2 * 256 * 4 = 44 MiB
+%define ST_KV_K             0x1C000000  ; UNUSED since the KV cache moved to g_kv_k (see Q4_MAX_SEQ_LOG2)
+%define ST_KV_V             0x1EC00000  ; UNUSED since the KV cache moved to g_kv_v
 
 ; Activation scratch buffers (starting at +0x22000000, sized for up to B=6 batch!)
 %define ACT_RES_HC          0x22000000  ; float[6 * 8192]   (192 KiB)

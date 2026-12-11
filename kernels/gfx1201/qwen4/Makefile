@@ -1,5 +1,6 @@
 BUILD := build
 MTP_K ?= 3
+SEQ_LOG2 ?= 15
 KERNELS := k_gemv_q8 k_gemv_f32 k_gemv_bf16 k_gemv_q5k k_moe_q4k k_moe_q5k k_moe_q6k k_moe_iq4xs \
            k_hc_norm k_hc_pre_mix k_hc_combine k_ple_gate k_ple_conv_add \
            k_conv4_silu k_delta128 k_qk_norm_rope k_gqa_gate \
@@ -38,7 +39,7 @@ $(BUILD)/tokenizer_qwen4.o: tokenizer_qwen4.asm ../kfd_consts.inc | $(BUILD)
 	nasm -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I.. -I. -f elf64 $< -o $@
 
 $(BUILD)/main.o: main.asm qwen4_consts.inc ../kfd_consts.inc ../model_paths.inc $(KERNEL_BINS) | $(BUILD)
-	nasm -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DMTP_K=$(MTP_K) -I.. -I. -f elf64 $< -o $@
+	nasm -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DMTP_K=$(MTP_K) -DQ4_MAX_SEQ_LOG2=$(SEQ_LOG2) -I.. -I. -f elf64 $< -o $@
 
 $(BUILD)/qwen4_kfd: $(BUILD)/main.o $(BUILD)/gguf_qwen4.o $(BUILD)/tokenizer_qwen4.o $(BUILD)/kfd.o
 	ld -static -nostdlib -z noexecstack -o $@ $^

@@ -155,6 +155,8 @@ g_conv_cur:     resq 1          ; active 2.88 MiB GDN conv state pointer
 g_ple_cur:      resq 1          ; active 288 KiB PLE conv state pointer
 g_b4_bases:     resq 6          ; up to 6 target slot base VAs (g_state + slot*64MiB)
 g_h_mtp_ptr:    resq 1          ; GPU VA of post-L39 h for next MTP Draft 1
+g_kv_k:         resq 1          ; attention K cache (KV_TOTAL_BYTES)
+g_kv_v:         resq 1          ; attention V cache (KV_TOTAL_BYTES)
 tok_hist:       resd Q4_MAX_SEQ
 batch_toks:     resd 6          ; [t0, d1, d2, d3, d4, d5]
 mtp_steps:      resq 1
@@ -942,10 +944,10 @@ qwen4_forward_token:
 
     ; Q/gate split + QK RMSNorm + partial RoPE + KV cache store
     mov eax,[r15+Q4Layer.state_idx]
-    shl rax,22                  ; 4 MiB per attention layer
-    lea r8,[rbx+ST_KV_K]
+    shl rax,KV_LAYER_SHIFT
+    mov r8,[g_kv_k]
     add r8,rax
-    lea r10,[rbx+ST_KV_V]
+    mov r10,[g_kv_v]
     add r10,rax
     ALLOC_KA r9
     lea rdx,[rbx+ACT_ATTN_Q]
@@ -970,10 +972,10 @@ qwen4_forward_token:
 
     ; GQA decode + sigmoid(gate) + fused inline Q8_1 -> ACT_MIX_Q8!
     mov eax,[r15+Q4Layer.state_idx]
-    shl rax,22
-    lea r8,[rbx+ST_KV_K]
+    shl rax,KV_LAYER_SHIFT
+    mov r8,[g_kv_k]
     add r8,rax
-    lea r10,[rbx+ST_KV_V]
+    mov r10,[g_kv_v]
     add r10,rax
     ALLOC_KA r9
     lea rdx,[rbx+ACT_ATTN_OUT]
@@ -1391,10 +1393,10 @@ qwen4_mtp_step:
 
     ; QK RMSNorm + partial RoPE + KV cache store (slot 10 = +40 MiB!)
     mov eax,[r15+Q4Layer.state_idx]
-    shl rax,22
-    lea r8,[rbx+ST_KV_K]
+    shl rax,KV_LAYER_SHIFT
+    mov r8,[g_kv_k]
     add r8,rax
-    lea r10,[rbx+ST_KV_V]
+    mov r10,[g_kv_v]
     add r10,rax
     ALLOC_KA r9
     lea rdx,[rbx+ACT_ATTN_Q]
@@ -1419,10 +1421,10 @@ qwen4_mtp_step:
 
     ; GQA decode + sigmoid(gate) + fused inline Q8_1 -> ACT_MIX_Q8!
     mov eax,[r15+Q4Layer.state_idx]
-    shl rax,22
-    lea r8,[rbx+ST_KV_K]
+    shl rax,KV_LAYER_SHIFT
+    mov r8,[g_kv_k]
     add r8,rax
-    lea r10,[rbx+ST_KV_V]
+    mov r10,[g_kv_v]
     add r10,rax
     ALLOC_KA r9
     lea rdx,[rbx+ACT_ATTN_OUT]
@@ -2144,10 +2146,10 @@ qwen4_forward_batch4:
 
     ; ONE batched QK RMSNorm + partial RoPE + KV cache store across ALL B_VERIFY tokens!
     mov eax,[r15+Q4Layer.state_idx]
-    shl rax,22
-    lea r10,[rbx+ST_KV_K]
+    shl rax,KV_LAYER_SHIFT
+    mov r10,[g_kv_k]
     add r10,rax
-    lea r11,[rbx+ST_KV_V]
+    mov r11,[g_kv_v]
     add r11,rax
     push r10
     push r11
@@ -2697,6 +2699,20 @@ _start:
     LOAD_K KSLOT_GEMV_Q8_B4_K8192, bk_gemv_q8_b4_k8192
     LOAD_K KSLOT_TOPK_S1,          bk_topk_s1
     LOAD_K KSLOT_TOPK_S2,          bk_topk_s2
+
+    ; Attention KV cache (K and V), sized by Q4_MAX_SEQ
+    mov rdi,KV_TOTAL_BYTES
+    mov rsi,KFD_ALLOC_VRAM_PUBLIC
+    call kfd_alloc
+    test rax,rax
+    jz .e_alloc
+    mov [g_kv_k],rax
+    mov rdi,KV_TOTAL_BYTES
+    mov rsi,KFD_ALLOC_VRAM_PUBLIC
+    call kfd_alloc
+    test rax,rax
+    jz .e_alloc
+    mov [g_kv_v],rax
 
     ; Allocate 512 MiB VRAM state + activation + 5-slot checkpoint ring
     mov rdi,ST_TOTAL_SIZE
