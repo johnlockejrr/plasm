@@ -288,6 +288,10 @@
     dd (0x7E001600 | (((%1) & 0xFF) << 17) | ((%2) & 0x1FF))
 %endmacro
 
+%macro R4_V_CVT_F16_F32_E32 2       ; vdst, src0 (op=0x0A)
+    dd (0x7E001400 | (((%1) & 0xFF) << 17) | ((%2) & 0x1FF))
+%endmacro
+
 %macro R4_V_EXP_F32_E32 2           ; vdst, src0 (op=0x25, computes 2^x)
     dd (0x7E004A00 | (((%1) & 0xFF) << 17) | ((%2) & 0x1FF))
 %endmacro
@@ -577,6 +581,9 @@
 %endmacro
 %macro R4_GLOBAL_LOAD_B128 4        ; vdst (4 regs)
     R35_FLAT_LOAD 0x17, %1, %2, %3, %4
+%endmacro
+%macro R4_GLOBAL_STORE_B16 4        ; vaddr, vdata, saddr, offset
+    R35_FLAT_STORE 0x19, %1, %2, %3, %4
 %endmacro
 %macro R4_GLOBAL_STORE_B32 4        ; vaddr, vdata, saddr, offset
     R35_FLAT_STORE 0x1A, %1, %2, %3, %4

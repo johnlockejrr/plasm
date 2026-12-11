@@ -14,8 +14,8 @@
 ; Kernarg (56B, identical to k_gqa_gate.asm; out_q8 must be 0):
 ;   +0x00: u64 out      (float[B, 16, 256])
 ;   +0x08: u64 Q        (float[B, 16, 256])
-;   +0x10: u64 K_cache  (float[max_seq, 2, 256])
-;   +0x18: u64 V_cache  (float[max_seq, 2, 256])
+;   +0x10: u64 K_cache  (float[max_seq, 2, 256]; half[...] when assembled with -DKV_F16)
+;   +0x18: u64 V_cache  (same)
 ;   +0x20: u64 gate     (float[B, 16, 256])
 ;   +0x28: u32 seq_len  (base seq_len; causal seq_len_t = seq_len + tok)
 ;   +0x2C: f32 scale    (0.0625f)
@@ -29,7 +29,22 @@ bits 64
     R35_FLAT_STORE 0x1D, %1, %2, %3, %4
 %endmacro
 
+%ifdef KV_F16
+; KV_F16: K/V caches are half[max_seq, 2, 256]; each lane loads 2x b64 (4 halves each) into v34..v37 and
+; expands them to F32 in v24..v31 (same layout as the F32 build, so the math below is unchanged).
+%macro KV_EXPAND 0
+%assign _j 0
+%rep 4
+    R4_V_LSHRREV_B32_E32 (25 + 2*_j), R_IMM(16), (34 + _j)
+    R4_V_CVT_F32_F16_E32 (25 + 2*_j), R_VSRC(25 + 2*_j)
+    R4_V_CVT_F32_F16_E32 (24 + 2*_j), R_VSRC(34 + _j)
+%assign _j (_j + 1)
+%endrep
+%endmacro
+RDNA4_KERNEL_DESC 256, 56, 0, 40, 0, 0x80
+%else
 RDNA4_KERNEL_DESC 256, 56, 0, 36, 0, 0x80
+%endif
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = tgid (tok*16 + h)
@@ -42,7 +57,11 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      14, 14, 20
 
     ; Offset out, Q, gate by tgid * 1024
+%ifdef KV_F16
+    R4_S_MOV_B32_LIT     18, 1024                   ; kv_stride = 2 * 256 * 2
+%else
     R4_S_MOV_B32_LIT     18, 2048                   ; kv_stride = 2 * 256 * 4
+%endif
     R4_S_LSHL_B32        19, 2, R_IMM(10)
     R4_S_ADD_CO_U32      4, 4, 19
     R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
@@ -54,7 +73,11 @@ times (256 - 64) db 0
     ; kvh = (tgid & 15) >> 3 -> offset K, V by kvh * 1024
     R4_S_LSHR_B32        20, 2, R_IMM(3)
     R4_S_AND_B32         20, 20, R_IMM(1)
+%ifdef KV_F16
+    R4_S_LSHL_B32        20, 20, R_IMM(9)
+%else
     R4_S_LSHL_B32        20, 20, R_IMM(10)
+%endif
     R4_S_ADD_CO_U32      8, 8, 20
     R4_S_ADD_CO_CI_U32   9, 9, R_IMM(0)
     R4_S_ADD_CO_U32      10, 10, 20
@@ -66,6 +89,9 @@ times (256 - 64) db 0
     R4_V_LSHLREV_B32_E32 3, R_IMM(4), 0
     R4_V_XOR_B32_E32     32, R_IMM(16), 0
     R4_V_LSHLREV_B32_E32 32, R_IMM(2), 32
+%ifdef KV_F16
+    R4_V_LSHLREV_B32_E32 38, R_IMM(3), 0            ; v38 = lane * 8 (F16 K/V row offset)
+%endif
 
     ; Load Q[0..255] ONCE into v8..v15 (2x global_load_b128)
     R4_GLOBAL_LOAD_B128  8,  3, 6, 0
@@ -85,9 +111,16 @@ times (256 - 64) db 0
 
 .t_loop:
     ; 1. Load K[t] (2x b128 -> v24..v31)
+%ifdef KV_F16
+    R4_GLOBAL_LOAD_B64   34, 38, 8, 0
+    R4_GLOBAL_LOAD_B64   36, 38, 8, 256
+    R4_S_WAIT_LOADCNT    0
+    KV_EXPAND
+%else
     R4_GLOBAL_LOAD_B128  24, 3, 8, 0
     R4_GLOBAL_LOAD_B128  28, 3, 8, 512
     R4_S_WAIT_LOADCNT    0
+%endif
 
     ; 2. Partial Q . K dot (8 floats/lane -> v4)
     R4_V_MUL_F32_E32     4, R_VSRC(8),  24
@@ -100,8 +133,13 @@ times (256 - 64) db 0
     R4_V_FMAC_F32_E32    4, R_VSRC(15), 31
 
     ; 3. Issue V[t] load EARLY (hides V latency behind DPP + softmax + O*=alpha!)
+%ifdef KV_F16
+    R4_GLOBAL_LOAD_B64   34, 38, 10, 0
+    R4_GLOBAL_LOAD_B64   36, 38, 10, 256
+%else
     R4_GLOBAL_LOAD_B128  24, 3, 10, 0
     R4_GLOBAL_LOAD_B128  28, 3, 10, 512
+%endif
 
     ; 4. Wave32 DPP reduction -> full sum in v4 across all 32 lanes
     R4_V_ADD_F32_DPP     4, 4, 4, 0x00B1
@@ -134,6 +172,9 @@ times (256 - 64) db 0
 
     ; 7. Accumulate O[0..7] += p * V[t]
     R4_S_WAIT_LOADCNT    0
+%ifdef KV_F16
+    KV_EXPAND
+%endif
 %assign _i 0
 %rep 8
     R4_V_FMAC_F32_E32    (16 + _i), R_VSRC(7), (24 + _i)

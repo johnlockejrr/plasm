@@ -40,7 +40,11 @@
 %define Q4_MAX_SEQ_LOG2         15
 %endif
 %define Q4_MAX_SEQ              (1 << Q4_MAX_SEQ_LOG2)
-%define KV_LAYER_SHIFT          (Q4_MAX_SEQ_LOG2 + 11)      ; bytes per layer = max_seq * 2 heads * 256 * 4
+%ifdef KV_F16
+%define KV_LAYER_SHIFT          (Q4_MAX_SEQ_LOG2 + 10)      ; bytes per layer = max_seq * 2 heads * 256 * 2 (half)
+%else
+%define KV_LAYER_SHIFT          (Q4_MAX_SEQ_LOG2 + 11)      ; bytes per layer = max_seq * 2 heads * 256 * 4 (float)
+%endif
 %define KV_TOTAL_BYTES          (11 << KV_LAYER_SHIFT)      ; per buffer (K or V)
 %define Q4_SSM_D_CONV           4
 %define Q4_SSM_D_STATE          128

@@ -34,8 +34,10 @@ def nasm_bin(path):
     with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as tf:
         out = tf.name
     try:
-        r = subprocess.run(["nasm", "-f", "bin", "-I", d + "/", "-I", d + "/../", "-I", d + "/../../",
-                            path, "-o", out], capture_output=True, text=True, cwd=d)
+        # NASM_EXTRA="-DKV_F16" verifies a build variant (all kernels are assembled with it)
+        r = subprocess.run(["nasm", *os.environ.get("NASM_EXTRA", "").split(), "-f", "bin", "-I", d + "/",
+                            "-I", d + "/../", "-I", d + "/../../", path, "-o", out],
+                           capture_output=True, text=True, cwd=d)
         if r.returncode:
             return None, (r.stderr.strip().splitlines() or ["nasm failed"])[0]
         return open(out, "rb").read(), None

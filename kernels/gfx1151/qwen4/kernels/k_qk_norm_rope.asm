@@ -13,8 +13,8 @@
 ;   +0x10: u64 Qcur_full   (float[16, 512])
 ;   +0x18: u64 K_in        (float[2, 256])
 ;   +0x20: u64 V_in        (float[2, 256])
-;   +0x28: u64 K_cache     (float[max_seq, 2, 256])
-;   +0x30: u64 V_cache     (float[max_seq, 2, 256])
+;   +0x28: u64 K_cache     (float[max_seq, 2, 256]; half[...] when assembled with -DKV_F16)
+;   +0x30: u64 V_cache     (same)
 ;   +0x38: u64 q_norm      (float[256])
 ;   +0x40: u64 k_norm      (float[256])
 ;   +0x48: u32 pos
@@ -56,6 +56,9 @@ times (256 - 64) db 0
     R4_S_ADD_CO_CI_U32   13, 13, R_IMM(0)
 
     R4_V_LSHLREV_B32_E32 1, R_IMM(2), 0             ; v1 = d * 4
+%ifdef KV_F16
+    R4_V_LSHLREV_B32_E32 14, R_IMM(1), 0            ; v14 = d * 2 (byte offset inside an F16 cache row)
+%endif
 
     ; Branch: s2 < 16 => Q head, else KV head
     R4_S_CMP_LT_U32      2, R_IMM(16)
@@ -87,9 +90,16 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      12, 12, 25
     R4_S_ADD_CO_CI_U32   13, 13, R_IMM(0)           ; V_in + kvh*1024
 
+%ifdef KV_F16
+    ; Cache byte offset = (pos * 2 + kvh) * 512 = (pos << 10) + kvh*512
+    R4_S_LSHL_B32        26, 22, R_IMM(10)
+    R4_S_LSHL_B32        27, 24, R_IMM(9)
+    R4_S_ADD_CO_U32      26, 26, 27
+%else
     ; Cache byte offset = (pos * 2 + kvh) * 1024 = (pos << 11) + kvh*1024
     R4_S_LSHL_B32        26, 22, R_IMM(11)
     R4_S_ADD_CO_U32      26, 26, 25
+%endif
     R4_S_ADD_CO_U32      4, 14, 26                  ; dst_ptr = K_cache[pos, kvh]
     R4_S_ADD_CO_CI_U32   5, 15, R_IMM(0)
     R4_S_ADD_CO_U32      16, 16, 26                 ; V_cache[pos, kvh]
@@ -99,7 +109,12 @@ times (256 - 64) db 0
     R4_GLOBAL_LOAD_B32   3, 1, 12, 0                ; v3 = V[kvh, d]
     R4_GLOBAL_LOAD_B32   4, 1, 20, 0                ; v4 = k_norm[d]
     R4_S_WAIT_LOADCNT    0
+%ifdef KV_F16
+    R4_V_CVT_F16_F32_E32 15, R_VSRC(3)
+    R4_GLOBAL_STORE_B16  14, 15, 16, 0              ; V_cache[pos, kvh, d] = f16(V)
+%else
     R4_GLOBAL_STORE_B32  1, 3, 16, 0                ; V_cache[pos, kvh, d] = V
+%endif
 
 .do_norm_rope:
     ; 256-thread LDS RMSNorm on v2 with weight v4 (eps = 1e-6)
@@ -146,6 +161,14 @@ times (256 - 64) db 0
     R4_V_CMP_LE_U32_E32  R_IMM(64), 0               ; vcc_lo = (64 <= d)
     R4_S_AND_SAVEEXEC_B32 28, S_VCC_LO
     R4_S_CBRANCH_EXECZ   .skip_pass
+%ifdef KV_F16
+    R4_S_CMP_LT_U32      2, R_IMM(16)
+    R4_S_CBRANCH_SCC1    .pass_f32                  ; Q heads keep F32
+    R4_V_CVT_F16_F32_E32 15, R_VSRC(2)
+    R4_GLOBAL_STORE_B16  14, 15, 4, 0               ; K_cache[pos, kvh, d] = f16(K)
+    R4_S_BRANCH          .skip_pass
+.pass_f32:
+%endif
     R4_GLOBAL_STORE_B32  1, 2, 4, 0
 .skip_pass:
     R4_S_MOV_B32         S_EXEC_LO, 28
@@ -176,6 +199,16 @@ times (256 - 64) db 0
     R4_V_MUL_F32_E32     13, R_VSRC(2), 11
     R4_V_FMAC_F32_E32    13, R_VSRC(8), 10
 
+%ifdef KV_F16
+    R4_S_CMP_LT_U32      2, R_IMM(16)
+    R4_S_CBRANCH_SCC1    .rope_f32
+    R4_V_CVT_F16_F32_E32 15, R_VSRC(12)
+    R4_V_CVT_F16_F32_E32 16, R_VSRC(13)
+    R4_GLOBAL_STORE_B16  14, 15, 4, 0
+    R4_GLOBAL_STORE_B16  14, 16, 4, 64              ; dim d + 32 (2 bytes each)
+    R4_S_BRANCH          .done
+.rope_f32:
+%endif
     R4_GLOBAL_STORE_B32  1, 12, 4, 0
     R4_GLOBAL_STORE_B32  1, 13, 4, 128
 

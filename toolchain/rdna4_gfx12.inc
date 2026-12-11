@@ -257,6 +257,10 @@
     dd (0x7E001600 | (((%1) & 0xFF) << 17) | ((%2) & 0x1FF))
 %endmacro
 
+%macro R4_V_CVT_F16_F32_E32 2       ; vdst, src0 (op=0x0A; low 16 bits = f16, high bits zeroed)
+    dd (0x7E001400 | (((%1) & 0xFF) << 17) | ((%2) & 0x1FF))
+%endmacro
+
 %macro R4_V_EXP_F32_E32 2           ; vdst, src0 (op=0x25, computes 2^x)
     dd (0x7E004A00 | (((%1) & 0xFF) << 17) | ((%2) & 0x1FF))
 %endmacro
@@ -529,6 +533,12 @@
     dd (0xEE05C000 | ((%3) & 0x7F))
     dd ((%1) & 0xFF)
     dd ((((%4) & 0xFFFFFF) << 8) | ((%2) & 0xFF))
+%endmacro
+
+%macro R4_GLOBAL_STORE_B16 4        ; vaddr, vdata, saddr, offset (stores the low 16 bits)
+    dd (0xEE064000 | ((%3) & 0x7F))
+    dd (((%2) & 0xFF) << 23)
+    dd ((((%4) & 0xFFFFFF) << 8) | ((%1) & 0xFF))
 %endmacro
 
 %macro R4_GLOBAL_STORE_B32 4        ; vaddr, vdata, saddr, offset

@@ -2,6 +2,16 @@ BUILD := build
 MTP_K ?= 3
 # experiments for the host layer, e.g. make NASM_EXTRA='-DPLASM_BAR_ALL -DPLASM_GCR_BAR=0x103C0'
 NASM_EXTRA ?=
+# KV cache element type: f32 (default until validated on hardware) or f16 (half the memory and attention traffic).
+# Changing it needs a 'make clean'.   make KV_TYPE=f16
+KV_TYPE ?= f32
+ifeq ($(KV_TYPE),f16)
+KVDEF := -DKV_F16
+else ifeq ($(KV_TYPE),f32)
+KVDEF :=
+else
+$(error KV_TYPE must be f32 or f16)
+endif
 SEQ_LOG2 ?= 15
 KERNELS := k_gemv_q8 k_gemv_f32 k_gemv_bf16 k_gemv_q5k k_moe_q4k k_moe_q5k k_moe_q6k k_moe_iq4xs \
            k_hc_norm k_hc_pre_mix k_hc_combine k_ple_gate k_ple_conv_add \
@@ -29,7 +39,7 @@ $(BUILD):
 	mkdir -p $@
 
 $(BUILD)/%.bin: kernels/%.asm ../../../toolchain/rdna4_gfx12.inc | $(BUILD)
-	nasm -Wall -Werror -I kernels -f bin $< -o $@
+	nasm -Wall -Werror $(KVDEF) -I kernels -f bin $< -o $@
 
 $(BUILD)/kfd.o: ../kfd.asm ../kfd_consts.inc | $(BUILD)
 	nasm $(NASM_EXTRA) -Wall -Werror -w-reloc-rel -w-reloc-abs -I.. -f elf64 $< -o $@
@@ -41,7 +51,7 @@ $(BUILD)/tokenizer_qwen4.o: tokenizer_qwen4.asm ../kfd_consts.inc | $(BUILD)
 	nasm -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I.. -I. -f elf64 $< -o $@
 
 $(BUILD)/main.o: main.asm qwen4_consts.inc ../kfd_consts.inc ../model_paths.inc $(KERNEL_BINS) | $(BUILD)
-	nasm $(NASM_EXTRA) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DMTP_K=$(MTP_K) -DQ4_MAX_SEQ_LOG2=$(SEQ_LOG2) -I.. -I. -f elf64 $< -o $@
+	nasm $(NASM_EXTRA) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DMTP_K=$(MTP_K) -DQ4_MAX_SEQ_LOG2=$(SEQ_LOG2) $(KVDEF) -I.. -I. -f elf64 $< -o $@
 
 $(BUILD)/qwen4_kfd: $(BUILD)/main.o $(BUILD)/gguf_qwen4.o $(BUILD)/tokenizer_qwen4.o $(BUILD)/kfd.o
 	ld -static -nostdlib -z noexecstack -o $@ $^

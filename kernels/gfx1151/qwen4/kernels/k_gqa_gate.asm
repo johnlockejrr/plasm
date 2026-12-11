@@ -8,8 +8,8 @@
 ; Kernarg (56B):
 ;   +0x00: u64 out      (float[B, 16, 256])
 ;   +0x08: u64 Q        (float[B, 16, 256])
-;   +0x10: u64 K_cache  (float[max_seq, 2, 256])
-;   +0x18: u64 V_cache  (float[max_seq, 2, 256])
+;   +0x10: u64 K_cache  (float[max_seq, 2, 256]; half[...] when assembled with -DKV_F16)
+;   +0x18: u64 V_cache  (same)
 ;   +0x20: u64 gate     (float[B, 16, 256])
 ;   +0x28: u32 seq_len
 ;   +0x2C: f32 scale    (0.0625f = 0x3D800000)
@@ -45,7 +45,11 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      14, 14, 20                 ; causal seq_len = base_seq_len + tok!
 
     ; head_bytes = 256 * 4 = 1024; kv_stride = 2 * 1024 = 2048
+%ifdef KV_F16
+    R4_S_MOV_B32_LIT     18, 1024                   ; F16 cache: kv_stride = 2 * 256 * 2
+%else
     R4_S_MOV_B32_LIT     18, 2048
+%endif
     R4_S_LSHL_B32        19, 2, R_IMM(10)           ; tgid * 1024
     R4_S_ADD_CO_U32      4, 4, 19
     R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
@@ -57,7 +61,11 @@ times (256 - 64) db 0
     ; kvh = (tgid & 15) >> 3 (0 or 1); offset K and V by kvh * 1024
     R4_S_LSHR_B32        20, 2, R_IMM(3)
     R4_S_AND_B32         20, 20, R_IMM(1)
+%ifdef KV_F16
+    R4_S_LSHL_B32        20, 20, R_IMM(9)
+%else
     R4_S_LSHL_B32        20, 20, R_IMM(10)
+%endif
     R4_S_ADD_CO_U32      8, 8, 20
     R4_S_ADD_CO_CI_U32   9, 9, R_IMM(0)
     R4_S_ADD_CO_U32      10, 10, 20
@@ -85,10 +93,19 @@ times (256 - 64) db 0
     R4_S_MOV_B32         21, R_IMM(0)
 .dot_loop:
     R4_V_ADD_NC_U32_E32  4, 21, 0
+%ifdef KV_F16
+    R4_V_LSHLREV_B32_E32 13, R_IMM(1), 4            ; v13 = idx * 2 (F16 K address)
+%endif
     R4_V_LSHLREV_B32_E32 4, R_IMM(2), 4
     R4_GLOBAL_LOAD_B32   6, 4, 6, 0
+%ifdef KV_F16
+    R4_GLOBAL_LOAD_U16   7, 13, 8, 0
+    R4_S_WAIT_LOADCNT    0
+    R4_V_CVT_F32_F16_E32 7, R_VSRC(7)
+%else
     R4_GLOBAL_LOAD_B32   7, 4, 8, 0
     R4_S_WAIT_LOADCNT    0
+%endif
     R4_V_FMAC_F32_E32    5, R_VSRC(6), 7
     R4_S_ADD_CO_U32      21, 21, R_IMM(32)
     R4_S_CMP_LT_U32      21, 23
@@ -119,10 +136,20 @@ times (256 - 64) db 0
     R4_S_MOV_B32         21, R_IMM(0)
 .v_loop:
     R4_V_ADD_NC_U32_E32  4, 21, 0
+%ifdef KV_F16
+    R4_V_LSHLREV_B32_E32 13, R_IMM(1), 4            ; v13 = idx * 2 (F16 V address)
+%endif
     R4_V_LSHLREV_B32_E32 4, R_IMM(2), 4
     R4_DS_LOAD_B32       9, 4, 0
+%ifdef KV_F16
+    R4_GLOBAL_LOAD_U16   10, 13, 10, 0
+%else
     R4_GLOBAL_LOAD_B32   10, 4, 10, 0
+%endif
     R4_S_WAIT_LOADCNT_DSCNT 0
+%ifdef KV_F16
+    R4_V_CVT_F32_F16_E32 10, R_VSRC(10)
+%endif
     R4_V_MUL_F32_E32     9, R_VSRC(9), 7
     R4_V_FMAC_F32_E32    9, R_VSRC(8), 10
     R4_DS_STORE_B32      4, 9, 0
