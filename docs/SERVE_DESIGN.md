@@ -90,3 +90,15 @@ Async Python (aiohttp), one engine, one worker, a FIFO queue, cancel on client d
 ## Branching
 
 Work lives on `gfx1151-serve`, based on `gfx1151-port`. `main` and `gfx1151-port` are not touched.
+
+
+## Context length
+
+The qwen4 engine's context used to be fixed at 2048 tokens. The KV cache now lives in its own
+buffers (`g_kv_k`/`g_kv_v`) sized at build time: `make SEQ_LOG2=n` (default 15 = 32768 tokens).
+Cost is 44 KiB per position (K+V over the 11 attention layers including the MTP block), i.e.
+1.4 GiB at 32K and 5.5 GiB at 128K. `READY.max_ctx` reports the built value and the client
+rejects requests with `prompt + max_new + 8 > max_ctx` with "context length exceeded".
+The attention kernels take the position count at run time, so no kernel changed.
+Known limits at long context: prefill is one token per pass (slow) and decode attention uses
+16 single-wave workgroups; both are tracked as follow-up tasks.
