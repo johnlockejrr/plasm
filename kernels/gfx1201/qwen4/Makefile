@@ -14,10 +14,11 @@ KERNELS := k_gemv_q8 k_gemv_f32 k_gemv_bf16 k_gemv_q5k k_moe_q4k k_moe_q5k k_moe
            k_gemv_q4_0_b4_fast k_gemv_q8_b4_fast \
            k_delta128_b4_fast k_gdn_norm_gate_q8 \
            k_lmhead_q4_0_b4_r128 k_lmhead_q4_0_b1_r128 k_argmax_partials \
-           k_gqa_gate_fast k_gemv_q8_b4_k256 k_gemv_q8_b4_k8192
+           k_gqa_gate_fast k_gemv_q8_b4_k256 k_gemv_q8_b4_k8192 \
+           k_topk_s1 k_topk_s2
 KERNEL_BINS := $(patsubst %,$(BUILD)/%.bin,$(KERNELS))
 
-.PHONY: all verify run clean
+.PHONY: all verify run clean test-topk
 
 all: $(BUILD)/qwen4_kfd
 
@@ -51,6 +52,18 @@ verify: $(KERNEL_BINS) $(BUILD)/qwen4_kfd
 
 run: $(BUILD)/qwen4_kfd
 	./$(BUILD)/qwen4_kfd
+
+$(BUILD)/test_topk.o: test_topk.asm ../kfd_consts.inc $(BUILD)/k_topk_s1.bin $(BUILD)/k_topk_s2.bin | $(BUILD)
+	nasm -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I.. -I. -f elf64 $< -o $@
+
+$(BUILD)/test_topk: $(BUILD)/test_topk.o $(BUILD)/kfd.o
+	ld -static -nostdlib -z noexecstack -o $@ $^
+
+# Standalone hardware test of the GPU top-K kernels (needs /dev/kfd)
+test-topk: $(BUILD)/test_topk
+	python3 verify_topk.py --gen
+	./$(BUILD)/test_topk
+	python3 verify_topk.py --check
 
 clean:
 	rm -rf $(BUILD)

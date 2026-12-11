@@ -41,13 +41,13 @@ Order of operations follows vLLM's v1 sampler, the reference for Alibaba's recom
 
 ### Candidate cap (read this)
 
-The sampler never sees the full vocabulary. The engine returns the **K best candidates** as (token id, exact logit) pairs (K up to 128). Consequences:
+The sampler never sees the full vocabulary. The engine returns the **K best candidates** as (token id, exact logit) pairs: K up to 64 on the plain `qwen4` engine (GPU top-K kernels), up to 128 on the exl3/dflash2 engines (survivors of the 2-bit screen). Consequences:
 
 - **Exact whenever the kept set is cut inside the candidates.** With `top_k <= K` (Qwen's recommended `top_k=20`), or when `min_p` / `top_p` cut the set before the candidates run out, the result is identical to sampling from the full vocabulary. This is tested against an independent full-vocabulary reference: 400 random trials with penalties, agreement better than 1e-9.
 - **Penalties are safe.** They only ever lower a logit, so a token outside the unpenalised top-K cannot be promoted into the kept set by a penalty.
 - **Truncated when nothing cuts the set.** If a request disables `top_k` (0 or -1) and uses only `top_p` (or nothing) with a very flat distribution, the nucleus can extend past the K candidates. The distribution is then truncated to the K candidates. Each sampled token carries an `exact` flag; the server logs a counter of truncated draws, and reports it in a response header (`x-plasm-sampling-truncated`).
 - **Candidate quality depends on the engine** *(to confirm in tasks #19, #22)*:
-  - plain `qwen4`: the LM head materialises the full 248,320-entry logits, so candidates are the exact top-K. No recall question.
+  - plain `qwen4`: the LM head materialises the full 248,320-entry logits, and two new kernels (`k_topk_s1`, `k_topk_s2`: per-workgroup selection, then a 256-way merge) extract the exact top-K from them. No recall question. The kernels are checked by `make test-topk` in `kernels/<arch>/qwen4`.
   - `qwen4-exl3`, `qwen4-dflash2`: a 2-bit screen picks the rows that are then scored exactly. Greedy only needs the single best row to survive the screen; sampling needs the true top 20. Screen recall is measured on hardware (task #23) before this is trusted. Fallback: an optional exact head over the whole vocabulary.
 
 ### Per-model defaults
