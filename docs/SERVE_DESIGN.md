@@ -1,0 +1,92 @@
+# Plasm serving layer: design
+
+Status: design, written before the implementation. Sections marked *(to confirm)* depend on engine code that is read while the matching task is done and are updated then.
+
+## Goals
+
+- Keep the model **resident**. One long-lived engine process loads the weights once; requests never reload.
+- Speak the APIs clients already use: OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/models`) and Anthropic (`/v1/messages`), both with streaming.
+- Real sampling: `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `frequency_penalty`, `repetition_penalty`, `seed`, with per-model default sets (Alibaba's recommended values for Qwen4).
+- Do not slow down greedy decoding, and do not change the existing greedy results.
+
+## Non-goals (v1)
+
+- Continuous batching. The batch lanes (B=8/16) are used by speculative decoding, not by separate users. Requests run one at a time; others wait in a queue.
+- Putting HTTP, JSON or Jinja into assembly.
+
+## Architecture
+
+```
+ client ──HTTP──▶ plasm_serve (Python, async)  ──pipe/socket──▶  engine (NASM, resident)
+ OpenAI / Anthropic    chat template, stop strings,   binary frames      weights, KFD queues,
+ SSE streaming         tool/reasoning parsing,                           KV / state arenas
+                       sampler, request queue
+```
+
+The engine does what only it can do: run the model and return candidate logits. The frontend does everything that is easier to write and test in Python, including the sampler.
+
+## Sampling
+
+Implemented in `serve/plasm_serve/sampler.py` and tested without a GPU (`serve/tests`).
+
+Order of operations follows vLLM's v1 sampler, the reference for Alibaba's recommendations:
+
+1. penalties: repetition (prompt + output tokens), frequency, presence (output tokens only)
+2. temperature
+3. `min_p`
+4. `top_k`, then `top_p` on the distribution renormalised after `top_k`
+5. draw one token
+
+`temperature < 1e-5` is greedy: argmax of the penalised logits, ties to the smaller token id.
+
+### Candidate cap (read this)
+
+The sampler never sees the full vocabulary. The engine returns the **K best candidates** as (token id, exact logit) pairs (K up to 128). Consequences:
+
+- **Exact whenever the kept set is cut inside the candidates.** With `top_k <= K` (Qwen's recommended `top_k=20`), or when `min_p` / `top_p` cut the set before the candidates run out, the result is identical to sampling from the full vocabulary. This is tested against an independent full-vocabulary reference: 400 random trials with penalties, agreement better than 1e-9.
+- **Penalties are safe.** They only ever lower a logit, so a token outside the unpenalised top-K cannot be promoted into the kept set by a penalty.
+- **Truncated when nothing cuts the set.** If a request disables `top_k` (0 or -1) and uses only `top_p` (or nothing) with a very flat distribution, the nucleus can extend past the K candidates. The distribution is then truncated to the K candidates. Each sampled token carries an `exact` flag; the server logs a counter of truncated draws, and reports it in a response header (`x-plasm-sampling-truncated`).
+- **Candidate quality depends on the engine** *(to confirm in tasks #19, #22)*:
+  - plain `qwen4`: the LM head materialises the full 248,320-entry logits, so candidates are the exact top-K. No recall question.
+  - `qwen4-exl3`, `qwen4-dflash2`: a 2-bit screen picks the rows that are then scored exactly. Greedy only needs the single best row to survive the screen; sampling needs the true top 20. Screen recall is measured on hardware (task #23) before this is trusted. Fallback: an optional exact head over the whole vocabulary.
+
+### Per-model defaults
+
+`serve/plasm_serve/profiles.json` holds default sets per model family, chosen by a regex on the model name and by thinking mode. Request fields override the profile. Shipped:
+
+| profile | mode | temperature | top_p | top_k | min_p | presence | repetition |
+|---|---|---|---|---|---|---|---|
+| qwen4 | thinking | 1.0 | 0.95 | 20 | 0.0 | 0.0 | 1.0 |
+| qwen4 | non_thinking | 0.7 | 0.80 | 20 | 0.0 | 1.5 | 1.0 |
+| generic | either | 1.0 | 1.0 | off | 0.0 | 0.0 | 1.0 |
+
+Thinking mode comes from the request (`chat_template_kwargs.enable_thinking` for OpenAI, `thinking` for Anthropic); if absent, the profile's `default_mode` is used (`thinking` for qwen4, an assumption to check against the model's chat template).
+
+### Speculative engines
+
+`qwen4-exl3` and `qwen4-dflash2` currently accept a draft token only if it equals the target's argmax. With sampling, each verified position instead draws a token from the target distribution (`accept_drafts`), and the draft is accepted when it equals that draw. Emitted tokens are always target samples, so the output distribution is exactly that of ordinary sampling; with a fixed seed the output is bit-identical to non-speculative sampling (tested). The price is a lower acceptance rate as temperature rises. Greedy requests keep the existing fast path unchanged.
+
+## Engine protocol (v1) *(to confirm in task #20)*
+
+Binary frames over the engine's stdin/stdout (the frontend spawns the engine): `u32 type, u32 length, payload`, little-endian. No JSON in assembly.
+
+Frontend to engine: `REQUEST` (flags, `max_new`, `K`, prompt text), `TOKEN` (chosen token, plain engine), `ACCEPT` (emitted tokens, speculative engines), `CANCEL`, `SHUTDOWN`.
+
+Engine to frontend: `READY` (vocab size, max K, context length), `PROMPT_TOKENS` (the ids the engine's tokenizer produced, needed for the repetition penalty), `CANDIDATES` (per position: K x (u32 id, f32 logit), and the draft tokens used), `TOKENS` (greedy fast path: tokens streamed while the engine free-runs), `DONE` (stop reason, timings), `ERROR`.
+
+One round trip per token (plain) or per verify step (speculative). Expected cost is well under a millisecond against 12 to 28 ms per step; measured on hardware.
+
+Open point: whether the engine's tokenizer recognises special tokens (`<|im_start|>`) in rendered text. If not, the frontend sends token ids built from the GGUF vocabulary instead.
+
+## Frontend
+
+Async Python (aiohttp), one engine, one worker, a FIFO queue, cancel on client disconnect. Chat templates via Jinja from the model's metadata. Tool-call and reasoning-block parsing adapted from vLLM's parsers (Apache-2.0); copied files keep their licence headers and are listed in `serve/THIRD_PARTY.md`.
+
+## Testing
+
+- Sandbox (no GPU): sampler and profiles unit tests; HTTP frontend against a fake engine that speaks the frame protocol.
+- Hardware (Strix Halo): greedy output identical to the existing engines; smoke through `curl`, an OpenAI client and an Anthropic client; temperature sweeps; screen-recall measurement; speculative acceptance versus temperature.
+
+## Branching
+
+Work lives on `gfx1151-serve`, based on `gfx1151-port`. `main` and `gfx1151-port` are not touched.
