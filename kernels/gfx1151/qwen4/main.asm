@@ -141,6 +141,8 @@ INCBIN_K bk_gemv_q8_b4_k256,"build/k_gemv_q8_b4_k256.bin"
 INCBIN_K bk_gemv_q8_b4_k8192,"build/k_gemv_q8_b4_k8192.bin"
 INCBIN_K bk_topk_s1,"build/k_topk_s1.bin"
 INCBIN_K bk_topk_s2,"build/k_topk_s2.bin"
+INCBIN_K bk_gqa_split,"build/k_gqa_split.bin"
+INCBIN_K bk_gqa_combine,"build/k_gqa_combine.bin"
 
 section .bss
 align 16
@@ -157,6 +159,7 @@ g_b4_bases:     resq 6          ; up to 6 target slot base VAs (g_state + slot*6
 g_h_mtp_ptr:    resq 1          ; GPU VA of post-L39 h for next MTP Draft 1
 g_kv_k:         resq 1          ; attention K cache (KV_TOTAL_BYTES)
 g_kv_v:         resq 1          ; attention V cache (KV_TOTAL_BYTES)
+g_attn_part:    resq 1          ; split-KV partials (ATTN_PART_BYTES)
 tok_hist:       resd Q4_MAX_SEQ
 batch_toks:     resd 6          ; [t0, d1, d2, d3, d4, d5]
 mtp_steps:      resq 1
@@ -234,6 +237,78 @@ print_u64:
     mov r9d,(%5)
     call kfd_enqueue
 %endmacro
+
+%ifdef SPLIT_ATTN
+; Split-KV GQA decode + sigmoid(gate): ACT_ATTN_Q/GATE -> ACT_ATTN_OUT (rbx = state base).
+;   edi = ntok, esi = seq_len of token 0 (token t attends seq_len + t positions), rdx = K layer base, rcx = V layer base
+; Stage 1 runs one wave per (token, head, 128-position chunk); stage 2 merges the chunks.
+; nch = next power of two >= max(4, ceil((seq_len + ntok - 1) / 128)); empty chunks are handled by the kernels.
+run_gqa_attn:
+    push rbp
+    push rdx                    ; [rsp+24] K
+    push rcx                    ; [rsp+16] V
+    push rdi                    ; [rsp+8]  ntok
+    push rsi                    ; [rsp+0]  seq_len
+    lea eax,[rsi+rdi+126]
+    shr eax,7
+    mov ebp,4
+.nl:
+    cmp ebp,eax
+    jae .nd
+    add ebp,ebp
+    jmp .nl
+.nd:
+    bsf ecx,ebp                 ; cl = log2(nch)
+    ALLOC_KA r9
+    mov rax,[g_attn_part]
+    mov [r9+0x00],rax
+    lea rdx,[rbx+ACT_ATTN_Q]
+    mov [r9+0x08],rdx
+    mov rdx,[rsp+24]
+    mov [r9+0x10],rdx
+    mov rdx,[rsp+16]
+    mov [r9+0x18],rdx
+    add rax,ATTN_PART_O_BYTES
+    mov [r9+0x20],rax
+    mov eax,[rsp+0]
+    mov [r9+0x28],eax
+    mov dword [r9+0x2C],Q4_ATTN_SCALE_F32
+    mov [r9+0x30],ecx
+    mov edx,[rsp+8]
+    shl edx,4                   ; ntok*16 (token, head) ids
+    shl edx,cl                  ; * nch
+    shl edx,5                   ; * 32 threads
+    mov rdi,[g_code_vram]
+    add rdi,KSLOT_GQA_SPLIT
+    mov rsi,r9
+    mov ecx,32
+    xor r8d,r8d
+    mov r9d,1
+    call kfd_enqueue
+
+    ALLOC_KA r9
+    lea rdx,[rbx+ACT_ATTN_OUT]
+    mov [r9+0x00],rdx
+    mov rax,[g_attn_part]
+    mov [r9+0x08],rax
+    add rax,ATTN_PART_O_BYTES
+    mov [r9+0x10],rax
+    lea rdx,[rbx+ACT_ATTN_GATE]
+    mov [r9+0x18],rdx
+    mov [r9+0x20],ebp
+    mov edx,[rsp+8]
+    shl edx,9                   ; ntok * 16 * 32
+    mov rdi,[g_code_vram]
+    add rdi,KSLOT_GQA_COMBINE
+    mov rsi,r9
+    mov ecx,32
+    xor r8d,r8d
+    mov r9d,1
+    call kfd_enqueue
+    add rsp,32
+    pop rbp
+    ret
+%endif
 
 ; Helper: quantize FP32 vector -> Q8_1 (rdi=out_q8_1, rsi=in_f32, edx=K, r9d=barrier)
 run_quant_q8_1:
@@ -978,6 +1053,13 @@ qwen4_forward_token:
     add r8,rax
     mov r10,[g_kv_v]
     add r10,rax
+%ifdef SPLIT_ATTN
+    mov edi,1
+    lea esi,[r13d+1]
+    mov rdx,r8
+    mov rcx,r10
+    call run_gqa_attn
+%else
     ALLOC_KA r9
     lea rdx,[rbx+ACT_ATTN_OUT]
     mov [r9+0x00],rdx
@@ -992,6 +1074,7 @@ qwen4_forward_token:
     mov dword [r9+0x2C],Q4_ATTN_SCALE_F32
     mov qword [r9+0x30],0
     ENQ KSLOT_GQA_GATE_FAST, (16*32), 32, 0, 1
+%endif
 
     lea rdi,[rbx+ACT_MIX_Q8]
     lea rsi,[rbx+ACT_ATTN_OUT]
@@ -1430,6 +1513,13 @@ qwen4_mtp_step:
     add r8,rax
     mov r10,[g_kv_v]
     add r10,rax
+%ifdef SPLIT_ATTN
+    mov edi,1
+    lea esi,[r13d+1]
+    mov rdx,r8
+    mov rcx,r10
+    call run_gqa_attn
+%else
     ALLOC_KA r9
     lea rdx,[rbx+ACT_ATTN_OUT]
     mov [r9+0x00],rdx
@@ -1444,6 +1534,7 @@ qwen4_mtp_step:
     mov dword [r9+0x2C],Q4_ATTN_SCALE_F32
     mov qword [r9+0x30],0
     ENQ KSLOT_GQA_GATE_FAST, (16*32), 32, 0, 1
+%endif
 
     lea rdi,[rbx+ACT_MIX_Q8]
     lea rsi,[rbx+ACT_ATTN_OUT]
@@ -2181,6 +2272,13 @@ qwen4_forward_batch4:
     ENQ KSLOT_QK_NORM_ROPE, (B_VERIFY*32*256), 256, 1024, 1
 
     ; ONE batched causal GQA decode + fused inline Q8_1 -> ACT_MIX_Q8 across ALL B_VERIFY tokens!
+%ifdef SPLIT_ATTN
+    mov edi,B_VERIFY
+    lea esi,[r13d+1]
+    mov rdx,[rsp+8]
+    mov rcx,[rsp+0]
+    call run_gqa_attn
+%else
     ALLOC_KA r9
     lea rdx,[rbx+ACT_ATTN_OUT]
     mov [r9+0x00],rdx
@@ -2197,6 +2295,7 @@ qwen4_forward_batch4:
     mov dword [r9+0x2C],Q4_ATTN_SCALE_F32
     mov qword [r9+0x30],0
     ENQ KSLOT_GQA_GATE_FAST, (B_VERIFY*16*32), 32, 0, 1
+%endif
     add rsp,16
 
     lea rdi,[rbx+ACT_MIX_Q8]
@@ -2707,6 +2806,10 @@ _start:
     LOAD_K KSLOT_GEMV_Q8_B4_K8192, bk_gemv_q8_b4_k8192
     LOAD_K KSLOT_TOPK_S1,          bk_topk_s1
     LOAD_K KSLOT_TOPK_S2,          bk_topk_s2
+%ifdef SPLIT_ATTN
+    LOAD_K KSLOT_GQA_SPLIT,        bk_gqa_split
+    LOAD_K KSLOT_GQA_COMBINE,      bk_gqa_combine
+%endif
 
     ; Attention KV cache (K and V), sized by Q4_MAX_SEQ
     mov rdi,KV_TOTAL_BYTES
@@ -2721,6 +2824,14 @@ _start:
     test rax,rax
     jz .e_alloc
     mov [g_kv_v],rax
+%ifdef SPLIT_ATTN
+    mov rdi,ATTN_PART_BYTES
+    mov rsi,KFD_ALLOC_VRAM_PUBLIC
+    call kfd_alloc
+    test rax,rax
+    jz .e_alloc
+    mov [g_attn_part],rax
+%endif
 
     ; Allocate 512 MiB VRAM state + activation + 5-slot checkpoint ring
     mov rdi,ST_TOTAL_SIZE

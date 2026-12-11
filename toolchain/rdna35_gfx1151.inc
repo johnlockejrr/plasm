@@ -582,6 +582,9 @@
 %macro R4_GLOBAL_LOAD_B128 4        ; vdst (4 regs)
     R35_FLAT_LOAD 0x17, %1, %2, %3, %4
 %endmacro
+%macro R4_GLOBAL_STORE_B64 4        ; vaddr, vdata (2 regs), saddr, offset
+    R35_FLAT_STORE 0x1B, %1, %2, %3, %4
+%endmacro
 %macro R4_GLOBAL_STORE_B16 4        ; vaddr, vdata, saddr, offset
     R35_FLAT_STORE 0x19, %1, %2, %3, %4
 %endmacro

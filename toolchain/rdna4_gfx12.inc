@@ -535,6 +535,12 @@
     dd ((((%4) & 0xFFFFFF) << 8) | ((%2) & 0xFF))
 %endmacro
 
+%macro R4_GLOBAL_STORE_B64 4        ; vaddr, vdata (2 regs), saddr, offset
+    dd (0xEE06C000 | ((%3) & 0x7F))
+    dd (((%2) & 0xFF) << 23)
+    dd ((((%4) & 0xFFFFFF) << 8) | ((%1) & 0xFF))
+%endmacro
+
 %macro R4_GLOBAL_STORE_B16 4        ; vaddr, vdata, saddr, offset (stores the low 16 bits)
     dd (0xEE064000 | ((%3) & 0x7F))
     dd (((%2) & 0xFF) << 23)

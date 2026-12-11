@@ -250,8 +250,20 @@ endstruc
 %define KSLOT_GEMV_Q8_B4_K8192  0x5A000     ; 4 KiB (8-wave b128 zero-K-loop Q8_0 B=4, K=8192 hc_dn, 128 B LDS)
 %define KSLOT_TOPK_S1           0x5B000     ; 4 KiB (serve: per-WG top-K, K <= 64)
 %define KSLOT_TOPK_S2           0x5C000     ; 4 KiB (serve: 256-way top-K merge)
+%define KSLOT_GQA_SPLIT         0x5D000     ; 4 KiB (split-KV GQA stage 1: per-128-position partial softmax, F16 KV only)
+%define KSLOT_GQA_COMBINE       0x5E000     ; 4 KiB (split-KV GQA stage 2: merge partials + sigmoid(gate))
 %define KSLOT_CODE_SIZE         0x60000     ; 384 KiB code arena
 %define KSLOT_KERNARG           0x4B000
 %define KSLOT_KERNARG_BASE  0x50000     ; 5632 * 128B = 704 KiB kernarg ring for B=6 async AQL
 %define KSLOT_KERNARG_STRIDE 128
 %define KSLOT_ARENA_SIZE    0x100000    ; 1 MiB
+
+; Split-KV ("flash-decoding") attention: used with the F16 KV cache unless -DPLASM_NO_SPLIT_ATTN.
+%ifdef KV_F16
+%ifndef PLASM_NO_SPLIT_ATTN
+%define SPLIT_ATTN 1
+%endif
+%endif
+%define ATTN_NCH_MAX            (1 << (Q4_MAX_SEQ_LOG2 - 7))                ; chunks of 128 positions
+%define ATTN_PART_O_BYTES       (64 * ATTN_NCH_MAX * 1024)                  ; 64 (token,head) ids x nch x 256 f32
+%define ATTN_PART_BYTES         (ATTN_PART_O_BYTES + 64 * ATTN_NCH_MAX * 8) ; + (m, l) pairs
