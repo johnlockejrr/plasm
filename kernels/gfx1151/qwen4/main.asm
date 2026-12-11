@@ -2441,6 +2441,9 @@ qwen4_forward_batch4:
     mov dword [r9+0x10],(B_VERIFY * Q4_HC_DIM)
     ENQ KSLOT_COPY_F32, ((B_VERIFY * Q4_HC_DIM) / 4), 256, 0, 1
 
+    cmp byte [g_skip_head],0
+    jne .b4_sync                ; batched prefill: nobody reads the logits, only the state matters
+
     ; 4. Final Output Batched HC Mix (skips k_hc_norm — already computed by L39 k_hc_comb_norm!)
     mov rsi,[g_out_hc_down]
     mov rdx,[g_out_hc_up]
@@ -2542,6 +2545,7 @@ qwen4_forward_batch4:
 %endrep
 %endif
 
+.b4_sync:
     call kfd_sync
     test rax,rax
     js .b4_err
@@ -2779,6 +2783,46 @@ _start:
 
     ; Prefill prompt tokens (pos = 0 .. n_prompt - 1)
     xor r14d,r14d               ; pos
+%ifndef PLASM_NO_BATCH_PREFILL
+    ; Batched prefill: B_VERIFY prompt tokens per pass through the batched trunk (weights are read once for
+    ; all of them). The last prompt token always goes through the single-token path below, which also
+    ; produces the logits / candidates and the hidden state for the first draft.
+.pfb_lp:
+    lea rax,[r14 + B_VERIFY]
+    cmp rax,r13
+    jae .pf_lp                  ; fewer than B_VERIFY+1 tokens left
+    mov byte [g_skip_head],1
+    mov byte [g_cand_now],0
+    lea rdi,[tok_hist+r14*4]
+    mov esi,r14d
+    call qwen4_forward_batch4
+    ; commit the checkpoint after the last token of the batch (everything is accepted in prefill)
+    mov eax,[g_b4_slots+(B_VERIFY-1)*4]
+    mov [g_cur_slot],eax
+    mov rax,[g_b4_bases+(B_VERIFY-1)*8]
+    mov [g_gdn_cur],rax
+    lea rdx,[rax+ST_GDN_CONV]
+    mov [g_conv_cur],rdx
+    lea rdx,[rax+ST_PLE_CONV]
+    mov [g_ple_cur],rdx
+    ; blk.40 (MTP) KV for the B_VERIFY positions: (next prompt token, trunk hidden of this position)
+    xor r15d,r15d
+.pfb_mtp:
+    lea eax,[r14d+r15d]
+    mov edi,[tok_hist+rax*4+4]
+    mov esi,eax
+    mov rdx,r15
+    shl rdx,15                  ; i * 32768
+    add rdx,[g_state]
+    add rdx,ACT_H_TRUNK
+    xor ecx,ecx                 ; do_lm_head = 0 (KV only)
+    call qwen4_mtp_step
+    inc r15d
+    cmp r15d,B_VERIFY
+    jb .pfb_mtp
+    add r14d,B_VERIFY
+    jmp .pfb_lp
+%endif
 .pf_lp:
     lea rax,[r14+1]
     cmp rax,r13
