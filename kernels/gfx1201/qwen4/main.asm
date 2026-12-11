@@ -163,6 +163,7 @@ mtp_steps:      resq 1
 ; --- serve mode (see docs/SERVE_DESIGN.md) ---
 g_serve:        resb 1          ; 1 = resident request loop on fds 3 (in) / 4 (out)
 g_sample:       resb 1          ; 1 = current request is sampled by the frontend (candidates exchange)
+g_skip_head:    resb 1          ; 1 = forward_token skips output HC mix + LM head + argmax (prompt tokens whose logits nobody reads)
 g_cand_now:     resb 1          ; 1 = forward_token must also produce top-K candidates
 g_cancel:       resb 1
 g_shutdown:     resb 1
@@ -1195,6 +1196,9 @@ qwen4_forward_token:
     mov [r9+0x08],rdx
     mov dword [r9+0x10],Q4_HC_DIM
     ENQ KSLOT_COPY_F32, (Q4_HC_DIM / 4), 256, 0, 1
+
+    cmp byte [g_skip_head],0
+    jne .no_cand1               ; prefill token: no logits needed, just sync
 
     ; 4. Final Output HC Mix (replaces output_norm)
     mov rdi,[g_out_hc_norm]
@@ -2781,6 +2785,14 @@ _start:
     sete al
     and al,[g_sample]
     mov [g_cand_now],al
+%ifdef PLASM_NO_SKIP_HEAD
+    mov byte [g_skip_head],0
+%else
+    lea rax,[r14+1]
+    cmp rax,r13
+    setne al                    ; skip the LM head for every prompt token except the last
+    mov [g_skip_head],al
+%endif
     mov edi,[tok_hist+r14*4]
     mov esi,r14d
     call qwen4_forward_token
@@ -2800,6 +2812,7 @@ _start:
     cmp r14,r13
     jb .pf_lp
 
+    mov byte [g_skip_head],0
     mov qword [mtp_steps],0
     mov rax,[g_state]
     add rax,ACT_H_MTP
