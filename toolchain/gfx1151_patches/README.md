@@ -9,7 +9,7 @@ Generated from `kernels/gfx1201` by `toolchain/port_gfx1201_to_gfx1151.py`
 Hardware-verified on a Strix Halo (kernel 7.2, gfx1151) by the repo owner:
 `kfd_smoke` PASS, `dense` test (8 kernels) PASS, and the `qwen4` engine decodes
 Qwen4-35B-A3B UD-Q4_K_M correctly (MTP=3, ~82 tok/s on that machine, untuned).
-`qwen4-exl3` (INT8, B=8 and B=16) and `qwen4-dflash2` also generate correct text on the same machine (see the WMMA section below).
+`qwen4-exl3` (INT8, B=8 and B=16, GPU and CPU drafter) and `qwen4-dflash2` also generate correct text on the same machine (see the WMMA section below).
 
 Statically verified:
 
@@ -28,7 +28,7 @@ NOT verified: anything that actually runs on the GPU. Expect first-run bugs.
 | `kfd_smoke` | ported, **hardware PASS** |
 | `dense` | ported, no WMMA, **hardware PASS (8/8 kernels)** |
 | `qwen4` | ported, no WMMA, **hardware PASS (end-to-end generation)** |
-| `qwen4-dflash2` | builds; `q4_kernels/k_gemv_q4_0_b16_wmma` uses the INT8 WMMA bridge (**hardware PASS**); the FP8 kernel `k_df_wmma_fp4_b8` is left out (FP8 WMMA does not exist on gfx11) |
+| `qwen4-dflash2` | **hardware PASS** (end-to-end generation). `q4_kernels/k_gemv_q4_0_b16_wmma` has the INT8 WMMA bridge but no engine builds or calls it, so it is only statically verified; the FP8 kernel `k_df_wmma_fp4_b8` is left out (FP8 WMMA does not exist on gfx11) |
 | `qwen4-exl3` | builds; all 13 `k_exl3_i8_*` / `k_head_screen_*_wmma` kernels use the INT8 WMMA bridge (**hardware PASS, B=8 and B=16**) |
 | `dflash-fp4` | not copied (HIP/OpenCL FP8 benchmarks, no gfx11 equivalent) |
 
@@ -57,7 +57,8 @@ tune later.
 
 Hardware (Strix Halo, kernel 7.2): `qwen4_exl3_int8_kfd` (B=8) 67.7 tok/s, 2.2 tokens/step, verify 29 ms/step;
 `qwen4_exl3_int8_b16_kfd` (B=16) 44.4 tok/s, verify 43 ms/step; both produce correct text. B=8 is the
-better choice on this machine.
+better choice on this machine. With the CPU drafter (`--draft cpu`) B=8 reaches 70.3 tok/s;
+`qwen4_dflash2_kfd` (GGUF target + DFlash2) 64.2 tok/s.
 
 ## What differs from gfx1201
 
