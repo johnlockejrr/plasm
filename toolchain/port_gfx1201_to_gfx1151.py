@@ -336,6 +336,14 @@ HOST_PATCHES = {
          "    mov dword [rbx+ 1*4], SH_COMPUTE_PGM_RSRC3\n    mov dword [rbx+ 2*4], 0x00000000    ; gfx11.5: no inst prefetch hint\n"),
     ],
     "kfd_consts.inc": [
+        # RDNA3.5 has a GL1 cache between the CU caches and L2 that RDNA4 lacks.  Without GL1_INV
+        # (GCR_CNTL bit 9) a dispatch can read stale lines of buffers the previous token rewrote
+        # (host-written embedding / n-gram rows, activations): bit-for-bit non-deterministic output.
+        # Verified on Strix Halo with the determinism probe (8 runs, identical logits).
+        ("%define PM4_GCR_BAR_GFX12           0x000101C0  ; SEQ_FORWARD|GLV_INV|GLK_INV|LOWER_WB",
+         "%define PM4_GCR_BAR_GFX12           0x000103C0  ; SEQ_FORWARD|GL1_INV|GLV_INV|GLK_INV|LOWER_WB (GL1_INV is required on RDNA3.5)"),
+        ("%define PM4_GCR_SYS_GFX12           0x0001C1C1  ; +GL2_WB|GL2_INV|GLI_INV",
+         "%define PM4_GCR_SYS_GFX12           0x0001C3F1  ; +GL1_INV|GLM_WB|GLM_INV|GL2_WB|GL2_INV|GLI_INV"),
         ("%define PM4_CS_PARTIAL_FLUSH_OFFLD  0x80000407",
          "%define PM4_CS_PARTIAL_FLUSH_OFFLD  0x00000407  ; EVENT_TYPE(7) | EVENT_INDEX(4) as in Linux gfx_v11_0 / Mesa"),
         ("%define PM4_RELEASE_MEM_DW1         0x06600514  ; EOP_TS + GL2_WB|GL2_INV",
