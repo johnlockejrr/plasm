@@ -62,6 +62,8 @@ def test_all():
     assert t.eos_ids == {t.eos}
     r = render_chat(t.chat_template, [{"role": "user", "content": "hi"}])
     assert r == "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n", repr(r)
+    g = "{% for m in messages %}{% if m['role'] == 'assistant' %}A:{% generation %}{{ m['content'] }}{% endgeneration %}\n{% else %}U:{{ m['content'] }}\n{% endif %}{% endfor %}"
+    assert render_chat(g, [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}], False) == "U:q\nA:a"
     print("tokenizer tests OK")
 
 

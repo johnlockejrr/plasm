@@ -159,12 +159,32 @@ class StreamDecoder:
         return s
 
 
+def _generation_extension():
+    """HF templates wrap assistant text in {% generation %}...{% endgeneration %} (training masks);
+    for rendering prompts the tag is a no-op."""
+    from jinja2 import nodes
+    from jinja2.ext import Extension
+
+    class GenerationTag(Extension):
+        tags = {"generation"}
+
+        def parse(self, parser):
+            lineno = next(parser.stream).lineno
+            body = parser.parse_statements(["name:endgeneration"], drop_needle=True)
+            return nodes.CallBlock(self.call_method("_pass", []), [], [], body).set_lineno(lineno)
+
+        def _pass(self, caller):
+            return caller()
+
+    return GenerationTag
+
+
 def render_chat(template, messages, add_generation_prompt=True, tools=None, bos_token="", eos_token="", **kw):
     """Render a GGUF-embedded Jinja chat template (HF-compatible environment)."""
     import json
     from jinja2.sandbox import ImmutableSandboxedEnvironment
 
-    env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
+    env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=[_generation_extension()])
 
     def raise_exception(msg):
         raise ValueError(msg)
