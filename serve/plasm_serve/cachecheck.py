@@ -69,10 +69,6 @@ def main(argv=None):
                        ("A vs D  (warm, aligned)", cold, warm_al), ("A vs F  (warm, unaligned)", cold, warm_un),
                        ("A vs E  (cold, split at unaligned)", cold, cold_un), ("E vs F  (cold vs warm, same split)", cold_un, warm_un)):
         print("%-36s step1: %s | step2: %s" % (name, diff(x, y, 0), diff(x, y, 1)))
-
-
-if __name__ == "__main__":
-    main()
     if a.save:
         json.dump({"A": cold, "E": cold_un}, open(a.save, "w"))
         print("saved", a.save)
@@ -82,3 +78,7 @@ if __name__ == "__main__":
         for name, x, y in (("this A vs ref A", cold, r["A"]), ("this E vs ref A", cold_un, r["A"]),
                            ("this E vs ref E", cold_un, r["E"])):
             print("%-36s step1: %s | step2: %s" % (name, diff(x, y, 0), diff(x, y, 1)))
+
+
+if __name__ == "__main__":
+    main()
