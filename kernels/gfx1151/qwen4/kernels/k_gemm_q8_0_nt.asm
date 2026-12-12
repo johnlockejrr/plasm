@@ -209,6 +209,7 @@ times (256 - 64) db 0
     R4_V_ADD_NC_U32_E32  56, 15, 55                 ; v56 = row_base + col
     R4_V_CMP_LT_U32_E32  R_VSRC(56), 4              ; vcc = row < M
     R4_V_CNDMASK_B32_E32 56, 53, 56                 ; row >= M ? M - 1 : row
+    R4_S_MOV_B32         90, S_VCC_LO               ; s90 = lane mask: row_base + col < M (the padded columns must not be stored)
     R4_V_MUL_LO_U32      4, R_VSRC(56), 16
     ; v5 = v_w_q_off = v_w_d_off + 2 + k_half * 8
     R4_V_LSHLREV_B32_E32 54, R_IMM(3), 17
@@ -354,6 +355,7 @@ times (256 - 64) db 0
     ; Epilogue: coalesced store of Y[tile*16 + 0..15, row_base + col]
     ; =========================================================================
     R4_V_ADD_NC_U32_E32  60, R_IMM(0), 19           ; v60 = store address for this tile
+    R4_S_AND_SAVEEXEC_B32 91, 90                   ; only rows < M store (the GEMV wrote exactly M columns; neighbours in the y row are other outputs)
 
 %assign _r 0
 %rep 8
@@ -365,6 +367,7 @@ times (256 - 64) db 0
 %endif
 %assign _r _r + 1
 %endrep
+    R4_S_MOV_B32         S_EXEC_LO, 91              ; restore the full exec mask
 
     ; Next tile: Y += 16 * y_stride, X += 16 * x_stride
     R4_S_LSHL_B32        28, 36, R_IMM(2)           ; 4 groups = 16 tokens
