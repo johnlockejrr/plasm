@@ -2316,6 +2316,19 @@ hc_b4_body:
 ; Each works on ONE 4-token group whose activations are at rbx + ACT_*; r14d = layer, r15 = layer record.
 ; The dense Q4_0 projections between them stay in the caller (GEMV here, GEMM in the prefill driver).
 ; ============================================================================
+%macro SEG_PLE_STAGE 0   ; copy this group's 4 host-written PLE rows (arena, not cached by the GPU) into its VRAM block (ACT_PLE_EMB)
+    ALLOC_KA r9
+    lea rdx,[rbx+ACT_PLE_EMB]
+    mov [r9+0x00],rdx
+    mov rdx,r12
+    shl rdx,15                  ; group * 32 KiB
+    add rdx,[g_arena]
+    add rdx,KSLOT_PLE_STG
+    mov [r9+0x08],rdx
+    mov dword [r9+0x10],(B_VERIFY*2048)
+    ENQ KSLOT_COPY_F32, ((B_VERIFY*2048)/4), 256, 0, 1
+%endmacro
+
 %macro SEG_PLE_GEMV 0   ; layer-1 PLE key / value projections of the 4-token group (reads the host PLE rows 0..3)
 %assign _t 0
 %rep B_VERIFY
@@ -3426,10 +3439,10 @@ PF_GEMV_GRP pf_gemv_f32_grp, KSLOT_GEMV_F32
 
 ; BF16 GEMV of ALL groups of the pass, tile-interleaved: the T = 2^PLE_TILE_LOG2 waves of one weight row (one per group of a tile) run together, so the
 ; matrix is fetched T times less often than group-major, while a tile's x rows (T * 32 KiB) stay in L2.
-; x of group g is at x + g * 32768 (host-written staging rows: 4 tokens x 8 KiB), y of group g at y + g * PF_GRP_SPAN.
+; x and y of group g are at x / y + g * PF_GRP_SPAN (x = the group's ACT_PLE_EMB: 4 tokens x 8 KiB, copied from the host staging rows).
 ; rdi = y (group 0), rsi = W, rdx = x (group 0), ecx = M (power of two), r8d = K, r9d = barrier, eax = y_stride, r10d = x_stride
 %ifndef PLE_TILE_LOG2
-%define PLE_TILE_LOG2 3          ; groups per tile = 2^k (0 = plain group-major); override with -DPLE_TILE_LOG2=k
+%define PLE_TILE_LOG2 0          ; groups per tile = 2^k (0 = plain group-major); override with -DPLE_TILE_LOG2=k
 %endif
 pf_gemv_bf16_ple:
     ALLOC_KA r11
@@ -3442,7 +3455,7 @@ pf_gemv_bf16_ple:
     mov [r11+0x24],r10d
     mov dword [r11+0x28],B_VERIFY
     mov dword [r11+0x30],PF_GRP_SPAN
-    mov dword [r11+0x38],(B_VERIFY*8192)
+    mov dword [r11+0x38],PF_GRP_SPAN                ; x rows live in each group's VRAM block (ACT_PLE_EMB)
     bsf eax,ecx
     mov [r11+0x34],eax
     mov eax,[g_pf_groups]
@@ -3749,10 +3762,11 @@ qwen4_forward_prefill16:
     mov [r9+0x08],rdx
     mov dword [r9+0x10],1024
     ENQ KSLOT_COPY_F32, 256, 256, 0, 2
+    PF_FOR_GROUPS_KM SEG_PLE_STAGE
+    mov rbx,[g_pf_state]
     lea rdi,[rbx+ACT_PLE_KEY]
     mov rsi,[g_ple_key]
-    mov rdx,[g_arena]
-    add rdx,KSLOT_PLE_STG
+    lea rdx,[rbx+ACT_PLE_EMB]
     mov ecx,Q4_HC_DIM
     mov r8d,Q4_N_EMBD
     mov r9d,1
@@ -3761,8 +3775,7 @@ qwen4_forward_prefill16:
     call pf_gemv_bf16_ple
     lea rdi,[rbx+ACT_PLE_VAL]
     mov rsi,[g_ple_val]
-    mov rdx,[g_arena]
-    add rdx,KSLOT_PLE_STG
+    lea rdx,[rbx+ACT_PLE_EMB]
     mov ecx,Q4_N_EMBD
     mov r8d,Q4_N_EMBD
     xor r9d,r9d

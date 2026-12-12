@@ -358,3 +358,10 @@ GEMVs now also set +0x38 / +0x3C.  KMAJOR builds only.
 groups, so a wave's 32 KiB of x rows is no longer re-read from L2 by the next rows (8192 rows x 246 groups x 32 KiB if it misses).  0079 interleaves
 inside tiles of T = 8 groups only (`wg = tile << (log2 M + k) | row << k | g_low`, k = 3): each weight row is shared by 8 groups (8x less matrix traffic than
 group-major) and a tile's x rows (256 KiB) stay in L2.
+
+### 0079 / 0080 result and 0081 (PLE x rows in VRAM)
+0079 ple_tile_bench (985 tokens, ttft): tile 1 group 1311 ms, 2: 1742, 4: 1871, 8: 2045 (0077: 1191).  Profile of tile 8: GEMV_BF16 222 calls, 637 ms;
+the four batched PLE calls cost ~600 ms.  Total x bytes read are the same however the weights are shared (8192 rows x 985 tokens x 8 KiB = 64 GB for the key
+matrix) and x lived in the host-coherent arena, which the GPU evidently does not serve from L2 (133 GB/s ~ DRAM rate; larger tiles only spread the reads over
+more pages).  0081: the staged rows are copied (SEG_PLE_STAGE, kernel-major COPY_F32, 32 KiB per group) into each group's VRAM block `ACT_PLE_EMB` and the
+GEMVs read x from there (x group stride PF_GRP_SPAN); default PLE_TILE_LOG2 = 0 (bench script sweeps 0..3).
