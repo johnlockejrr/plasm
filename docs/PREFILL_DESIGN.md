@@ -66,12 +66,30 @@ token-tile loop, which is the lowest-risk way to get a GEMM when kernels can onl
 Known limits of this first version: grid = M/64 workgroups only (small M under-fills the GPU), a workgroup re-reads its
 weights from L2 once per 16-token tile; tiling over tokens x rows in 2D and 32-token tiles are tuning steps after the first numbers.
 
+## How P2 reuses the existing 4-token code (decided after reading `forward_batch4`)
+
+`forward_batch4` is ~1,000 lines. Most of its stage kernels already take the token count from the grid
+(`k_hc_norm` groups, `k_hc_combine`, `k_hc_comb_norm`) or run per token (`%rep B_VERIFY`); only the MoE kernels
+(<= 8 tokens: per-expert token mask and slot nibbles are 4-bit packed in a u32) and the GDN conv/delta kernels (<= 6
+tokens, per-token state pointers in the kernarg) are really capped. So the prefill driver does not need new element-wise
+kernels. Instead:
+
+* The prefill arena is **group-major**: 4 consecutive copies of the normal activation block, one per 4-token group.
+  Running an existing stage for group g is then the existing code with `rbx` = arena + g * ACT_SPAN.
+* The layer body is split at the dense GEMM points; each chunk runs for groups 0..3 in order (GDN and PLE conv state is
+  sequential across groups, so the order is preserved), then one `k_gemm_q4_0_nt` call covers all 16 tokens.
+* The GEMM reads / writes tokens as `base + (t >> 2) * gstride + (t & 3) * stride` (kernarg `x_gstride`, `y_gstride`), so
+  group-major activations feed it without copies (this patch).
+* MoE stays per 4-token group until P4/P5, so P2 alone is capped by the MoE ceiling (~340 tok/s at 4 tokens per pass).
+  Its value is the dispatch-count and dense-layer savings plus a driver that P4/P5 plug into.
+
 ## Milestones (each is a patch with a hardware-checkable result)
 
 | # | milestone | check |
 |---|---|---|
 | P0 | this document + kernel inventory of everything that depends on `B_VERIFY` | review |
 | P1 | `k_gemm_q4_0_nt`: the hardware-verified 16-token WMMA Q4_0 kernel with a token-tile loop inside each workgroup (N = 16 x n_tiles), standalone test `make test-gemm` | `verify_gemm.py --check` PASS on two shapes; ms, TMAC/s and W-stream GB/s at N=256 vs N=16 |
+| P2a | GEMM group strides (`x_gstride`, `y_gstride`) so group-major activations feed the GEMM; `make test-gemm` case C | PASS incl. untouched padding |
 | P2 | prefill arena + layer-major driver using P1 for the dense projections only (MoE/GDN/attention still per 4 tokens inside the driver) | logits match the current path (batchcheck); tok/s up |
 | P3 | N-parametric element-wise kernels (HC, conv, router, norm) | same, plus fewer dispatches per token |
 | P4 | MoE binning kernel + grouped GEMM for the Q4_K gate/up experts (the largest expert tensor) | standalone test, then end-to-end |

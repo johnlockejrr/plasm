@@ -8,7 +8,7 @@
 ; re-read from L2 for the remaining tiles.  Per-tile arithmetic is bit-identical to the 16-token
 ; kernel (same instruction sequence, same accumulation order).
 ;
-; Kernarg (48B, same as the 16-token kernel plus n_tiles):
+; Kernarg (56B, same as the 16-token kernel plus n_tiles and group strides):
 ;   +0x00: u64 y_base       (float[N, M], row stride = y_stride bytes)
 ;   +0x08: u64 W_q4_0       (Q4_0 [M, K], row stride = (K/32)*18 bytes)
 ;   +0x10: u64 x_q8_1_base  (Q8_1 [N, K], row stride = x_stride bytes)
@@ -17,6 +17,11 @@
 ;   +0x20: u32 y_stride     (bytes between Y tokens, e.g. M * 4)
 ;   +0x24: u32 x_stride     (bytes between X tokens, e.g. (K / 32) * 40)
 ;   +0x28: u32 n_tiles      (N / 16, >= 1)
+;   +0x2C: u32 x_gstride    (bytes between 4-token X groups; 4 * x_stride = contiguous)
+;   +0x30: u32 y_gstride    (bytes between 4-token Y groups; 4 * y_stride = contiguous)
+;   +0x34: u32 pad
+;   Token t of the whole batch sits at base + (t >> 2) * gstride + (t & 3) * stride, so activations
+;   kept as consecutive 4-token groups (the B=4 engine layout) can be fed without copying.
 ;
 ; Launch: block_x = 128 (4 Wave32s = 64 output rows / WG), grid_x = (M / 64) * 128, lds_bytes = 2560
 ; ============================================================================
@@ -137,15 +142,18 @@ bits 64
 %endmacro
 
 ; 64-byte HSA Kernel Descriptor: entry=256, kernarg=48, lds=2560, vgprs=64, rsrc2=0x80
-RDNA4_KERNEL_DESC 256, 48, 2560, 64, 0, 0x80
+RDNA4_KERNEL_DESC 256, 56, 2560, 64, 0, 0x80
 times (256 - 64) db 0
 
     ; --- Load kernargs ---
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = tgid_x
     R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=y, s[6:7]=W, s[8:9]=x, s10=M, s11=K
     R4_S_LOAD_B64        12, 0, 32                  ; s12=y_stride, s13=x_stride
-    R4_S_LOAD_B64        22, 0, 40                  ; s22=n_tiles (s23 = pad)
+    R4_S_LOAD_B64        22, 0, 40                  ; s22=n_tiles, s23=x_gstride
+    R4_S_LOAD_B64        36, 0, 48                  ; s36=y_gstride (s37 = pad)
     R4_S_WAIT_KMCNT      0
+    R4_S_MUL_I32         35, 12, R_IMM(3)           ; s35 = 3 * y_stride
+    R4_S_SUB_CO_U32      35, 36, 35                 ; s35 = y_gstride - 3 * y_stride (step across a group border)
 
     ; --- Wave & row geometry ---
     R4_V_LSHRREV_B32_E32 55, R_IMM(5), 0            ; v55 = tid >> 5 (wave 0..3)
@@ -202,7 +210,11 @@ times (256 - 64) db 0
     R4_V_AND_B32_E32     18, R_IMM(1), 0            ; v18 = half_q
 
     ; v6 = v_x_q_off = tok_q * x_stride + kb_q * 40 + 8 + half_q * 16
-    R4_V_MUL_LO_U32      6, R_VSRC(54), 13
+    R4_V_LSHRREV_B32_E32 56, R_IMM(2), 54           ; tok_q >> 2 (group)
+    R4_V_AND_B32_E32     57, R_IMM(3), 54           ; tok_q & 3
+    R4_V_MUL_LO_U32      56, R_VSRC(56), 23         ; group * x_gstride
+    R4_V_MUL_LO_U32      57, R_VSRC(57), 13         ; (tok&3) * x_stride
+    R4_V_ADD_NC_U32_E32  6, R_VSRC(56), 57
     R4_V_MUL_LO_U32      19, R_VSRC(55), R_IMM(40)
     R4_V_ADD_NC_U32_E32  6, R_VSRC(6), 19
     R4_V_LSHLREV_B32_E32 19, R_IMM(4), 18
@@ -221,7 +233,11 @@ times (256 - 64) db 0
     R4_V_LSHRREV_B32_E32 54, R_IMM(2), 0            ; v54 = tok_d
     R4_V_AND_B32_E32     55, R_IMM(3), 0            ; v55 = kb_d
     ; v7 = v_x_d_off = tok_d * x_stride + kb_d * 40
-    R4_V_MUL_LO_U32      7, R_VSRC(54), 13
+    R4_V_LSHRREV_B32_E32 56, R_IMM(2), 54           ; tok_d >> 2 (group)
+    R4_V_AND_B32_E32     57, R_IMM(3), 54           ; tok_d & 3
+    R4_V_MUL_LO_U32      56, R_VSRC(56), 23
+    R4_V_MUL_LO_U32      57, R_VSRC(57), 13
+    R4_V_ADD_NC_U32_E32  7, R_VSRC(56), 57
     R4_V_MUL_LO_U32      19, R_VSRC(55), R_IMM(40)
     R4_V_ADD_NC_U32_E32  7, R_VSRC(7), 19
     ; v16 = v_lds_st_d = 2048 + kb_d * 128 + tok_d * 8
@@ -236,7 +252,8 @@ times (256 - 64) db 0
     R4_V_AND_B32_E32     55, R_IMM(15), 54          ; col (0..15)
     R4_V_LSHRREV_B32_E32 17, R_IMM(4), 54           ; k_half (0 or 1)
     R4_V_LSHLREV_B32_E32 17, R_IMM(3), 17           ; tok_base = k_half * 8 (0 or 8)
-    R4_V_MUL_LO_U32      19, R_VSRC(17), 12
+    R4_V_LSHRREV_B32_E32 17, R_IMM(2), 17           ; group of the first token = tok_base / 4 (0 or 2)
+    R4_V_MUL_LO_U32      19, R_VSRC(17), 36         ; * y_gstride
     R4_V_LSHLREV_B32_E32 55, R_IMM(2), 55
     R4_V_ADD_NC_U32_E32  19, R_VSRC(19), 55
 
@@ -329,17 +346,19 @@ times (256 - 64) db 0
 %assign _r 0
 %rep 8
     R4_GLOBAL_STORE_B32  60, (8 + _r), 4, 0
-%if _r < 7
+%if _r == 3
+    R4_V_ADD_NC_U32_E32  60, 35, 60                 ; v60 += y_gstride - 3 * y_stride (next group)
+%elif _r < 7
     R4_V_ADD_NC_U32_E32  60, 12, 60                 ; v60 += y_stride
 %endif
 %assign _r _r + 1
 %endrep
 
     ; Next tile: Y += 16 * y_stride, X += 16 * x_stride
-    R4_S_LSHL_B32        28, 12, R_IMM(4)
+    R4_S_LSHL_B32        28, 36, R_IMM(2)           ; 4 groups = 16 tokens
     R4_S_ADD_CO_U32      4, 4, 28
     R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
-    R4_S_LSHL_B32        28, 13, R_IMM(4)
+    R4_S_LSHL_B32        28, 23, R_IMM(2)
     R4_S_ADD_CO_U32      31, 31, 28
     R4_S_ADD_CO_CI_U32   32, 32, R_IMM(0)
     R4_S_ADD_CO_U32      24, 24, R_IMM(1)

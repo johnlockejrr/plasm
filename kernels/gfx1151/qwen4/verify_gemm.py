@@ -16,8 +16,11 @@ from pathlib import Path
 
 import numpy as np
 
-SHAPES = [("A", 512, 2048, 64), ("B", 128, 4096, 32)]
-IN_BYTES = 1212416
+SHAPES = [("A", 512, 2048, 64), ("B", 128, 4096, 32), ("C", 128, 2048, 32)]
+IN_BYTES = 1452032
+XG_PAD = 1280          # case C: bytes between 4-token X groups beyond 4 * x_stride
+YG_PAD = 256           # case C: same for Y
+OUT_C = 8 * (4 * 128 * 4 + YG_PAD)
 OUT_A = 64 * 512 * 4
 OUT_B = 32 * 128 * 4
 
@@ -57,7 +60,11 @@ def build():
     for name, M, K, N in SHAPES:
         wd, wq, wraw = make_w(rng, M, K)
         xd, xs, xq, xraw = make_x(rng, N, K)
-        blobs += [wraw.tobytes(), xraw.tobytes()]
+        xb = xraw.tobytes()
+        if name == "C":                      # pad every 4-token group
+            row = K // 32 * 40
+            xb = b"".join(xb[g * 4 * row:(g + 1) * 4 * row] + bytes(XG_PAD) for g in range(N // 4))
+        blobs += [wraw.tobytes(), xb]
         refs.append(reference(wd, wq, xd, xs, xq))
     return b"".join(blobs), refs
 
@@ -94,9 +101,13 @@ def main():
     out = Path("build/gemm_out.bin").read_bytes()
     ya = np.frombuffer(out[:OUT_A], dtype="<f4").reshape(64, 512).astype(np.float64)
     yb = np.frombuffer(out[OUT_A:OUT_A + OUT_B], dtype="<f4").reshape(32, 128).astype(np.float64)
-    ns256, ns16 = struct.unpack("<QQ", out[OUT_A + OUT_B:OUT_A + OUT_B + 16])
+    yc_raw = out[OUT_A + OUT_B:OUT_A + OUT_B + OUT_C]
+    row = 128 * 4
+    yc = np.concatenate([np.frombuffer(yc_raw[g * (4 * row + YG_PAD):g * (4 * row + YG_PAD) + 4 * row], dtype="<f4").reshape(4, 128) for g in range(8)]).astype(np.float64)
+    pad_ok = all(not any(yc_raw[g * (4 * row + YG_PAD) + 4 * row:(g + 1) * (4 * row + YG_PAD)]) for g in range(8))
+    ns256, ns16 = struct.unpack("<QQ", out[OUT_A + OUT_B + OUT_C:OUT_A + OUT_B + OUT_C + 16])
     ok = True
-    for (name, M, K, N), y, (ref, mag) in zip(SHAPES, (ya, yb), refs):
+    for (name, M, K, N), y, (ref, mag) in zip(SHAPES, (ya, yb, yc), refs):
         err = np.abs(y - ref)
         rel = (err / np.maximum(mag, 1e-30)).max()
         tiles = N // 16
@@ -105,6 +116,9 @@ def main():
         print(f"case {name} M={M} K={K} N={N}: max err/|terms| {rel:.2e}  bad={bad}/{y.size}  per-tile " + " ".join(f"{p:.1e}" for p in per_tile))
         if bad or not np.isfinite(y).all():
             ok = False
+        if name == "C":
+            print(f"  group padding untouched: {pad_ok}")
+            ok &= pad_ok
     # benchmark (M=8192 K=2048)
     M, K = 8192, 2048
     for label, ns, n in (("N=256 (16 tiles)", ns256, 256), ("N=16  (1 tile)  ", ns16, 16)):
