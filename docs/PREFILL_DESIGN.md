@@ -317,3 +317,11 @@ at 7635 tokens gives ttft 8948 ms vs 12755 ms, i.e. attention still costs ~3.8 s
 `G * 64 ids * nch * 1032 B` of partials; at nch=64 (context > ~4K) that is 528 MiB, just over the old 512 MiB cap, so every such pass
 fell back to the group-major serial attention path (128 small dispatches + syncs).  0074 raises ATTN_KM_CAP to 1.5 GiB
 (kernel-major up to nch=128, ~16K context).
+
+### 0074 result and 0075 (lazy softmax rescale)
+0074 (cap 1.5 GiB): 767 / 674 / 605 tok/s at 1935 / 3835 / 7635 - no real change, so the serial fallback was not the problem.
+Attention at 7.6K tokens is ~3.7 s = ~510 ns per (token, kv head, position) per SIMD, i.e. VALU-issue bound: ~360 VALU ops per
+position of k_gqa_split8 (64 dot FMAs, 48 reduction ops, ~100 softmax ops, 128 O-rescale/accumulate ops).  0075 puts the alpha
+rescale (l and 64 O values, ~75 ops) behind an any-lane `score > m` branch; the result is bit-identical (alpha is exactly 1
+otherwise).  Real fix for long context = WMMA flash attention (S^T = K Q^T, P^T straight from the C layout as the B operand,
+V transposed through LDS), estimated ~5x on the attention stage; not started.

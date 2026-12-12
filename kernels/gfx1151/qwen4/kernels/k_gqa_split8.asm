@@ -206,26 +206,38 @@ times (256 - 64) db 0
 %assign _h (_h + 1)
 %endrep
 
-    ; online softmax + O update, head by head
-%assign _h 0
-%rep 8
-    R4_V_MUL_F32_E32     (224 + _h), 15, (224 + _h)         ; score = dot * scale
-    R4_V_MAX_NUM_F32_E32 240, R_VSRC(192 + _h), (224 + _h)  ; new_m
-    R4_V_SUB_F32_E32     241, R_VSRC(192 + _h), 240
+    ; online softmax + O update, head by head.  The running maximum rarely changes after the first few positions, so the
+    ; O / l rescale (alpha != 1) sits behind a branch taken only when some lane's score exceeds its m (any-lane test;
+    ; lanes whose m did not change get alpha = exp(0) = 1 exactly, so the result is identical to rescaling every time).
+%macro HEAD_UPDATE 1
+    R4_V_MUL_F32_E32     (224 + %1), 15, (224 + %1)         ; score = dot * scale
+    R4_V_CMP_GT_F32_E32  R_VSRC(224 + %1), (192 + %1)       ; vcc = score > m
+    R4_S_CBRANCH_VCCZ    %%no_inc
+    R4_V_MAX_NUM_F32_E32 240, R_VSRC(192 + %1), (224 + %1)  ; new_m
+    R4_V_SUB_F32_E32     241, R_VSRC(192 + %1), 240
     R4_V_MUL_F32_LIT     241, 0x3FB8AA3B, 241
     R4_V_EXP_F32_E32     241, R_VSRC(241)                   ; alpha
-    R4_V_SUB_F32_E32     242, R_VSRC(224 + _h), 240
-    R4_V_MUL_F32_LIT     242, 0x3FB8AA3B, 242
-    R4_V_EXP_F32_E32     242, R_VSRC(242)                   ; p
-    R4_V_MUL_F32_E32     (200 + _h), R_VSRC(200 + _h), 241
-    R4_V_ADD_F32_E32     (200 + _h), R_VSRC(200 + _h), 242
-    R4_V_MOV_B32_E32     (192 + _h), R_VSRC(240)
+    R4_V_MUL_F32_E32     (200 + %1), R_VSRC(200 + %1), 241
+    R4_V_MOV_B32_E32     (192 + %1), R_VSRC(240)
 %assign _i 0
 %rep 8
-    R4_V_MUL_F32_E32     (128 + 8*_h + _i), R_VSRC(128 + 8*_h + _i), 241
-    R4_V_FMAC_F32_E32    (128 + 8*_h + _i), R_VSRC(242), (40 + _i)
+    R4_V_MUL_F32_E32     (128 + 8*%1 + _i), R_VSRC(128 + 8*%1 + _i), 241
 %assign _i (_i + 1)
 %endrep
+%%no_inc:
+    R4_V_SUB_F32_E32     242, R_VSRC(224 + %1), (192 + %1)
+    R4_V_MUL_F32_LIT     242, 0x3FB8AA3B, 242
+    R4_V_EXP_F32_E32     242, R_VSRC(242)                   ; p
+    R4_V_ADD_F32_E32     (200 + %1), R_VSRC(200 + %1), 242
+%assign _i 0
+%rep 8
+    R4_V_FMAC_F32_E32    (128 + 8*%1 + _i), R_VSRC(242), (40 + _i)
+%assign _i (_i + 1)
+%endrep
+%endmacro
+%assign _h 0
+%rep 8
+    HEAD_UPDATE _h
 %assign _h (_h + 1)
 %endrep
 
