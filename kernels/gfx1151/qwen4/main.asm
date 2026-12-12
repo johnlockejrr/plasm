@@ -2671,6 +2671,13 @@ qwen4_forward_batch4:
     mov r10d,2560
     call run_gemv_q4_0_b4
 
+    cmp byte [g_sample],0
+    je .b4_greedy_head
+    ; Sampled request (serve): the full logits of all B_VERIFY rows are in ACT_LOGITS; extract the exact top-K of every row
+    mov edi,B_VERIFY
+    call enq_topk_rows
+    jmp .b4_sync
+.b4_greedy_head:
     ; 6. B_VERIFY parallel 2-Stage Argmax -> KSLOT_HOST_ARGMAX[0..B-1]
 %assign _t 0
 %rep B_VERIFY
