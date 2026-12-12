@@ -71,6 +71,15 @@ m_nl:           db 10,0
 m_snap_ok:      db 'SNAPCOPY OK',10,0
 m_snap_bad:     db 'SNAPCOPY MISMATCH',10,0
 %endif
+%ifdef PLASM_PROFILE
+m_prof_b:       db 'PROFBEGIN',10,0
+m_prof_s:       db 'PROF slot=',0
+m_prof_n:       db ' n=',0
+m_prof_t:       db ' ns=',0
+m_prof_w:       db 'PROFWALL ns=',0
+m_prof_k:       db ' tokens=',0
+m_prof_e:       db 'PROFEND',10,0
+%endif
 s_opt_serve:    db '--serve',0
 
 %macro INCBIN_K 2
@@ -152,6 +161,15 @@ section .bss
 align 16
 g_arena:        resq 1          ; 1 MiB GTT_COHERENT kernarg + host exchange
 g_code_vram:    resq 1          ; 320 KiB cached executable VRAM for all kernel binaries
+%ifdef PLASM_PROFILE
+g_prof_on:      resq 1          ; 1 while the prefill window is being profiled
+g_prof_idx:     resq 1
+g_prof_t0:      resq 2
+g_prof_t1:      resq 2
+g_prof_w0:      resq 2
+g_prof_ns:      resq 384        ; per kernel slot (code offset >> 10): total ns, wall clock of enqueue + sync
+g_prof_cnt:     resq 384
+%endif
 g_ka_ptr:       resq 1          ; bump pointer inside kernarg ring (reset per token/batch)
 g_state:        resq 1          ; 640 MiB VRAM_PUBLIC state + activations (7 x 64 MiB slots)
 g_cur_slot:     resd 1          ; active state slot index (0..6)
@@ -241,6 +259,11 @@ print_u64:
 
 ; Helper: enqueue kernel at KSLOT_%1 with kernarg in r9
 ; Preserves rbx, r12..r15
+%ifdef PLASM_PROFILE
+%define KFD_ENQ call prof_enqueue
+%else
+%define KFD_ENQ call kfd_enqueue
+%endif
 %macro ENQ 5                    ; kslot, grid_x, block_x, lds_bytes, barrier
     mov rdi,[g_code_vram]
     add rdi,(%1)
@@ -249,7 +272,7 @@ print_u64:
     mov ecx,(%3)
     mov r8d,(%4)
     mov r9d,(%5)
-    call kfd_enqueue
+    KFD_ENQ
 %endmacro
 
 %ifdef SPLIT_ATTN
@@ -298,7 +321,7 @@ run_gqa_attn:
     mov ecx,32
     xor r8d,r8d
     mov r9d,1
-    call kfd_enqueue
+    KFD_ENQ
 
     ALLOC_KA r9
     lea rdx,[rbx+ACT_ATTN_OUT]
@@ -318,7 +341,7 @@ run_gqa_attn:
     mov ecx,32
     xor r8d,r8d
     mov r9d,1
-    call kfd_enqueue
+    KFD_ENQ
     add rsp,32
     pop rbp
     ret
@@ -2908,6 +2931,9 @@ _start:
 
     ; Prefill prompt tokens (pos = g_cached .. n_prompt - 1); g_cached > 0 when a prefix-cache snapshot was restored
     mov r14d,[g_cached]         ; pos
+%ifdef PLASM_PROFILE
+    call prof_begin
+%endif
 %ifndef PLASM_NO_BATCH_PREFILL
     ; Batched prefill: B_VERIFY prompt tokens per pass through the batched trunk (weights are read once for
     ; all of them). The last prompt token always goes through the single-token path below, which also
@@ -2991,6 +3017,9 @@ _start:
     jb .pf_lp
 %endif
 
+%ifdef PLASM_PROFILE
+    call prof_dump
+%endif
     mov byte [g_skip_head],0
     mov qword [mtp_steps],0
     mov rax,[g_state]
@@ -3612,6 +3641,150 @@ serve_sample_verify:
 %ifndef PLASM_SNAP_SYNC
 %define PLASM_SNAP_SYNC 1
 %endif
+%endif
+
+
+%ifdef PLASM_PROFILE
+; ---------------------------------------------------------------------------
+; Prefill profiler (-DPLASM_PROFILE): every dispatch is followed by a sync and timed with CLOCK_MONOTONIC, so the
+; numbers are enqueue + GPU execution + sync latency per kernel (a few tens of microseconds of fixed cost each).
+; The engine log gets one PROFBEGIN ... PROFEND block per request; serve/plasm_serve/profreport.py turns it into a table.
+; ---------------------------------------------------------------------------
+%macro PROF_SAVE 0
+    pushfq
+    push rax
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+%endmacro
+%macro PROF_LOAD 0
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rax
+    popfq
+%endmacro
+
+; prof_now(rsi = timespec*) : clock_gettime(CLOCK_MONOTONIC, rsi)
+prof_now:
+    mov edi,CLOCK_MONOTONIC
+    mov eax,SYS_clock_gettime
+    syscall
+    ret
+
+prof_begin:                     ; start of the prefill window: clear the tables, stamp the wall clock
+    PROF_SAVE
+    lea rdi,[g_prof_ns]
+    xor eax,eax
+    mov ecx,384*2
+    rep stosq
+    lea rsi,[g_prof_w0]
+    call prof_now
+    mov qword [g_prof_on],1
+    PROF_LOAD
+    ret
+
+prof_enqueue:                   ; drop-in for kfd_enqueue (same arguments and register contract)
+    cmp qword [g_prof_on],0
+    je kfd_enqueue
+    PROF_SAVE
+    mov rax,rdi
+    sub rax,[g_code_vram]
+    shr rax,10
+    cmp rax,383
+    jbe .ok
+    mov eax,383
+.ok:
+    mov [g_prof_idx],rax
+    lea rsi,[g_prof_t0]
+    call prof_now
+    PROF_LOAD
+    call kfd_enqueue
+    PROF_SAVE
+    call kfd_sync
+    lea rsi,[g_prof_t1]
+    call prof_now
+    mov rax,[g_prof_t1]
+    sub rax,[g_prof_t0]
+    imul rax,rax,1000000000
+    add rax,[g_prof_t1+8]
+    sub rax,[g_prof_t0+8]
+    mov rcx,[g_prof_idx]
+    lea rdx,[g_prof_ns]
+    add [rdx+rcx*8],rax
+    lea rdx,[g_prof_cnt]
+    inc qword [rdx+rcx*8]
+    PROF_LOAD
+    ret
+
+prof_dump:                      ; end of the prefill window: print the table
+    PROF_SAVE
+    push rbx
+    push r12
+    mov qword [g_prof_on],0
+    lea rsi,[g_prof_t1]
+    call prof_now
+    mov rax,[g_prof_t1]
+    sub rax,[g_prof_w0]
+    imul rax,rax,1000000000
+    add rax,[g_prof_t1+8]
+    sub rax,[g_prof_w0+8]
+    mov r12,rax                 ; wall ns
+    lea rdi,[m_prof_b]
+    call kfd_print_str
+    xor ebx,ebx
+.lp:
+    lea rax,[g_prof_cnt]
+    cmp qword [rax+rbx*8],0
+    je .nx
+    lea rdi,[m_prof_s]
+    call kfd_print_str
+    mov rdi,rbx
+    shl rdi,10
+    call kfd_print_hex64
+    lea rdi,[m_prof_n]
+    call kfd_print_str
+    lea rax,[g_prof_cnt]
+    mov rdi,[rax+rbx*8]
+    call kfd_print_hex64
+    lea rdi,[m_prof_t]
+    call kfd_print_str
+    lea rax,[g_prof_ns]
+    mov rdi,[rax+rbx*8]
+    call kfd_print_hex64
+    lea rdi,[m_nl]
+    call kfd_print_str
+.nx:
+    inc ebx
+    cmp ebx,384
+    jb .lp
+    lea rdi,[m_prof_w]
+    call kfd_print_str
+    mov rdi,r12
+    call kfd_print_hex64
+    lea rdi,[m_prof_k]
+    call kfd_print_str
+    mov edi,r13d
+    sub edi,[g_cached]
+    call kfd_print_hex64
+    lea rdi,[m_nl]
+    call kfd_print_str
+    lea rdi,[m_prof_e]
+    call kfd_print_str
+    pop r12
+    pop rbx
+    PROF_LOAD
+    ret
 %endif
 
 ; ---------------------------------------------------------------------------
