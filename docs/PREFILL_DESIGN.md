@@ -333,3 +333,12 @@ so the non-attention stages (~1.17 ms/token) are now the bulk at every length.
 `kfd_sync` (the earlier profile showed ~6500 dispatches / 68 ms per 435 tokens).  They are now issued back to back, 6 steps per
 sync: each step embeds into its own HOST_EMB row (`g_mtp_slot`), the kernarg ring is reset only for slot 0, and `g_mtp_sync` marks the
 step that syncs (every 6th and the last of the pass).  Decode / single-token / 4-token paths are unchanged (`g_mtp_defer` = 0).
+
+### 0076 result and 0077 (kernel-major MTP KV rows)
+0076: 985 tokens 1242 -> 1221 ms (small).  With every stage skipped (`PLASM_PF_SKIP=255`) the prompt still takes 396 ms at 985 tokens
+(139 ms at 155): ~0.31 ms/token that is neither GEMM, MoE, GDN nor attention - the blk.40 KV rows, a chain of ~16 *dependent* tiny dispatches per
+token (~20 us each; latency, not bandwidth).  0077 reuses the record / replay machinery: `pf_mtp_kv_rows` runs rounds of 8 tokens, each token's
+recorded `qwen4_mtp_kv_rec` (the KV-only step minus embedding and sync) working in its own scratch ACT block (g_state + slot * PF_GRP_SPAN, which
+never overlaps the trunk hidden at ACT_H_TRUNK it reads), and `pf_km_replay` (with g_pf_groups temporarily = 8) issues dispatch i of the 8 tokens
+before i + 1, so the 16-step latency chain is paid once per 8 tokens.  Embeddings go to 8 rows in the unused 64 KiB tail of the arena.
+Only KMAJOR builds; other builds keep the per-token loop (0076).

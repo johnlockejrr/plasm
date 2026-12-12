@@ -210,6 +210,7 @@ g_kv_k:         resq 1          ; attention K cache (KV_TOTAL_BYTES)
 g_kv_v:         resq 1          ; attention V cache (KV_TOTAL_BYTES)
 g_attn_part:    resq 1          ; split-KV partials (ATTN_PART_BYTES)
 g_attn_gs_o:    resq 1          ; layer-major prefill (PLASM_KMAJOR): per-group stride of the O partials (0 = single shared region)
+g_mtp_base:     resq 1          ; scratch (ACT block) base used by run_hc_mix_q5k / qwen4_mtp_kv_rec (0 = g_state)
 g_mtp_defer:    resd 1          ; layer-major prefill MTP KV-only steps: 1 = batch steps between host syncs
 g_mtp_slot:     resd 1          ;   step index inside the batch (HOST_EMB row; kernarg ring is reset only for slot 0)
 g_mtp_sync:     resd 1          ;   1 = this step ends the batch (kfd_sync after it)
@@ -851,7 +852,11 @@ run_hc_mix_q5k:
     mov r13,rsi
     mov r14,rdx
     mov r15d,ecx
+    mov rbx,[g_mtp_base]
+    test rbx,rbx
+    jnz .mixbase
     mov rbx,[g_state]
+.mixbase:
 
     ALLOC_KA r9
     lea rdx,[rbx+ACT_XN]
@@ -906,6 +911,247 @@ run_hc_mix_q5k:
     pop r12
     pop rbx
     ret
+
+
+; ----------------------------------------------------------------------------
+; qwen4_mtp_kv_rec: the KV-only blk.40 (MTP) step for ONE prompt token, recorded (no host sync) so that pf_mtp_kv_rows can replay
+; the same dispatch of several tokens back to back (kernel-major).  Identical dispatch sequence to qwen4_mtp_step(ecx = 2).
+;   rdi = VA of the host-written embedding row (next prompt token), esi = pos, rdx = VA of the trunk hidden (h_in)
+;   [g_mtp_base] = scratch base (this slot's ACT block; ACT_* are offsets from it)
+; ----------------------------------------------------------------------------
+qwen4_mtp_kv_rec:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12,rdi
+    mov r13d,esi
+    mov r14,rdx
+    mov rbx,[g_mtp_base]
+
+    ; 2. RMSNorm emb (1 group -> ACT_MTP_E_Q8) & h_in (4 groups -> ACT_MTP_H_Q8) in parallel!
+    ALLOC_KA r9
+    lea rdx,[rbx+ACT_CUR]       ; dummy f32 dst (2048 floats)
+    mov [r9+0x00],rdx
+    mov [r9+0x08],r12           ; this slot's host-written embedding row
+    mov rdx,[g_mtp_enorm]
+    mov [r9+0x10],rdx
+    mov dword [r9+0x18],Q4_N_EMBD
+    mov dword [r9+0x1C],Q4_RMS_EPS_F32
+    lea rdx,[rbx+ACT_MTP_E_Q8]
+    mov [r9+0x20],rdx
+    ENQ KSLOT_HC_NORM, 256, 256, 1024, 1
+
+    ALLOC_KA r9
+    lea rdx,[rbx+ACT_XN]        ; dummy f32 dst (8192 floats)
+    mov [r9+0x00],rdx
+    mov [r9+0x08],r14           ; h_in_va
+    mov rdx,[g_mtp_hnorm]
+    mov [r9+0x10],rdx
+    mov dword [r9+0x18],Q4_N_EMBD
+    mov dword [r9+0x1C],Q4_RMS_EPS_F32
+    lea rdx,[rbx+ACT_MTP_H_Q8]
+    mov [r9+0x20],rdx
+    ENQ KSLOT_HC_NORM, (4*256), 256, 1024, 0
+
+    ; 3. Pack [e_q8, h_q8[c]] into ACT_MTP_EH_Q8[0..3]
+    ALLOC_KA r9
+    lea rdx,[rbx+ACT_MTP_EH_Q8]
+    mov [r9+0x00],rdx
+    lea rdx,[rbx+ACT_MTP_E_Q8]
+    mov [r9+0x08],rdx
+    lea rdx,[rbx+ACT_MTP_H_Q8]
+    mov [r9+0x10],rdx
+    ENQ KSLOT_MTP_PACK_EH, 768, 256, 0, 2
+
+    ; 4. eh_proj (Q5_K: 2048 x 4096) for all 4 streams c=0..3 IN PARALLEL -> ACT_RES_HC!
+    lea rdi,[rbx+ACT_RES_HC+0*8192]
+    mov rsi,[g_mtp_eh_proj]
+    lea rdx,[rbx+ACT_MTP_EH_Q8+0*5120]
+    mov ecx,Q4_N_EMBD
+    mov r8d,4096
+    mov r9d,1
+    call run_gemv_q5k
+
+    lea rdi,[rbx+ACT_RES_HC+1*8192]
+    mov rsi,[g_mtp_eh_proj]
+    lea rdx,[rbx+ACT_MTP_EH_Q8+1*5120]
+    mov ecx,Q4_N_EMBD
+    mov r8d,4096
+    xor r9d,r9d
+    call run_gemv_q5k
+
+    lea rdi,[rbx+ACT_RES_HC+2*8192]
+    mov rsi,[g_mtp_eh_proj]
+    lea rdx,[rbx+ACT_MTP_EH_Q8+2*5120]
+    mov ecx,Q4_N_EMBD
+    mov r8d,4096
+    xor r9d,r9d
+    call run_gemv_q5k
+
+    lea rdi,[rbx+ACT_RES_HC+3*8192]
+    mov rsi,[g_mtp_eh_proj]
+    lea rdx,[rbx+ACT_MTP_EH_Q8+3*5120]
+    mov ecx,Q4_N_EMBD
+    mov r8d,4096
+    xor r9d,r9d
+    call run_gemv_q5k
+
+    ; 5. Layer 40 (Full Attention, state_idx=10, Q5_K dense weights!)
+    lea r15,[g_layers + 40 * Q4Layer_size]
+
+    mov rdi,[r15+Q4Layer.hc_attn_norm]
+    mov rsi,[r15+Q4Layer.hc_attn_down_inject]
+    mov rdx,[r15+Q4Layer.hc_attn_up]
+    mov ecx,260
+    call run_hc_mix_q5k
+
+    lea rdi,[rbx+ACT_ATTN_K]
+    mov rsi,[r15+Q4Layer.attn_k]
+    lea rdx,[rbx+ACT_CUR_Q8]
+    mov ecx,512
+    mov r8d,Q4_N_EMBD
+    mov r9d,1                   ; first of the group: waits for the HC mix
+    call run_gemv_q5k
+
+    lea rdi,[rbx+ACT_ATTN_V]
+    mov rsi,[r15+Q4Layer.attn_v]
+    lea rdx,[rbx+ACT_CUR_Q8]
+    mov ecx,512
+    mov r8d,Q4_N_EMBD
+    xor r9d,r9d
+    call run_gemv_q5k
+    ; QK RMSNorm + partial RoPE + KV cache store (slot 10 = +40 MiB!)
+    mov eax,[r15+Q4Layer.state_idx]
+    shl rax,KV_LAYER_SHIFT
+    mov r8,[g_kv_k]
+    add r8,rax
+    mov r10,[g_kv_v]
+    add r10,rax
+    ALLOC_KA r9
+    lea rdx,[rbx+ACT_ATTN_Q]
+    mov [r9+0x00],rdx
+    lea rdx,[rbx+ACT_ATTN_GATE]
+    mov [r9+0x08],rdx
+    lea rdx,[rbx+ACT_ATTN_QFULL]
+    mov [r9+0x10],rdx
+    lea rdx,[rbx+ACT_ATTN_K]
+    mov [r9+0x18],rdx
+    lea rdx,[rbx+ACT_ATTN_V]
+    mov [r9+0x20],rdx
+    mov [r9+0x28],r8
+    mov [r9+0x30],r10
+    mov rdx,[r15+Q4Layer.attn_q_norm]
+    mov [r9+0x38],rdx
+    mov rdx,[r15+Q4Layer.attn_k_norm]
+    mov [r9+0x40],rdx
+    mov [r9+0x48],r13d          ; pos
+    mov dword [r9+0x4C],Q4_ROPE_LOG2_THETA
+    ENQ KSLOT_QK_NORM_ROPE, (18*256), 256, 1024, 1
+
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+%ifdef PLASM_KMAJOR
+%if PF_GROUPS < 8
+%define MTP_KV_S      PF_GROUPS                          ; one scratch ACT block per slot (the pass arenas)
+%else
+%define MTP_KV_S      8                                  ; tokens per kernel-major round (one 8 KiB embedding row each)
+%endif
+%define MTP_EMB_OFF   (KSLOT_ARENA_SIZE - KSLOT_KA_SLACK)  ; 64 KiB tail of the arena (never handed out as kernargs)
+; ----------------------------------------------------------------------------
+; pf_mtp_kv_rows: blk.40 (MTP) KV rows of the 4*[g_pf_groups] tokens of a layer-major pass starting at position r14d.
+; Rounds of MTP_KV_S tokens: each token runs the recorded KV-only step in its own scratch ACT block (g_state + slot * PF_GRP_SPAN;
+; the trunk hidden of the pass lives at ACT_H_TRUNK of each group block and is only read), then pf_km_replay issues dispatch i of
+; all the tokens before dispatch i + 1, so the ~16 dependent steps of the chain overlap across tokens.  Preserves r14.
+; ----------------------------------------------------------------------------
+pf_mtp_kv_rows:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r15
+    mov ebp,[g_pf_groups]       ; saved
+    mov r13d,ebp
+    shl r13d,2                  ; tokens in the pass
+    xor r15d,r15d               ; first token of the round
+.round:
+    mov eax,r13d
+    sub eax,r15d
+    cmp eax,MTP_KV_S
+    jbe .n_ok
+    mov eax,MTP_KV_S
+.n_ok:
+    mov r12d,eax                ; n tokens this round
+    mov [g_pf_groups],r12d      ; pf_km_replay replays "groups" = the tokens of this round
+    mov rax,[g_arena]
+    add rax,KSLOT_KERNARG_BASE
+    mov [g_ka_ptr],rax
+    xor ebx,ebx
+.emb:                           ; host embeddings of the next prompt tokens
+    lea eax,[r14d + r15d]
+    add eax,ebx
+    mov edi,[tok_hist+rax*4+4]
+    mov rsi,rbx
+    shl rsi,13
+    add rsi,[g_arena]
+    add rsi,MTP_EMB_OFF
+    call qwen4_embed_token
+    inc ebx
+    cmp ebx,r12d
+    jb .emb
+    mov dword [g_rec_n],0
+    mov dword [g_rec_on],1
+    xor ebx,ebx
+.rec:
+    lea eax,[r15d + ebx]        ; token index inside the pass
+    mov edx,eax
+    and edx,3
+    shl rdx,15                  ; (i & 3) * 32768
+    mov ecx,eax
+    shr ecx,2
+    shl rcx,22                  ; (i >> 2) * PF_GRP_SPAN
+    add rdx,rcx
+    add rdx,[g_state]
+    add rdx,ACT_H_TRUNK         ; h_in
+    mov esi,eax
+    add esi,r14d                ; pos
+    mov rax,rbx
+    shl rax,22
+    add rax,[g_state]
+    mov [g_mtp_base],rax        ; this slot's scratch block
+    mov rdi,rbx
+    shl rdi,13
+    add rdi,[g_arena]
+    add rdi,MTP_EMB_OFF
+    call qwen4_mtp_kv_rec
+    inc ebx
+    cmp ebx,r12d
+    jb .rec
+    call pf_km_replay
+    call kfd_sync
+    test rax,rax
+    js .err
+    add r15d,r12d
+    cmp r15d,r13d
+    jb .round
+    mov [g_pf_groups],ebp
+    mov qword [g_mtp_base],0
+    pop r15
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+.err:
+    mov rdi,0xE021
+    jmp fatal
+%endif
 
 ; ============================================================================
 ; qwen4_forward_token(edi = tok_id, esi = pos) -> eax = next_tok_id
@@ -4010,6 +4256,12 @@ _start:
     mov [g_ple_cur],rdx
     xor r15d,r15d
 .pfb_mtp16:
+%ifdef PLASM_KMAJOR
+%ifndef PLASM_NO_MTP_KV_ONLY
+    call pf_mtp_kv_rows         ; KV-only rows of the whole pass, kernel-major in rounds of MTP_KV_S tokens
+    jmp .pfb_mtp16_done
+%endif
+%endif
     ; KV-only MTP steps are issued back to back, 6 per host sync (one HOST_EMB row each); slot = i % 6
     mov eax,r15d
     xor edx,edx
@@ -4051,6 +4303,7 @@ _start:
     shl eax,2
     cmp r15d,eax
     jb .pfb_mtp16
+.pfb_mtp16_done:
     mov dword [g_mtp_defer],0
     mov dword [g_mtp_slot],0
     mov eax,[g_pf_groups]
