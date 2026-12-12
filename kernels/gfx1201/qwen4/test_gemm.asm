@@ -97,7 +97,7 @@ _start:
     mov rsi,KFD_ALLOC_GTT_EXEC
     call kfd_alloc
     mov rbx,rax
-    ; +0 kernel, +0x8000 kernarg, +0x10000 input, +0x200000 Y_A, +0x220000 Y_B, +0x224000 Y_C, +0x229000 times,
+    ; +0 kernel, +0x8000 kernarg, +0x10000 input, +0x200000 Y_A, +0x220000 Y_B, +0x224000 Y_C, +0x228800 times,
     ; +0x400000 W perf, +0xE00000 X perf, +0x1000000 Y perf
 
     lea rdi,[rbx+0x0000]
@@ -191,7 +191,7 @@ _start:
     jnz .p1
     call now_ns
     sub rax,r14
-    mov [rbx+0x229000],rax
+    mov [rbx+0x228800],rax
 
     ; ---- perf N=16 (1 tile)
     lea rdi,[rbx+0x1000000]
@@ -213,7 +213,7 @@ _start:
     jnz .p2
     call now_ns
     sub rax,r14
-    mov [rbx+0x229008],rax
+    mov [rbx+0x228808],rax
 
     ; write output
     mov edi,AT_FDCWD
