@@ -129,6 +129,7 @@ INCBIN_K bk_hc_comb_norm,"build/k_hc_comb_norm.bin"
 INCBIN_K bk_gemm_q8_0_nt,"build/k_gemm_q8_0_nt.bin"
 INCBIN_K bk_gdn_norm_gate_q8_g, "build/k_gdn_norm_gate_q8_g.bin"
 INCBIN_K bk_delta128_b4_pf, "build/k_delta128_b4_pf.bin"
+INCBIN_K bk_conv4_silu_pf, "build/k_conv4_silu_pf.bin"
 INCBIN_K bk_gemm_q5k_nt,"build/k_gemm_q5k_nt.bin"
 INCBIN_K bk_scale_silu_g, "build/k_scale_silu_g.bin"
 INCBIN_K bk_hc_pre_mix_g, "build/k_hc_pre_mix_g.bin"
@@ -2527,8 +2528,7 @@ hc_b4_body:
 .b4_pre_attn_done:
 %endmacro
 
-%macro SEG_GDN_B 0   ; GDN: BA gemv, conv4+SiLU, delta rule + norm/gate -> ACT_MIX_Q8 of the group
-
+%macro SEG_GDN_BA 0  ; GDN beta/alpha projection of the group
     lea rdi,[rbx+ACT_BA]
     mov rsi,[r15+Q4Layer.attn_k]
     lea rdx,[rbx+ACT_CUR_Q8]
@@ -2538,6 +2538,11 @@ hc_b4_body:
     mov eax,256
     mov r10d,2560
     call run_gemv_q8_b4
+%endmacro
+
+%macro SEG_GDN_B 0   ; GDN: BA gemv, conv4+SiLU, delta rule + norm/gate -> ACT_MIX_Q8 of the group
+%ifndef GDN_NORM_DEFER
+    SEG_GDN_BA
 
     ; ONE batched Conv1d (k=4) + SiLU writing all B_VERIFY conv checkpoints!
     mov eax,[r15+Q4Layer.state_idx]
@@ -2566,6 +2571,7 @@ hc_b4_body:
     mov dword [r9+0x50],B_VERIFY
     ENQ KSLOT_CONV4_SILU_B6, Q4_SSM_CONV_DIM, 256, 0, 1
 %endif
+%endif                          ; GDN_NORM_DEFER
 
     ; ONE batched k_delta128_b6 writing per-token checkpoints to g_b4_bases[0..B-1]!
     mov eax,[r15+Q4Layer.state_idx]
@@ -4034,6 +4040,43 @@ qwen4_forward_prefill16:
 %if (PLASM_PF_SKIP & 4) == 0
 %ifdef PLASM_KMAJOR
 %define GDN_NORM_DEFER 1
+    ; The BA projections and the conv1d of all groups are independent of the serial delta chain: one batched dispatch each
+    PF_FOR_GROUPS_KM SEG_GDN_BA
+    xor r12d,r12d
+    call pf_group_setup         ; group 0: rbx = g_pf_state, g_conv_cur = the conv state the pass starts from
+    mov eax,[r15+Q4Layer.state_idx]
+    imul rax,rax,0x18000
+    ALLOC_KA r9
+    lea rdx,[rbx+ACT_QKV_CONV]
+    mov [r9+0x00],rdx
+    lea rdx,[rbx+ACT_QKVZ]
+    mov [r9+0x08],rdx
+    mov rdx,[g_conv_cur]
+    add rdx,rax
+    mov [r9+0x10],rdx
+    mov rdx,[r15+Q4Layer.attn_v]
+    mov [r9+0x18],rdx
+    mov dword [r9+0x70],PF_GRP_SPAN
+    mov r12d,[g_pf_groups]
+    dec r12d
+    mov [r9+0x74],r12d
+    call pf_group_setup         ; last group: its final target slot receives the pass-end conv state
+    mov eax,[r15+Q4Layer.state_idx]
+    imul rax,rax,0x18000
+    mov rdx,[g_b4_bases+(B_VERIFY-1)*8]
+    add rdx,ST_GDN_CONV
+    add rdx,rax
+    mov [r9+0x38],rdx
+    mov rbx,[g_pf_state]
+    mov rdi,[g_code_vram]
+    add rdi,KSLOT_CONV4_SILU_PF
+    mov rsi,r9
+    mov edx,[g_pf_groups]
+    shl edx,13                  ; groups * 32 WGs * 256 threads
+    mov ecx,256
+    xor r8d,r8d
+    mov r9d,1
+    KFD_ENQ
 %endif
     PF_FOR_GROUPS SEG_GDN_B
 %ifdef GDN_NORM_DEFER
@@ -4451,6 +4494,7 @@ _start:
     LOAD_K KSLOT_GEMM_Q5K_NT,      bk_gemm_q5k_nt
     LOAD_K KSLOT_GDN_NORM_GATE_Q8_G, bk_gdn_norm_gate_q8_g
     LOAD_K KSLOT_DELTA128_B4_PF,   bk_delta128_b4_pf
+    LOAD_K KSLOT_CONV4_SILU_PF,    bk_conv4_silu_pf
     LOAD_K KSLOT_SCALE_SILU_G,     bk_scale_silu_g
     LOAD_K KSLOT_HC_PRE_MIX_G,     bk_hc_pre_mix_g
     LOAD_K KSLOT_HC_COMB_NORM_G,   bk_hc_comb_norm_g

@@ -467,3 +467,14 @@ of them. In the layer-major prefill only S_out[3] is read (it is the next group'
 pass-end state), so `k_delta128_b4_pf` (`-DPF_LAST` build of the same source) branches per token: tokens 0..2 run pass B
 without the 16 b128 stores. Pass B is now a macro (`PASS_B_REPS store`); the decode build is byte-identical to before.
 Numerics unchanged (same math, only dead stores removed), so batchcheck must still match `ref_g256e.json` exactly.
+
+## 0092 - BA projection and conv1d of all groups leave the serial GDN chain
+
+After 0090/0091 the per-group chain of a GDN layer was BA GEMV -> conv4+SiLU -> delta. Only the delta rule is truly serial
+(recurrent state). The BA GEMV is independent per group (`PF_FOR_GROUPS_KM SEG_GDN_BA`, replayed through the existing
+`.batch` path). The conv1d (k=4) of group g only needs the three previous tokens' inputs, i.e. tokens 1..3 of group g-1's
+QKVZ (group 0: the conv state the pass starts from), so `k_conv4_silu_pf` (`-DGROUPED` build of `k_conv4_silu_b4`;
+workgroup = group*32 + wg) computes every group in one dispatch, reading the history straight from the neighbouring group's
+QKVZ block, and only the last group stores one conv checkpoint (st_out[3] of its final target slot = the pass-end state).
+Intermediate checkpoints were never read in the layer-major prefill (same argument as 0091). Numerics unchanged.
+`SEG_GDN_B` now only runs the delta kernel per group when `GDN_NORM_DEFER` is set (prefill); decode keeps the full macro.
