@@ -70,6 +70,8 @@ set_cb:
     lea rdx,[rbx+OFF_BIN+0xA000]
     mov [rax+0x10],rdx
     mov [rax+0x18],rsi
+    mov dword [rax+0x20],0      ; wextra
+    mov dword [rax+0x24],0      ; oextra
     ret
 
 ; run_cb: edi = tokens

@@ -9,7 +9,10 @@
 ; the result is deterministic.
 ;
 ; LDS (0x4400 B): ids[4096] at +0, padded counts[256] at +0x4000.
-; Kernarg (24 B): { u64 topk_ids, u64 out, u32 n_pairs }   n_pairs <= 4096
+; Kernarg (24 B): { u64 topk_ids, u64 out, u32 n_pairs, u32 gextra }   n_pairs <= 4096
+;   pair p is read from topk_ids + ((p >> 5) << (7 + gextra)) + (p & 31) * 4 bytes, i.e. 32 pairs
+;   (4 tokens x 8 slots) per group, groups 2^(7+gextra) bytes apart.  gextra = 0 is the dense layout
+;   (pair p at byte 4p); the layer-major prefill driver passes gextra = 15 (PF_GRP_SPAN = 2^22).
 ;   topk_ids must be readable up to roundup(n_pairs, 256) entries (the tail is
 ;   never used).
 ; Launch: grid_x = block_x = 256, lds = 0x4400.
@@ -31,7 +34,9 @@ times (256 - 64) db 0
 
     R4_S_LOAD_B128       4, 0, 0                    ; s[4:5] = topk_ids, s[6:7] = out
     R4_S_LOAD_B32        8, 0, 16                   ; s8 = n_pairs
+    R4_S_LOAD_B32        9, 0, 20                   ; s9 = gextra
     R4_S_WAIT_KMCNT      0
+    R4_S_ADD_CO_U32      9, 9, R_IMM(7)             ; s9 = gshift
 
     R4_V_LSHLREV_B32_E32 1, R_IMM(2), 0             ; v1 = tid * 4
     R4_V_MOV_B32_E32     7, R_IMM(1)                ; v7 = 1
@@ -42,11 +47,16 @@ times (256 - 64) db 0
     R4_S_LSHL_B32        15, R_IMM(1), R_IMM(8)     ; s15 = 256
     R4_S_MOV_B32         10, R_IMM(0)
 .ld_lp:
-    R4_S_LSHL_B32        11, 10, R_IMM(2)
-    R4_V_ADD_NC_U32_E32  2, 11, 1                   ; v2 = i*4 + tid*4 (bytes)
+    R4_V_ADD_NC_U32_E32  8, 10, 0                   ; v8 = p = i + tid
+    R4_V_LSHRREV_B32_E32 9, R_IMM(5), 8             ; v9 = p >> 5 (group)
+    R4_V_LSHLREV_B32_E32 9, 9, 9                    ; v9 = group << gshift
+    R4_V_AND_B32_E32     10, R_IMM(31), 8
+    R4_V_LSHLREV_B32_E32 10, R_IMM(2), 10           ; v10 = (p & 31) * 4
+    R4_V_ADD_NC_U32_E32  2, R_VSRC(9), 10           ; v2 = global byte offset
+    R4_V_LSHLREV_B32_E32 11, R_IMM(2), 8            ; v11 = p*4 (LDS address)
     R4_GLOBAL_LOAD_B32   3, 2, 4, 0
     R4_S_WAIT_LOADCNT    0
-    R4_DS_STORE_B32      2, 3, 0
+    R4_DS_STORE_B32      11, 3, 0
     R4_S_ADD_CO_U32      10, 10, 15                 ; s10 += 256 elements
     R4_S_CMP_LT_U32      10, 8
     R4_S_CBRANCH_SCC1    .ld_lp

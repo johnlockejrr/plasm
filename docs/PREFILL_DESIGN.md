@@ -173,3 +173,20 @@ max), 135 GB/s at N=256 and 158 GB/s at N=512.
   (entries 0..7 and 8..15, selector = nibble & 7) blended by bit 3 with `v_bfi_b32`.  Each sub-block is two chained WMMA
   steps (low nibbles = elements 0..15, high nibbles = 16..31, X slabs in natural order).  ALU-heavier than the K-quants
   (about 2x the instructions per sub-block), so this kernel is expected to be compute-bound.
+
+### P4g (0055): grouped MoE wired into the layer-major driver (`-DPLASM_GROUPED_MOE`)
+
+Build: `make clean && make NASM_EXTRA="-DPLASM_LAYER_MAJOR -DPLASM_GROUPED_MOE"` (needs `PLASM_LAYER_MAJOR`, MTP_K=3).
+Per layer the 16-token pass replaces the 4 x (expert dedup + gate/up + quantise + down) per-group sequence by
+`pf_moe_grouped`: `k_moe_bin` -> `k_moe_gu_{q4k,q5k,iq4xs}_grp` -> `k_quant_q8_1` over the padded H rows ->
+`k_moe_dn_{q5k,q6k}_grp` -> `k_moe_combine` (writes every group's `ACT_MOE_OUT`); the per-group post-FFN HC combine
+(`SEG_FFN_C_TAIL`) is unchanged.  Every expert's weights are now read once per pass instead of once per 4 tokens.
+
+* `k_moe_bin` reads the ids with a group stride (kernarg +0x14 `gextra`: pair p at `(p>>5) << (7+gextra)` + `(p&31)*4`; 0 = dense,
+  15 = PF_GRP_SPAN) and `k_moe_combine` takes `wextra`/`oextra` (+0x20/+0x24) for the weights / output; defaults 0 keep the
+  standalone tests valid (`test_comb` now zeroes them).
+* Scratch (all inside the state BO, past the group arenas): bin 0x24000000, H f32 [2048][512], Hq8 [2048][640 B], O f32 [2048][2048];
+  row bound = N*8 + 15*min(256, N*8) = 2048 for N=16.
+* The default and `PLASM_LAYER_MAJOR`-only builds are unchanged (SEG_FFN_B / SEG_FFN_C are now compositions of the new sub-macros).
+* Validate: `python3 -m plasm_serve.batchcheck` (logits vs the existing path; expect differences only at fp32 reassociation level because
+  the combine sums the 8 slots in fixed order) and prefill tok/s.  Not yet exercised on hardware.

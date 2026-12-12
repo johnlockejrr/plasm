@@ -161,6 +161,15 @@ INCBIN_K bk_gqa_split,"build/k_gqa_split.bin"
 INCBIN_K bk_gqa_combine,"build/k_gqa_combine.bin"
 %ifdef PLASM_LAYER_MAJOR
 INCBIN_K bk_gemm_q4_0_nt,"build/k_gemm_q4_0_nt.bin"
+%ifdef PLASM_GROUPED_MOE
+INCBIN_K bk_moe_bin,"build/k_moe_bin.bin"
+INCBIN_K bk_moe_gu_q4k_grp,"build/k_moe_gu_q4k_grp.bin"
+INCBIN_K bk_moe_gu_q5k_grp,"build/k_moe_gu_q5k_grp.bin"
+INCBIN_K bk_moe_gu_iq4xs_grp,"build/k_moe_gu_iq4xs_grp.bin"
+INCBIN_K bk_moe_dn_q5k_grp,"build/k_moe_dn_q5k_grp.bin"
+INCBIN_K bk_moe_dn_q6k_grp,"build/k_moe_dn_q6k_grp.bin"
+INCBIN_K bk_moe_combine,"build/k_moe_combine.bin"
+%endif
 %endif
 
 section .bss
@@ -2307,7 +2316,7 @@ hc_b4_body:
     call run_hc_mix_b4_after_norm
 %endmacro
 
-%macro SEG_FFN_B 0   ; router, shared-expert SwiGLU, expert dedup (group)
+%macro SEG_FFN_B_CORE 0   ; router, shared-expert SwiGLU (group)
     ; ONE batched Router GEMV BF16 (42 MB total!) + ONE batched Shexp Gate Inp F32!
     lea rdi,[rbx+ACT_ROUTER_LOGITS]
     mov rsi,[r15+Q4Layer.ffn_gate_inp]
@@ -2349,7 +2358,9 @@ hc_b4_body:
     lea rdx,[rbx+ACT_SHEXP_G_Q8]
     mov [r9+0x20],rdx
     ENQ KSLOT_SWIGLU, (B_VERIFY*Q4_N_FF_SHEXP), 256, 0, 0
+%endmacro
 
+%macro SEG_FFN_B_DEDUP 0   ; expert dedup (group)
     ; Deduplicate B_VERIFY*8 expert slots + Shexp Down IN PARALLEL!
     ALLOC_KA r9
     lea rdx,[rbx+ACT_TOPK_IDS]
@@ -2364,7 +2375,12 @@ hc_b4_body:
     ENQ KSLOT_MOE_DEDUP_B6, 32, 32, 1024, 1
 %endmacro
 
-%macro SEG_FFN_C 0   ; expert gate/up, quantise, expert down, post-FFN HC combine (ends at .b4_layer_next)
+%macro SEG_FFN_B 0   ; router, shared-expert SwiGLU, expert dedup (group)
+    SEG_FFN_B_CORE
+    SEG_FFN_B_DEDUP
+%endmacro
+
+%macro SEG_FFN_C_MOE 0   ; expert gate/up, quantise, expert down
     ; ONE Deduplicated Fused MoE Gate+Up+SwiGLU
     ALLOC_KA r9
     lea rdx,[rbx+ACT_EXP_GATE]
@@ -2421,7 +2437,9 @@ hc_b4_body:
     mov edx,(Q4_N_EMBD * 32)
     mov r9d,1
     call run_moe_dn_by_type
+%endmacro
 
+%macro SEG_FFN_C_TAIL 0   ; post-FFN HC combine (ends at .b4_layer_next)
     ; --- Post-FFN: Layer 0 uses k_hc_combine (before L1 PLE); Layers 1..39 fuse next hc_norm! ---
     test r14d,r14d
     jnz .b4_post_ffn_fused
@@ -2465,6 +2483,11 @@ hc_b4_body:
     ENQ KSLOT_HC_COMB_NORM, (B_VERIFY*4*256), 256, 1024, 1
 
 .b4_layer_next:
+%endmacro
+
+%macro SEG_FFN_C 0   ; expert gate/up, quantise, expert down, post-FFN HC combine (ends at .b4_layer_next)
+    SEG_FFN_C_MOE
+    SEG_FFN_C_TAIL
 %endmacro
 
 qwen4_forward_batch4:
@@ -2803,6 +2826,11 @@ qwen4_forward_batch4:
 %error "PLASM_LAYER_MAJOR needs MTP_K=3 (B_VERIFY = 4)"
 %endif
 %define PF_N        16
+%ifdef PLASM_GROUPED_MOE
+%ifndef PLASM_LAYER_MAJOR
+%error "PLASM_GROUPED_MOE needs PLASM_LAYER_MAJOR"
+%endif
+%endif
 %define PF_GRP_SPAN 0x400000
 
 ; pf_group_setup: r12d = group g -> rbx = group block base, r13d = position of the group's first token,
@@ -2881,6 +2909,131 @@ run_gemm_q4_0_nt:
     cmp r12d,4
     jb %%g
 %endmacro
+
+%ifdef PLASM_GROUPED_MOE
+; ----------------------------------------------------------------------------
+; Expert-grouped MoE for all PF_N tokens of the pass (replaces SEG_FFN_B_DEDUP + SEG_FFN_C_MOE):
+;   k_moe_bin -> grouped gate/up + SwiGLU -> Q8_1 -> grouped down -> k_moe_combine (writes ACT_MOE_OUT per group).
+; rbx = g_pf_state (group 0 base), r15 = layer.  Scratch lives at g_state + PF_SCR_*.
+; ----------------------------------------------------------------------------
+%if PF_N*8 < 256
+%define PF_E        (PF_N*8)                                ; distinct experts bound
+%else
+%define PF_E        256
+%endif
+%define PF_ROWS_B   (PF_N*8 + 15*PF_E)                       ; padded-row bound
+%define PF_NWG_GU   ((PF_N*8/16 + PF_E) * (Q4_N_FF_EXP/64))
+%define PF_NWG_DN   ((PF_N*8/16 + PF_E) * (Q4_N_EMBD/64))
+%define PF_SCR_BIN  0x24000000                               ; 0x30000 B
+%define PF_SCR_H    0x24040000                               ; f32 [rows][512]
+%define PF_SCR_HQ   (PF_SCR_H + PF_ROWS_B*Q4_N_FF_EXP*4)     ; Q8_1 [rows][640 B]
+%define PF_SCR_O    (PF_SCR_HQ + ((PF_ROWS_B*640 + 0xFFFF) & ~0xFFFF))   ; f32 [rows][2048]
+pf_moe_grouped:
+    ; 1. binning
+    ALLOC_KA r9
+    lea rdx,[rbx+ACT_TOPK_IDS]
+    mov [r9+0x00],rdx
+    lea rdx,[rbx+PF_SCR_BIN]
+    mov [r9+0x08],rdx
+    mov dword [r9+0x10],(PF_N*8)
+    mov dword [r9+0x14],15                  ; groups PF_GRP_SPAN (2^22) apart: shift 7 + 15
+    ENQ KSLOT_MOE_BIN_GRP, 256, 256, 0x4400, 1
+
+    ; 2. gate/up + SwiGLU
+    ALLOC_KA r9
+    lea rdx,[rbx+PF_SCR_BIN]
+    mov [r9+0x00],rdx
+    mov rdx,[r15+Q4Layer.ffn_gate_exps]
+    mov [r9+0x08],rdx
+    mov rdx,[r15+Q4Layer.ffn_up_exps]
+    mov [r9+0x10],rdx
+    lea rdx,[rbx+ACT_CUR_Q8]
+    mov [r9+0x18],rdx
+    lea rdx,[rbx+PF_SCR_H]
+    mov [r9+0x20],rdx
+    mov dword [r9+0x28],2560                ; x_stride (token row of ACT_CUR_Q8)
+    mov dword [r9+0x2C],PF_GRP_SPAN         ; x_gstride
+    mov dword [r9+0x30],Q4_N_EMBD
+    mov dword [r9+0x34],Q4_N_FF_EXP
+    mov dword [r9+0x38],3                   ; rg_shift: 512 / 64 = 8 row groups
+    mov dword [r9+0x3C],0
+    mov eax,[r15+Q4Layer.t_gate_exps]
+    mov r10d,KSLOT_MOE_GU_Q4K_GRP
+    cmp eax,GGML_TYPE_Q4_K
+    je .gu_go
+    mov r10d,KSLOT_MOE_GU_Q5K_GRP
+    cmp eax,GGML_TYPE_Q5_K
+    je .gu_go
+    mov r10d,KSLOT_MOE_GU_IQ4XS_GRP
+    cmp eax,GGML_TYPE_IQ4_XS
+    je .gu_go
+    mov rdi,0xE007
+    jmp fatal
+.gu_go:
+    mov rdi,[g_code_vram]
+    add rdi,r10
+    mov rsi,r9
+    mov edx,(PF_NWG_GU*128)
+    mov ecx,128
+    mov r8d,5120
+    mov r9d,1
+    KFD_ENQ
+
+    ; 3. quantise H (all padded rows) to Q8_1
+    lea rdi,[rbx+PF_SCR_HQ]
+    lea rsi,[rbx+PF_SCR_H]
+    mov edx,(PF_ROWS_B*Q4_N_FF_EXP)
+    mov r9d,1
+    call run_quant_q8_1
+
+    ; 4. down
+    ALLOC_KA r9
+    lea rdx,[rbx+PF_SCR_BIN]
+    mov [r9+0x00],rdx
+    mov rdx,[r15+Q4Layer.ffn_down_exps]
+    mov [r9+0x08],rdx
+    lea rdx,[rbx+PF_SCR_HQ]
+    mov [r9+0x10],rdx
+    lea rdx,[rbx+PF_SCR_O]
+    mov [r9+0x18],rdx
+    mov dword [r9+0x20],640                 ; Q8_1 row bytes for K = 512
+    mov dword [r9+0x24],Q4_N_FF_EXP
+    mov dword [r9+0x28],Q4_N_EMBD
+    mov dword [r9+0x2C],5                   ; rg_shift: 2048 / 64 = 32 row groups
+    mov eax,[r15+Q4Layer.t_down_exps]
+    mov r10d,KSLOT_MOE_DN_Q5K_GRP
+    cmp eax,GGML_TYPE_Q5_K
+    je .dn_go
+    mov r10d,KSLOT_MOE_DN_Q6K_GRP
+    cmp eax,GGML_TYPE_Q6_K
+    je .dn_go
+    mov rdi,0xE008
+    jmp fatal
+.dn_go:
+    mov rdi,[g_code_vram]
+    add rdi,r10
+    mov rsi,r9
+    mov edx,(PF_NWG_DN*128)
+    mov ecx,128
+    mov r8d,5120
+    mov r9d,1
+    KFD_ENQ
+
+    ; 5. weighted combine -> ACT_MOE_OUT of every group
+    ALLOC_KA r9
+    lea rdx,[rbx+ACT_MOE_OUT]
+    mov [r9+0x00],rdx
+    lea rdx,[rbx+PF_SCR_O]
+    mov [r9+0x08],rdx
+    lea rdx,[rbx+PF_SCR_BIN+0xA000]
+    mov [r9+0x10],rdx
+    lea rdx,[rbx+ACT_TOPK_W]
+    mov [r9+0x18],rdx
+    mov dword [r9+0x20],15                  ; wextra
+    mov dword [r9+0x24],15                  ; oextra
+    ENQ KSLOT_MOE_COMBINE_GRP, (PF_N*256), 256, 0, 1
+    ret
+%endif
 
 ; rdi = &toks[0] (16 tokens), esi = position of toks[0].  Leaves g_b4_slots / g_b4_bases of group 3 for the caller's commit.
 qwen4_forward_prefill16:
@@ -3065,7 +3218,11 @@ qwen4_forward_prefill16:
     mov r10d,2560
     call run_gemm_q4_0_nt
 
+%ifdef PLASM_GROUPED_MOE
+    PF_FOR_GROUPS SEG_FFN_B_CORE
+%else
     PF_FOR_GROUPS SEG_FFN_B
+%endif
 
     mov rbx,[g_pf_state]
     lea rdi,[rbx+ACT_SHEXP_OUT]
@@ -3078,7 +3235,13 @@ qwen4_forward_prefill16:
     mov r10d,640
     call run_gemm_q4_0_nt
 
+%ifdef PLASM_GROUPED_MOE
+    mov rbx,[g_pf_state]
+    call pf_moe_grouped
+    PF_FOR_GROUPS SEG_FFN_C_TAIL
+%else
     PF_FOR_GROUPS SEG_FFN_C
+%endif
 
     add r15,Q4Layer_size
     inc r14d
@@ -3267,6 +3430,15 @@ _start:
     LOAD_K KSLOT_GQA_COMBINE,      bk_gqa_combine
 %ifdef PLASM_LAYER_MAJOR
     LOAD_K KSLOT_GEMM_Q4_0_NT,     bk_gemm_q4_0_nt
+%ifdef PLASM_GROUPED_MOE
+    LOAD_K KSLOT_MOE_BIN_GRP,      bk_moe_bin
+    LOAD_K KSLOT_MOE_GU_Q4K_GRP,   bk_moe_gu_q4k_grp
+    LOAD_K KSLOT_MOE_GU_Q5K_GRP,   bk_moe_gu_q5k_grp
+    LOAD_K KSLOT_MOE_GU_IQ4XS_GRP, bk_moe_gu_iq4xs_grp
+    LOAD_K KSLOT_MOE_DN_Q5K_GRP,   bk_moe_dn_q5k_grp
+    LOAD_K KSLOT_MOE_DN_Q6K_GRP,   bk_moe_dn_q6k_grp
+    LOAD_K KSLOT_MOE_COMBINE_GRP,  bk_moe_combine
+%endif
 %endif
 %endif
 
