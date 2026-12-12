@@ -5,6 +5,7 @@ position inside it, and compares the candidate logits the engine returns at deco
 Cold vs cold must be 0.  Warm from a block-aligned snapshot should be 0 too (same batching); the unaligned one
 regroups the remaining tokens and may differ by the usual batching noise (a few tenths)."""
 import argparse
+import json
 
 from .engine import Engine
 from .sampler import SamplingParams
@@ -17,6 +18,8 @@ def main(argv=None):
     ap.add_argument("--model-dir")
     ap.add_argument("--gguf", required=True)
     ap.add_argument("--repeat", type=int, default=100, help="prompt length knob (sentences)")
+    ap.add_argument("--save", help="write the cold logits (A, E) to this json file")
+    ap.add_argument("--ref", help="compare this run's cold logits (A, E) with a json file written by --save (e.g. from a -DPLASM_NO_BATCH_PREFILL build)")
     ap.add_argument("--engine-log", default="/tmp/engine.log")
     a = ap.parse_args(argv)
     tok = Tokenizer.from_gguf(a.gguf)
@@ -70,3 +73,12 @@ def main(argv=None):
 
 if __name__ == "__main__":
     main()
+    if a.save:
+        json.dump({"A": cold, "E": cold_un}, open(a.save, "w"))
+        print("saved", a.save)
+    if a.ref:
+        r = json.load(open(a.ref))
+        print()
+        for name, x, y in (("this A vs ref A", cold, r["A"]), ("this E vs ref A", cold_un, r["A"]),
+                           ("this E vs ref E", cold_un, r["E"])):
+            print("%-36s step1: %s | step2: %s" % (name, diff(x, y, 0), diff(x, y, 1)))
