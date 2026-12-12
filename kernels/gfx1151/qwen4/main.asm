@@ -3325,10 +3325,10 @@ run_gemm_q4_0_nt:
     mov [r11+0x34],r9d                  ; split_shift
     shl edx,7                           ; x 128 threads
     mov rdi,[g_code_vram]
-    add rdi,KSLOT_GEMM_Q4_0_NT
+    add rdi,KSLOT_GEMM_Q4_0_NT2
     mov rsi,r11
     mov ecx,128
-    mov r8d,2560
+    mov r8d,5120
     KFD_ENQ_TAIL
 
 %ifdef PLASM_KMAJOR
@@ -4499,7 +4499,7 @@ _start:
     LOAD_K KSLOT_HC_PRE_MIX_G,     bk_hc_pre_mix_g
     LOAD_K KSLOT_HC_COMB_NORM_G,   bk_hc_comb_norm_g
 %ifdef PLASM_LAYER_MAJOR
-    LOAD_K KSLOT_GEMM_Q4_0_NT,     bk_gemm_q4_0_nt
+    LOAD_K KSLOT_GEMM_Q4_0_NT2,    bk_gemm_q4_0_nt
 %ifdef PLASM_GROUPED_MOE
     LOAD_K KSLOT_MOE_BIN_GRP,      bk_moe_bin
     LOAD_K KSLOT_MOE_GU_Q4K_GRP,   bk_moe_gu_q4k_grp

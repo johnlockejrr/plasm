@@ -478,3 +478,16 @@ workgroup = group*32 + wg) computes every group in one dispatch, reading the his
 QKVZ block, and only the last group stores one conv checkpoint (st_out[3] of its final target slot = the pass-end state).
 Intermediate checkpoints were never read in the layer-major prefill (same argument as 0091). Numerics unchanged.
 `SEG_GDN_B` now only runs the delta kernel per group when `GDN_NORM_DEFER` is set (prefill); decode keeps the full macro.
+
+## 0093 - dense Q4_0 GEMM: two token tiles per pass over the weights
+
+Skip-bench of the 0092 engine (985 tokens, 724 ms): dense GEMMs 176 ms, grouped MoE 195, GDN 77, FFN_A 61, attention 43,
+SEG_PRE 41, router 38, FFN_C tail 35.  `tools/gemm_bench.sh` on gfx1151 (N=256): full 0.618 ms, no-math 0.582, no-W-load 0.483,
+neither 0.153; the WMMA B conversion (`R35_WMMA_NOCONV`) is free (0.617).  So the kernel is bound by the weight-load path, not by
+VALU: with Q4_0's 18-byte block stride every W load instruction (u16 d / b64 qs per lane, 16 rows) touches 16 cache lines for
+8..16 useful bytes each, ~8 such instructions per K=128 step per wave, and each of the n_tiles token tiles re-issues them.
+`k_gemm_q4_0_nt` now processes two token tiles (2i, 2i+1) per pass over the weights: one set of W loads and one nibble unpack per
+block feed both tiles (LDS 2 x 2560 B, accumulators v8..15 and v88..95, tile-1 X prefetch v82..87 via v61/v62 = v6/v7 + tile stride).
+An odd last tile is computed twice and its second copy is not stored.  Same per-element arithmetic and accumulation order: the output
+is bit-identical.  The kernel outgrew its 4 KiB code slot on gfx1151 (4116 B) and moved to an 8 KiB slot (`KSLOT_GEMM_Q4_0_NT2`);
+the dispatch asks for 5120 B of LDS (`test_gemm.asm` too).

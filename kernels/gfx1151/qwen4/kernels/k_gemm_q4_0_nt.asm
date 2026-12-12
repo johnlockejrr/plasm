@@ -24,7 +24,12 @@
 ;   Token t of the whole batch sits at base + (t >> 2) * gstride + (t & 3) * stride, so activations
 ;   kept as consecutive 4-token groups (the B=4 engine layout) can be fed without copying.
 ;
-; Launch: block_x = 128 (4 Wave32s = 64 output rows / WG), grid_x = (M / 64) * S * 128, lds_bytes = 2560
+; Launch: block_x = 128 (4 Wave32s = 64 output rows / WG), grid_x = (M / 64) * S * 128, lds_bytes = 5120
+;
+; Two 16-token tiles per pass over the weights (0093): the loop body handles tiles (2i, 2i+1) with the same W registers -
+; each Q4_0 block is fetched and nibble-unpacked once for both tiles (the weight loads were the bound: 18-byte block stride
+; => every load instruction touches 16 cache lines for 8..16 useful bytes each).  An odd last tile is computed twice and its
+; second copy is not stored.  Per-element arithmetic and accumulation order are unchanged: bit-identical output.
 ; ============================================================================
 bits 64
 %define R35_WMMA 1
@@ -59,36 +64,37 @@ bits 64
 %endmacro
 
 ; ----------------------------------------------------------------------------
-; One Q4_0 x Q8_1 block (32 elements, 16 rows x 16 tokens) via 2x WMMA:
+; One Q4_0 x Q8_1 block (32 elements, 16 rows x 16 tokens) via 2x WMMA, for TWO token tiles sharing the unpacked weights:
 ;   %1 = kb (0..3)
 ;   %2 = v_dw (u16 fp16 scale VGPR, 20..23)
 ;   %3 = v_qs (base of 2 VGPRs holding 8B qs, 24/26/28/30)
-;   %4 = loadcnt threshold before unpacking this block (6, 4, 2, 0)
+; Tile 0: LDS at +0, accumulators v8..15; tile 1: LDS at +2560, accumulators v88..95.
 ; ----------------------------------------------------------------------------
-%macro WMMA_Q4_STEP 4
-    ; Load A_lo (elems 0..15) and A_hi (elems 16..31) from LDS while W lands
-    R35_DS_LOAD_A       0, 2, ((%1) * 256)
-    R35_DS_LOAD_A       1, 2, (1024 + (%1) * 256)
+%macro Q4_A_LOADS 2                         ; kb, lds_off
+    R35_DS_LOAD_A       0, 2, ((%1) * 256 + (%2))
+    R35_DS_LOAD_A       1, 2, (1024 + (%1) * 256 + (%2))
+%endmacro
 
-    ; (W was copied to v20..31 at the top of the iteration; the next iteration's loads are in flight: no loadcnt wait)
-
+%macro Q4_UNPACK 2                          ; v_dw, v_qs
     ; Unpack W nibbles -> B_lo (v[44:45]) & B_hi (v[46:47]) + cvt d_w -> fp32 (v52)
-    R4_V_AND_B32_E32     44, 26, (%3)
-    R4_V_AND_B32_E32     45, 26, ((%3) + 1)
-    R4_V_LSHRREV_B32_E32 46, R_IMM(4), (%3)
-    R4_V_LSHRREV_B32_E32 47, R_IMM(4), ((%3) + 1)
+    R4_V_AND_B32_E32     44, 26, (%2)
+    R4_V_AND_B32_E32     45, 26, ((%2) + 1)
+    R4_V_LSHRREV_B32_E32 46, R_IMM(4), (%2)
+    R4_V_LSHRREV_B32_E32 47, R_IMM(4), ((%2) + 1)
     R4_V_AND_B32_E32     46, 26, 46
     R4_V_AND_B32_E32     47, 26, 47
-    R4_V_CVT_F32_F16_E32 52, R_VSRC(%2)
+    R4_V_CVT_F32_F16_E32 52, R_VSRC(%1)
+%endmacro
 
+%macro Q4_TILE 3                            ; kb, first accumulator (8 VGPRs), lds_off (A loads already issued)
     R4_S_WAIT_DSCNT      0
 
     ; 2x K=16 WMMA -> v[32:39] = exact 32-elem int32 dot products for 16 rows x 16 tokens!
     ; Prefetch Pair 0 (v[48:51]) & Pair 1 (v[56:59]) during WMMAs!
     R35_WMMA_I8 32, 0, R_VSRC(44), R_IMM(0)
-    R4_DS_LOAD_B128      48, 3, ((%1) * 128 + 0)
+    R4_DS_LOAD_B128      48, 3, ((%1) * 128 + 0 + (%3))
     R35_WMMA_I8 32, 1, R_VSRC(46), R_VSRC(32)
-    R4_DS_LOAD_B128      56, 3, ((%1) * 128 + 16)
+    R4_DS_LOAD_B128      56, 3, ((%1) * 128 + 16 + (%3))
 
     ; Double-buffered (d_x, s_x) dequantize & accumulate (zero LDS stalls!):
     ; Pair 0: r = 0, 1 (wait for Pair 0 while Pair 1 stays in flight)
@@ -96,59 +102,69 @@ bits 64
     R4_V_CVT_F32_I32_E32 53, R_VSRC(32)
     R4_V_MUL_F32_E32     53, R_VSRC(48), 53
     R4_V_FMAC_F32_E32    53, 27, 49
-    R4_V_FMAC_F32_E32    8,  R_VSRC(52), 53
+    R4_V_FMAC_F32_E32    ((%2) + 0), R_VSRC(52), 53
 
     R4_V_CVT_F32_I32_E32 53, R_VSRC(33)
     R4_V_MUL_F32_E32     53, R_VSRC(50), 53
     R4_V_FMAC_F32_E32    53, 27, 51
-    R4_V_FMAC_F32_E32    9,  R_VSRC(52), 53
+    R4_V_FMAC_F32_E32    ((%2) + 1), R_VSRC(52), 53
 
     ; Issue Pair 2 into v[48:51], consume Pair 1 from v[56:59]
-    R4_DS_LOAD_B128      48, 3, ((%1) * 128 + 32)
+    R4_DS_LOAD_B128      48, 3, ((%1) * 128 + 32 + (%3))
     R4_S_WAIT_DSCNT      1
     R4_V_CVT_F32_I32_E32 53, R_VSRC(34)
     R4_V_MUL_F32_E32     53, R_VSRC(56), 53
     R4_V_FMAC_F32_E32    53, 27, 57
-    R4_V_FMAC_F32_E32    10, R_VSRC(52), 53
+    R4_V_FMAC_F32_E32    ((%2) + 2), R_VSRC(52), 53
 
     R4_V_CVT_F32_I32_E32 53, R_VSRC(35)
     R4_V_MUL_F32_E32     53, R_VSRC(58), 53
     R4_V_FMAC_F32_E32    53, 27, 59
-    R4_V_FMAC_F32_E32    11, R_VSRC(52), 53
+    R4_V_FMAC_F32_E32    ((%2) + 3), R_VSRC(52), 53
 
     ; Issue Pair 3 into v[56:59], consume Pair 2 from v[48:51]
-    R4_DS_LOAD_B128      56, 3, ((%1) * 128 + 48)
+    R4_DS_LOAD_B128      56, 3, ((%1) * 128 + 48 + (%3))
     R4_S_WAIT_DSCNT      1
     R4_V_CVT_F32_I32_E32 53, R_VSRC(36)
     R4_V_MUL_F32_E32     53, R_VSRC(48), 53
     R4_V_FMAC_F32_E32    53, 27, 49
-    R4_V_FMAC_F32_E32    12, R_VSRC(52), 53
+    R4_V_FMAC_F32_E32    ((%2) + 4), R_VSRC(52), 53
 
     R4_V_CVT_F32_I32_E32 53, R_VSRC(37)
     R4_V_MUL_F32_E32     53, R_VSRC(50), 53
     R4_V_FMAC_F32_E32    53, 27, 51
-    R4_V_FMAC_F32_E32    13, R_VSRC(52), 53
+    R4_V_FMAC_F32_E32    ((%2) + 5), R_VSRC(52), 53
 
     ; Consume Pair 3 from v[56:59]
     R4_S_WAIT_DSCNT      0
     R4_V_CVT_F32_I32_E32 53, R_VSRC(38)
     R4_V_MUL_F32_E32     53, R_VSRC(56), 53
     R4_V_FMAC_F32_E32    53, 27, 57
-    R4_V_FMAC_F32_E32    14, R_VSRC(52), 53
+    R4_V_FMAC_F32_E32    ((%2) + 6), R_VSRC(52), 53
 
     R4_V_CVT_F32_I32_E32 53, R_VSRC(39)
     R4_V_MUL_F32_E32     53, R_VSRC(58), 53
     R4_V_FMAC_F32_E32    53, 27, 59
-    R4_V_FMAC_F32_E32    15, R_VSRC(52), 53
+    R4_V_FMAC_F32_E32    ((%2) + 7), R_VSRC(52), 53
+%endmacro
+
+%macro WMMA_Q4_STEP 4                       ; kb, v_dw, v_qs, (unused)
+    Q4_A_LOADS           %1, 0
+    Q4_UNPACK            %2, %3             ; VALU work while tile 0's A fragments land
+    Q4_TILE              %1, 8, 0
+    Q4_A_LOADS           %1, 2560
+    Q4_TILE              %1, 88, 2560
 %endmacro
 
 ; Issue the global loads of one K=128 iteration into the prefetch registers, then advance both pointers:
-;   X: q_x -> v[64:67] (all waves), (d_x, s_x) -> v[68:69] (waves 0..1); W: d_w -> v70..73, qs -> v[74:81]
+;   X: q_x -> v[64:67] (all waves), (d_x, s_x) -> v[68:69] (waves 0..1), tile 1: v[82:85] / v[86:87]; W: d_w -> v70..73, qs -> v[74:81]
 %macro GEMM_ISSUE_LOADS 0
     R4_GLOBAL_LOAD_B128  64, 6, 8, 0
+    R4_GLOBAL_LOAD_B128  82, 61, 8, 0               ; tile 1 (v61 = v6 + tile stride, or v6 for an odd last tile)
     R4_S_CMP_LT_U32      14, R_IMM(2)
     R4_S_CBRANCH_SCC0    %%no_dxsx
     R4_GLOBAL_LOAD_B64   68, 7, 8, 0
+    R4_GLOBAL_LOAD_B64   86, 62, 8, 0
 %%no_dxsx:
 %ifndef GEMM_NO_WLOAD                           ; timing experiments only (-DGEMM_NO_WLOAD / -DGEMM_NO_MATH): wrong results
     R4_GLOBAL_LOAD_U16   70, 4, 6, 0
@@ -167,7 +183,7 @@ bits 64
 %endmacro
 
 ; 64-byte HSA Kernel Descriptor: entry=256, kernarg=48, lds=2560, vgprs=64, rsrc2=0x80
-RDNA4_KERNEL_DESC 256, 56, 2560, 96, 0, 0x80
+RDNA4_KERNEL_DESC 256, 56, 5120, 96, 0, 0x80
 times (256 - 64) db 0
 
     ; --- Load kernargs ---
@@ -329,6 +345,15 @@ times (256 - 64) db 0
     ; Token-tile loop: 16 tokens per iteration
     ; =========================================================================
 .tile_loop:
+    ; tile 1 of the pair exists iff tile_idx + 1 < tiles; otherwise it re-reads tile 0 (its stores are skipped)
+    R4_S_MOV_B32         56, R_IMM(0)
+    R4_S_ADD_CO_U32      55, 24, R_IMM(1)
+    R4_S_CMP_LT_U32      55, 22
+    R4_S_CBRANCH_SCC0    .t1_invalid
+    R4_S_LSHL_B32        56, 23, R_IMM(2)           ; tile stride = 4 groups * x_gstride
+.t1_invalid:
+    R4_V_ADD_NC_U32_E32  61, 56, 6
+    R4_V_ADD_NC_U32_E32  62, 56, 7
     R4_S_MOV_B32         18, R_IMM(0)               ; k_idx = 0
     R4_S_MOV_B32         6, 29                      ; W_ptr back to this WG's first row block
     R4_S_MOV_B32         7, 30
@@ -344,6 +369,11 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32     13, R_IMM(0)
     R4_V_MOV_B32_E32     14, R_IMM(0)
     R4_V_MOV_B32_E32     15, R_IMM(0)
+%assign _i 88
+%rep 8
+    R4_V_MOV_B32_E32     _i, R_IMM(0)
+%assign _i _i + 1
+%endrep
 
     ; =========================================================================
     ; Main K-loop: 128 elements (4 Q4_0 blocks) per iteration, software-pipelined:
@@ -355,9 +385,11 @@ times (256 - 64) db 0
     R4_S_WAIT_LOADCNT    0                          ; this iteration's X and W have landed
 
     R4_DS_STORE_B128     1, 64, 0
+    R4_DS_STORE_B128     1, 82, 2560
     R4_S_CMP_LT_U32      14, R_IMM(2)
     R4_S_CBRANCH_SCC0    .no_dxsx_st
     R4_DS_STORE_B64      16, 68, 0
+    R4_DS_STORE_B64      16, 86, 2560
 .no_dxsx_st:
 %assign _i 0
 %rep 12
@@ -404,14 +436,32 @@ times (256 - 64) db 0
 %assign _r _r + 1
 %endrep
 
-    ; Next tile: Y += 16 * y_stride, X += 16 * x_stride
-    R4_S_LSHL_B32        28, 36, R_IMM(2)           ; 4 groups = 16 tokens
+    ; Tile 1 of the pair (skipped when it was only a copy of tile 0)
+    R4_S_ADD_CO_U32      55, 24, R_IMM(1)
+    R4_S_CMP_LT_U32      55, 22
+    R4_S_CBRANCH_SCC0    .skip_t1_store
+    R4_S_LSHL_B32        57, 36, R_IMM(2)           ; 4 groups = 16 tokens of Y
+    R4_V_ADD_NC_U32_E32  60, 57, 19
+%assign _r 0
+%rep 8
+    R4_GLOBAL_STORE_B32  60, (88 + _r), 4, 0
+%if _r == 3
+    R4_V_ADD_NC_U32_E32  60, 35, 60
+%elif _r < 7
+    R4_V_ADD_NC_U32_E32  60, 12, 60
+%endif
+%assign _r _r + 1
+%endrep
+.skip_t1_store:
+
+    ; Next tile pair: Y += 32 * y_stride, X += 32 * x_stride
+    R4_S_LSHL_B32        28, 36, R_IMM(3)           ; 8 groups = 32 tokens
     R4_S_ADD_CO_U32      4, 4, 28
     R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
-    R4_S_LSHL_B32        28, 23, R_IMM(2)
+    R4_S_LSHL_B32        28, 23, R_IMM(3)
     R4_S_ADD_CO_U32      31, 31, 28
     R4_S_ADD_CO_CI_U32   32, 32, R_IMM(0)
-    R4_S_ADD_CO_U32      24, 24, R_IMM(1)
+    R4_S_ADD_CO_U32      24, 24, R_IMM(2)
     R4_S_CMP_LT_U32      24, 22
     R4_S_CBRANCH_SCC1    .tile_loop
 

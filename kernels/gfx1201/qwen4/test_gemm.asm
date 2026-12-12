@@ -92,7 +92,7 @@ run_gemm:
     lea rdi,[rbx+0x0000]
     lea rsi,[rbx+0x8000]
     mov ecx,128
-    mov r8d,2560
+    mov r8d,5120
     jmp kfd_dispatch
 
 _start:
