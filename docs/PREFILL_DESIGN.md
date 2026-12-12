@@ -310,3 +310,10 @@ in registers, loads each K/V row once and prefetches row t+1 while row t is comp
 (head j of the wave is partial `b + (j << log2_nch)`), so `k_gqa_combine` is unchanged.  Used only while the layer-major
 prefill runs its attention stage (`g_attn8`); decode / MTP / single-token paths keep `k_gqa_split`.
 Test: `make clean && make KV_TYPE=f16 test-gqa8` (same float64 oracle and cases as `test-gqa`).
+
+### 0073 result and 0074 (attention partial cap)
+Hardware: 0073 gave 789 / 768 / 676 / 599 tok/s at 985 / 1935 / 3835 / 7635 tokens (was 753 / 748 / 688 / 552).  Skipping attention
+at 7635 tokens gives ttft 8948 ms vs 12755 ms, i.e. attention still costs ~3.8 s.  With G=128 groups a pass needs
+`G * 64 ids * nch * 1032 B` of partials; at nch=64 (context > ~4K) that is 528 MiB, just over the old 512 MiB cap, so every such pass
+fell back to the group-major serial attention path (128 small dispatches + syncs).  0074 raises ATTN_KM_CAP to 1.5 GiB
+(kernel-major up to nch=128, ~16K context).

@@ -235,7 +235,7 @@ g_pf_state:     resq 1          ; g_state at chunk start (group 0 activation blo
 g_pf_pos:       resd 1          ; position of the chunk's first token
 g_pf_cur0:      resd 1          ; g_cur_slot at chunk start
 g_pf_groups:    resd 1          ; 4-token groups of the pass being run (runtime, <= PF_GROUPS)
-%define ATTN_KM_CAP 0x20000000    ; split-KV partials with one region per group (kernel-major attention)
+%define ATTN_KM_CAP 0x60000000    ; split-KV partials with one region per group (kernel-major attention); 1.5 GiB keeps G=128 passes kernel-major up to ~16K context
 %define REC_MAX 8192            ; recorded dispatches per replayed stage (groups x dispatches per group)
 %ifdef PLASM_KMAJOR
 g_rec_on:       resd 1          ; 1 = rec_enqueue records dispatches instead of issuing them
