@@ -214,3 +214,14 @@ Measured at PF_GROUPS=4 (profile of a 155-token prompt): grouped MoE 29% of wall
 Note (0061): the pass size is a runtime value (`g_pf_groups`).  The prompt loop tries PF_GROUPS groups first, then /4 down to 4 groups (16 tokens), then the old 4-token path,
 so a build with a large PF_GROUPS no longer drops short prompts and tails onto the slow path.  PF_GROUPS must be a power of two >= 4.
 Measured before this (0060, fallback straight to the 4-token path): 64 tokens/pass 344-403 tok/s; 256 tokens/pass only 190 (prompts < 256 tokens) / 303 (435 tokens).
+
+## P5 (0062): kernel-major replay of the group-independent stages (`-DPLASM_KMAJOR`)
+
+Profile of the 256-token build (435-token prompt, ~94k dispatches, ~10 us each in a normal run): the per-group
+4-token kernels (router/shared-gate GEMVs 20 %, HC mix 20 %, quantise/SwiGLU/combine) now dominate; they are launch-
+and barrier-bound, not bandwidth-bound.  Stages that are independent across the groups of a pass (SEG_PRE, SEG_FFN_A,
+SEG_FFN_B_CORE, SEG_FFN_C_TAIL) are therefore run with `g_rec_on = 1`: `rec_enqueue` only records
+{desc, kernarg, grid, block, lds, barrier}; `pf_km_replay` then issues dispatch 0 of every group, dispatch 1 of every
+group, ...  The first group's dispatch keeps its recorded barrier, the rest use barrier 0, so the small kernels overlap.
+Not converted: SEG_GDN_B (conv/delta state is sequential across groups) and SEG_ATTN_B (GQA split partials live in one
+shared `g_attn_part` buffer).  No kernel changed, so numerics must be bit-identical to the group-major build.

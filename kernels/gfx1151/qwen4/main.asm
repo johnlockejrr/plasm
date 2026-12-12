@@ -230,6 +230,13 @@ g_pf_state:     resq 1          ; g_state at chunk start (group 0 activation blo
 g_pf_pos:       resd 1          ; position of the chunk's first token
 g_pf_cur0:      resd 1          ; g_cur_slot at chunk start
 g_pf_groups:    resd 1          ; 4-token groups of the pass being run (runtime, <= PF_GROUPS)
+%define REC_MAX 8192            ; recorded dispatches per replayed stage (groups x dispatches per group)
+%ifdef PLASM_KMAJOR
+g_rec_on:       resd 1          ; 1 = rec_enqueue records dispatches instead of issuing them
+g_rec_n:        resd 1          ; records so far
+alignb 16
+g_rec_buf:      resb (REC_MAX*32)   ; {u64 desc, u64 kernarg, u32 grid, u32 block, u32 lds, u32 barrier}
+%endif
 %endif
 g_skip_head:    resb 1          ; 1 = forward_token skips output HC mix + LM head + argmax (prompt tokens whose logits nobody reads)
 g_cand_now:     resb 1          ; 1 = forward_token must also produce top-K candidates
@@ -293,11 +300,16 @@ print_u64:
 ; Helper: enqueue kernel at KSLOT_%1 with kernarg in r9
 ; Preserves rbx, r12..r15
 %ifdef PLASM_PROFILE
-%define KFD_ENQ call prof_enqueue
-%define KFD_ENQ_TAIL jmp prof_enqueue
+%define REAL_ENQ prof_enqueue
 %else
-%define KFD_ENQ call kfd_enqueue
-%define KFD_ENQ_TAIL jmp kfd_enqueue
+%define REAL_ENQ kfd_enqueue
+%endif
+%ifdef PLASM_KMAJOR
+%define KFD_ENQ call rec_enqueue          ; PLASM_KMAJOR: dispatches can be recorded (g_rec_on) and replayed kernel-major
+%define KFD_ENQ_TAIL jmp rec_enqueue
+%else
+%define KFD_ENQ call REAL_ENQ
+%define KFD_ENQ_TAIL jmp REAL_ENQ
 %endif
 %macro ENQ 5                    ; kslot, grid_x, block_x, lds_bytes, barrier
     mov rdi,[g_code_vram]
@@ -2914,6 +2926,105 @@ run_gemm_q4_0_nt:
     mov r8d,2560
     KFD_ENQ_TAIL
 
+%ifdef PLASM_KMAJOR
+%ifndef PLASM_GROUPED_MOE
+%error "PLASM_KMAJOR needs PLASM_GROUPED_MOE"
+%endif
+
+; ----------------------------------------------------------------------------
+; Kernel-major replay (PLASM_KMAJOR).  A stage that is independent across the groups of a pass (HC mix, FFN norm,
+; router, post-FFN combine) is run group by group with g_rec_on = 1, which only RECORDS the dispatches (the kernarg
+; slots are already written, one per group and dispatch).  pf_km_replay then issues them kernel-major: dispatch 0 of
+; every group, then dispatch 1 of every group, ...  Only the first group's dispatch of each kernel keeps its recorded
+; barrier flag; the others follow it with no barrier, so the small per-group kernels overlap on the GPU instead of
+; running one after another with a flush between each.
+; ----------------------------------------------------------------------------
+rec_enqueue:                    ; same arguments and register contract as kfd_enqueue
+    cmp dword [g_rec_on],0
+    je REAL_ENQ
+    mov eax,[g_rec_n]
+    cmp eax,REC_MAX
+    jae .ovf
+    shl rax,5
+    lea r10,[g_rec_buf]
+    add r10,rax
+    mov [r10+0],rdi
+    mov [r10+8],rsi
+    mov [r10+16],edx
+    mov [r10+20],ecx
+    mov [r10+24],r8d
+    mov [r10+28],r9d
+    inc dword [g_rec_n]
+    ret
+.ovf:
+    mov rdi,0xE0A0
+    jmp fatal
+
+pf_km_replay:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    mov dword [g_rec_on],0
+    mov eax,[g_rec_n]
+    xor edx,edx
+    mov ecx,[g_pf_groups]
+    div ecx
+    test edx,edx
+    jz .even
+    mov rdi,0xE0A1              ; the groups did not record the same number of dispatches
+    jmp fatal
+.even:
+    mov r13d,eax                ; dispatches per group
+    xor ebp,ebp                 ; i
+    test r13d,r13d
+    jz .done
+.i_lp:
+    xor r12d,r12d               ; g
+.g_lp:
+    mov eax,r12d
+    imul eax,r13d
+    add eax,ebp
+    shl rax,5
+    lea r10,[g_rec_buf]
+    add r10,rax
+    mov rdi,[r10+0]
+    mov rsi,[r10+8]
+    mov edx,[r10+16]
+    mov ecx,[r10+20]
+    mov r8d,[r10+24]
+    mov r9d,[r10+28]
+    test r12d,r12d
+    jz .go
+    xor r9d,r9d
+.go:
+    call REAL_ENQ
+    inc r12d
+    cmp r12d,[g_pf_groups]
+    jb .g_lp
+    inc ebp
+    cmp ebp,r13d
+    jb .i_lp
+.done:
+    mov dword [g_rec_n],0
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+
+%macro PF_FOR_GROUPS_KM 1               ; PF_FOR_GROUPS, issued kernel-major
+    mov dword [g_rec_n],0
+    mov dword [g_rec_on],1
+    PF_FOR_GROUPS %1
+    call pf_km_replay
+%endmacro
+%else
+%macro PF_FOR_GROUPS_KM 1
+    PF_FOR_GROUPS %1
+%endmacro
+%endif
+
 %macro PF_FOR_GROUPS 1                  ; run the stage macro %1 for groups 0..3 in order
     xor r12d,r12d
 %%g:
@@ -3190,7 +3301,7 @@ qwen4_forward_prefill16:
     jb .pf_ple_g
 .pf_ple_done:
 
-    PF_FOR_GROUPS SEG_PRE
+    PF_FOR_GROUPS_KM SEG_PRE
 
     mov rbx,[g_pf_state]
     cmp dword [r15+Q4Layer.is_full_attn],0
@@ -3266,7 +3377,7 @@ qwen4_forward_prefill16:
     call run_gemm_q4_0_nt
 
 .pf_after_mixer:
-    PF_FOR_GROUPS SEG_FFN_A
+    PF_FOR_GROUPS_KM SEG_FFN_A
 
     mov rbx,[g_pf_state]
     lea rdi,[rbx+ACT_SHEXP_G]
@@ -3292,7 +3403,7 @@ qwen4_forward_prefill16:
 %ifdef PLASM_GMOE_MASK
     PF_FOR_GROUPS SEG_FFN_B             ; debug: the old path needs the dedup too
 %elifdef PLASM_GROUPED_MOE
-    PF_FOR_GROUPS SEG_FFN_B_CORE
+    PF_FOR_GROUPS_KM SEG_FFN_B_CORE
 %else
     PF_FOR_GROUPS SEG_FFN_B
 %endif
@@ -3323,7 +3434,7 @@ qwen4_forward_prefill16:
 %elifdef PLASM_GROUPED_MOE
     mov rbx,[g_pf_state]
     call pf_moe_grouped
-    PF_FOR_GROUPS SEG_FFN_C_TAIL
+    PF_FOR_GROUPS_KM SEG_FFN_C_TAIL
 %else
     PF_FOR_GROUPS SEG_FFN_C
 %endif
