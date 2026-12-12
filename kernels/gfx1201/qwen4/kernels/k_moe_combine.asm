@@ -10,7 +10,7 @@
 ; Kernarg (40 B): { u64 out (f32 [tok][2048]), u64 O, u64 rowmap, u64 w, u32 wextra, u32 oextra }
 ;   Token t reads its 8 weights at w + ((t>>2) << (7+wextra)) + (t&3)*32 and writes out + ((t>>2) << (15+oextra))
 ;   + (t&3)*8192 (4-token groups).  wextra = oextra = 0 is the dense layout; the layer-major prefill driver passes
-;   15 for both (group arenas PF_GRP_SPAN = 2^22 apart).  rowmap is always dense, indexed by t*8+slot.
+;   wextra = 15 and oextra = 7 (group arenas PF_GRP_SPAN = 2^22 apart).  rowmap is always dense, indexed by t*8+slot.
 ; Launch: block_x = 256, grid_x = n_tok * 256, lds = 0.
 ; ============================================================================
 bits 64

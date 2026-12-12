@@ -3052,8 +3052,8 @@ pf_moe_grouped:
     mov [r9+0x10],rdx
     lea rdx,[rbx+ACT_TOPK_W]
     mov [r9+0x18],rdx
-    mov dword [r9+0x20],15                  ; wextra
-    mov dword [r9+0x24],15                  ; oextra
+    mov dword [r9+0x20],15                  ; wextra: dense group stride 2^7 -> PF_GRP_SPAN 2^22
+    mov dword [r9+0x24],7                   ; oextra: dense group stride 2^15 -> PF_GRP_SPAN 2^22
     ENQ KSLOT_MOE_COMBINE_GRP, (PF_N*256), 256, 0, 1
     ret
 %endif
