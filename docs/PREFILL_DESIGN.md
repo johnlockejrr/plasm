@@ -114,3 +114,21 @@ The prompt loop tries a 16-token pass first (needs > 16 tokens left and no snaps
 4-token pass, then single tokens. Differences from `forward_batch4`: embeddings and the layer-1 PLE staging are done per group
 (the host staging buffers hold 4 tokens, with a SYS-acquire no-op dispatch after the CPU writes), the kernarg ring is
 restarted after a `kfd_sync` at every layer, the HC-mix helpers keep the caller's rbx instead of reloading g_state.
+
+## Expert-grouped MoE (P4a / P4b)
+
+Expert quantisation of the target model (`python3 -m plasm_serve.experttypes`): gate/up Q4_K in layers 8-31,
+IQ4_XS in layers 0-7, Q5_K in 32-40; down Q5_K in 0-31 and 40, Q6_K in 32-39 (layer 40 = MTP layer).
+
+* **P4a `k_moe_bin`** (patch 0045, hardware PASS): one workgroup, thread e owns expert e and scans the pair ids in
+  LDS in order -> stable, deterministic lists, no atomics.  Output: counts, 16-padded offsets, tile->expert table,
+  padded pair-index lists (`0xFFFFFFFF` = padding).  Layout is documented in the kernel header.
+* **P4b `k_moe_gu_q4k_grp`**: one workgroup = (16-token tile, 64 intermediate rows); gate and up of the same rows
+  share the X tile, the result is `H[row][i] = silu(gate) * up` (f32, padded-row order) so the down kernel can read
+  contiguous 16-row tiles.  Q4_K sub-blocks (32 elements) line up with Q8_1 blocks:
+  `y += d*sc*dx*dot - dmin*m*sx`, dot = exact int32 from two `v_wmma_i32_16x16x16_iu8` (A = tokens from LDS,
+  B = this lane's 16 contiguous qs bytes; the k order inside a slab is permuted identically on both operands, and
+  the permutation is applied while storing X into LDS).  First version: all loads of a super-block are issued, then
+  waited for; double-buffering the weight stream is a tuning step once correctness is proven.
+* Next: quantise H to Q8_1 (N-parametric), grouped down kernels (Q5_K first, then Q6_K) with weighted scatter-add,
+  then Q5_K and IQ4_XS gate/up variants.

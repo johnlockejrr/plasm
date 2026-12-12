@@ -28,10 +28,10 @@ KERNELS := k_gemv_q8 k_gemv_f32 k_gemv_bf16 k_gemv_q5k k_moe_q4k k_moe_q5k k_moe
            k_delta128_b4_fast k_gdn_norm_gate_q8 \
            k_lmhead_q4_0_b4_r128 k_lmhead_q4_0_b1_r128 k_argmax_partials \
            k_gqa_gate_fast k_gemv_q8_b4_k256 k_gemv_q8_b4_k8192 \
-           k_topk_s1 k_topk_s2 k_gqa_split k_gqa_combine k_gemm_q4_0_nt k_moe_bin
+           k_topk_s1 k_topk_s2 k_gqa_split k_gqa_combine k_gemm_q4_0_nt k_moe_bin k_moe_gu_q4k_grp
 KERNEL_BINS := $(patsubst %,$(BUILD)/%.bin,$(KERNELS))
 
-.PHONY: all verify run clean test-topk test-gqa test-gemm test-bin
+.PHONY: all verify run clean test-topk test-gqa test-gemm test-bin test-gu
 
 all: $(BUILD)/qwen4_kfd
 
@@ -123,3 +123,16 @@ test-bin: $(BUILD)/test_bin
 	python3 verify_bin.py --gen
 	./$(BUILD)/test_bin
 	python3 verify_bin.py --check
+
+$(BUILD)/test_gu.o: test_gu.asm ../kfd_consts.inc $(BUILD)/k_moe_bin.bin $(BUILD)/k_moe_gu_q4k_grp.bin | $(BUILD)
+	nasm $(NASMDEFS) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I.. -I. -f elf64 $< -o $@
+
+$(BUILD)/test_gu: $(BUILD)/test_gu.o $(BUILD)/kfd.o
+	ld -static -nostdlib -z noexecstack -o $@ $^
+
+# Standalone hardware test + bandwidth benchmark of k_moe_bin -> k_moe_gu_q4k_grp (needs /dev/kfd)
+test-gu: $(BUILD)/test_gu
+	python3 verify_gu.py --selftest
+	python3 verify_gu.py --gen
+	./$(BUILD)/test_gu
+	python3 verify_gu.py --check
