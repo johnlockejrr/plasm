@@ -21,6 +21,7 @@ def main(argv=None):
     ap.add_argument("--repeats", default="0,1,2,3,5,8,12,18,25,40,60,100",
                     help="comma list of prompt sizes (sentences of filler); 0 = just the question")
     ap.add_argument("--extra", default="0,1,2,3", help="extra filler words appended (shifts length mod 4)")
+    ap.add_argument("--decode", type=int, default=0, help="after the sweep, generate this many tokens from the longest prompt and report decode tok/s and tokens per step")
     ap.add_argument("--save")
     ap.add_argument("--ref")
     ap.add_argument("--engine-log", default="/tmp/engine.log")
@@ -86,6 +87,20 @@ def main(argv=None):
                 print("  %8.0f  %8.0f" % (ttft[0] * 1000, len(ids) / ttft[0]))
             else:
                 print("%6d %6d | recorded   ttft %.0f ms  (%.0f tok/s)" % (len(ids), len(ids) % 4, ttft[0] * 1000, len(ids) / ttft[0]))
+    if a.decode:
+        st = {}
+        t_first = [None]
+        n = 0
+        t0 = time.time()
+        for _ in eng.generate(ids, SamplingParams(temperature=0.0, repetition_penalty=1.0001), a.decode, stats=st):
+            n += 1
+            if t_first[0] is None:
+                t_first[0] = time.time()
+        t1 = time.time()
+        steps_n = st.get("mtp_steps") or 0
+        print("decode: %d tokens, ttft %.0f ms, %.1f tok/s, %.3f tokens/step (prompt %d tokens)" % (
+            n, (t_first[0] - t0) * 1000, (n - 1) / (t1 - t_first[0]) if n > 1 else 0,
+            st.get("n_decoded", n) / steps_n if steps_n else 0, len(ids)))
     eng.close()
     if a.save:
         json.dump(res, open(a.save, "w"))
