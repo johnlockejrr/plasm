@@ -2891,6 +2891,9 @@ qwen4_forward_batch4:
 %endif
 %endif
 %define PF_GRP_SPAN 0x400000
+%ifndef PLASM_PF_SKIP
+%define PLASM_PF_SKIP 0         ; timing experiments only (outputs are garbage): bit0 dense GEMMs, 1 SEG_PRE, 2 GDN_B, 3 attention, 4 FFN_A, 5 FFN_B, 6 grouped MoE, 7 FFN_C_TAIL
+%endif
 
 ; pf_group_setup: r12d = group g -> rbx = group block base, r13d = position of the group's first token,
 ; g_b4_slots / g_b4_bases = the group's 4 target checkpoint slots, g_gdn/conv/ple_cur = the slot it reads.
@@ -2937,6 +2940,9 @@ pf_group_setup:
 ; Same register contract as run_gemv_q4_0_b4: rdi=y (group 0), rsi=W_q4_0, rdx=x_q8 (group 0), ecx=M, r8d=K,
 ; r9d=barrier, eax=y_stride, r10d=x_stride.
 run_gemm_q4_0_nt:
+%if (PLASM_PF_SKIP & 1) != 0
+    ret
+%endif
     ALLOC_KA r11
     mov [r11+0x00],rdi
     mov [r11+0x08],rsi
@@ -3374,7 +3380,9 @@ qwen4_forward_prefill16:
     jb .pf_ple_g
 .pf_ple_done:
 
+%if (PLASM_PF_SKIP & 2) == 0
     PF_FOR_GROUPS_KM SEG_PRE
+%endif
 
     mov rbx,[g_pf_state]
     cmp dword [r15+Q4Layer.is_full_attn],0
@@ -3391,7 +3399,9 @@ qwen4_forward_prefill16:
     mov r10d,2560
     call run_gemm_q4_0_nt
 
+%if (PLASM_PF_SKIP & 4) == 0
     PF_FOR_GROUPS SEG_GDN_B
+%endif
 
     mov rbx,[g_pf_state]
     lea rdi,[rbx+ACT_BLOCK_OUT]
@@ -3466,11 +3476,15 @@ qwen4_forward_prefill16:
     mov [g_attn_gs_o],rdx
     mov [g_attn_gs_ml],rax
     mov [g_attn_ml_off],r8
+%if (PLASM_PF_SKIP & 8) == 0
     PF_FOR_GROUPS_KM SEG_ATTN_B
+%endif
     mov qword [g_attn_gs_o],0
     jmp .pf_attn_done
 .pf_attn_serial:
+%if (PLASM_PF_SKIP & 8) == 0
     PF_FOR_GROUPS SEG_ATTN_B
+%endif
 .pf_attn_done:
 %else
     PF_FOR_GROUPS SEG_ATTN_B
@@ -3488,7 +3502,9 @@ qwen4_forward_prefill16:
     call run_gemm_q4_0_nt
 
 .pf_after_mixer:
+%if (PLASM_PF_SKIP & 16) == 0
     PF_FOR_GROUPS_KM SEG_FFN_A
+%endif
 
     mov rbx,[g_pf_state]
     lea rdi,[rbx+ACT_SHEXP_G]
@@ -3524,7 +3540,9 @@ qwen4_forward_prefill16:
     xor r9d,r9d
     mov eax,1024
     mov r10d,8192
+%if (PLASM_PF_SKIP & 32) == 0
     call pf_gemv_bf16_grp
+%endif
     lea rdi,[rbx+ACT_SHEXP_GATE]
     mov rsi,[r15+Q4Layer.ffn_gate_inp_shexp]
     lea rdx,[rbx+ACT_CUR]
@@ -3533,8 +3551,12 @@ qwen4_forward_prefill16:
     xor r9d,r9d
     mov eax,16
     mov r10d,8192
+%if (PLASM_PF_SKIP & 32) == 0
     call pf_gemv_f32_grp
+%endif
+%if (PLASM_PF_SKIP & 32) == 0
     PF_FOR_GROUPS_KM SEG_FFN_B_REST
+%endif
 %elifdef PLASM_GROUPED_MOE
     PF_FOR_GROUPS_KM SEG_FFN_B_CORE
 %else
@@ -3566,8 +3588,12 @@ qwen4_forward_prefill16:
     PF_FOR_GROUPS SEG_FFN_C_TAIL
 %elifdef PLASM_GROUPED_MOE
     mov rbx,[g_pf_state]
+%if (PLASM_PF_SKIP & 64) == 0
     call pf_moe_grouped
+%endif
+%if (PLASM_PF_SKIP & 128) == 0
     PF_FOR_GROUPS_KM SEG_FFN_C_TAIL
+%endif
 %else
     PF_FOR_GROUPS SEG_FFN_C
 %endif

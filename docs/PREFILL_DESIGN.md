@@ -266,3 +266,10 @@ about G x 45-50 slots between syncs (every group of every segment keeps its kern
 G = 108 (432 tokens) just fitted and G = 128 (512 tokens) ran past the end of the arena: SIGBUS on the host write, or a
 GPU wave fault (`sq_intr`, rc=-7) once the stale slots were read. Builds with `PF_GROUPS > 64` now use a 2 MiB arena,
 and `rec_enqueue` fails cleanly with fatal 0xE0A2 if a kernarg pointer reaches the last 64 KiB of the arena.
+
+### Stage-skip timing experiment (0069)
+
+`-DPLASM_PF_SKIP=<mask>` leaves prefill stages out of the layer-major pass (bit0 dense GEMMs, 1 SEG_PRE, 2 GDN recurrence,
+3 attention, 4 FFN_A, 5 router/top-k, 6 grouped MoE, 7 FFN_C tail). Outputs are garbage; the wall-time difference to the
+unskipped build is each stage's real cost under kernel-major overlap, which the per-dispatch-sync profile cannot show.
+`tools/pf_skip_bench.sh` builds and times all of them.
