@@ -27,3 +27,14 @@ def test_profreport_parse_and_names():
 if __name__ == "__main__":
     test_profreport_parse_and_names()
     print("profreport OK")
+
+
+def test_profreport_decode_block():
+    log = ("PROFBEGIN prefill\nPROFWALL ns=0000000000000001 tokens=0000000000000001 steps=0000000000000000\nPROFEND\n"
+           "PROFBEGIN decode\nPROF slot=000000000001c000 n=0000000000000064 ns=000000000b2d05e0\n"
+           "PROFWALL ns=0000000200000000 tokens=00000000000000c8 steps=0000000000000050\nPROFEND\n")
+    blocks = profreport.parse(log)
+    assert [b["kind"] for b in blocks] == ["prefill", "decode"] and blocks[1]["steps"] == 0x50
+    out = io.StringIO()
+    profreport.report(blocks[1], {0x1C000: "GEMV_Q8_B4"}, out)
+    assert "tokens/step" in out.getvalue() and "dispatches/step" in out.getvalue()

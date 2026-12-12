@@ -72,13 +72,15 @@ m_snap_ok:      db 'SNAPCOPY OK',10,0
 m_snap_bad:     db 'SNAPCOPY MISMATCH',10,0
 %endif
 %ifdef PLASM_PROFILE
-m_prof_b:       db 'PROFBEGIN',10,0
+m_prof_b:       db 'PROFBEGIN prefill',10,0
+m_prof_bd:      db 'PROFBEGIN decode',10,0
 m_prof_s:       db 'PROF slot=',0
 m_prof_n:       db ' n=',0
 m_prof_t:       db ' ns=',0
 m_prof_w:       db 'PROFWALL ns=',0
 m_prof_k:       db ' tokens=',0
 m_prof_e:       db 'PROFEND',10,0
+m_prof_st:      db ' steps=',0
 %endif
 s_opt_serve:    db '--serve',0
 
@@ -167,6 +169,8 @@ g_prof_idx:     resq 1
 g_prof_t0:      resq 2
 g_prof_t1:      resq 2
 g_prof_w0:      resq 2
+g_prof_tok:     resq 1
+g_prof_hdr:     resq 1
 g_prof_ns:      resq 384        ; per kernel slot (code offset >> 10): total ns, wall clock of enqueue + sync
 g_prof_cnt:     resq 384
 %endif
@@ -3061,6 +3065,9 @@ _start:
 %endif
 
 %ifdef PLASM_PROFILE
+    mov edi,r13d
+    sub edi,[g_cached]
+    lea rsi,[m_prof_b]
     call prof_dump
 %endif
     mov byte [g_skip_head],0
@@ -3069,6 +3076,9 @@ _start:
     add rax,ACT_H_MTP
     mov [g_h_mtp_ptr],rax
 
+%ifdef PLASM_PROFILE
+    call prof_begin
+%endif
     ; Start decode timer
     lea rdi,[m_gen_hdr]
     call kfd_print_str
@@ -3218,6 +3228,11 @@ _start:
     jmp .dec_lp
 
 .dec_done:
+%ifdef PLASM_PROFILE
+    mov edi,r12d
+    lea rsi,[m_prof_bd]
+    call prof_dump
+%endif
     mov edi,CLOCK_MONOTONIC
     lea rsi,[ts_end]
     mov eax,SYS_clock_gettime
@@ -3770,8 +3785,10 @@ prof_enqueue:                   ; drop-in for kfd_enqueue (same arguments and re
     PROF_LOAD
     ret
 
-prof_dump:                      ; end of the prefill window: print the table
+prof_dump:                      ; end of a profiled window: edi = token count, rsi = header line; print the table
     PROF_SAVE
+    mov [g_prof_tok],rdi
+    mov [g_prof_hdr],rsi
     push rbx
     push r12
     mov qword [g_prof_on],0
@@ -3783,7 +3800,7 @@ prof_dump:                      ; end of the prefill window: print the table
     add rax,[g_prof_t1+8]
     sub rax,[g_prof_w0+8]
     mov r12,rax                 ; wall ns
-    lea rdi,[m_prof_b]
+    mov rdi,[g_prof_hdr]
     call kfd_print_str
     xor ebx,ebx
 .lp:
@@ -3817,8 +3834,11 @@ prof_dump:                      ; end of the prefill window: print the table
     call kfd_print_hex64
     lea rdi,[m_prof_k]
     call kfd_print_str
-    mov edi,r13d
-    sub edi,[g_cached]
+    mov rdi,[g_prof_tok]
+    call kfd_print_hex64
+    lea rdi,[m_prof_st]
+    call kfd_print_str
+    mov rdi,[mtp_steps]
     call kfd_print_hex64
     lea rdi,[m_nl]
     call kfd_print_str

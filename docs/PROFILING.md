@@ -19,6 +19,15 @@ column with it removed; "host/other" is wall time outside every dispatch.
 
 Combine with `-DPLASM_NO_BATCH_PREFILL` to profile the single-token prefill path.
 
+## Decode
+
+The same build also profiles the decode loop (one `PROFBEGIN decode` block per request). Report it with
+
+    python3 -m plasm_serve.profreport /tmp/engine.log --kind decode
+
+It prints tokens per engine step, wall ms per step, dispatches per step and the time per step outside any dispatch
+(host work plus the round trip to the Python frontend in serve mode).
+
 ## Findings (Strix Halo, Qwen4-35B-A3B Q4_K_M, 1035-token prompt, 4-token batches, profile build)
 
 Wall 8.56 s in the profile build (about 6.1 s in the normal build, ~170 tok/s); 337k dispatches (325 per prompt token).
