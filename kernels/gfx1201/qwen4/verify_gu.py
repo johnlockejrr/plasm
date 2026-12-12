@@ -172,10 +172,11 @@ def check():
     # timing
     t = Path("build/gu_time.bin")
     if t.exists():
-        ns, iters, n_wg_b = struct.unpack("<QQQ", t.read_bytes()[:24])
+        ns, iters, n_wg_b, ns_nomath, ns_nowload = struct.unpack("<5Q", t.read_bytes()[:40])
         w_bytes = CASE_B["E"] * 2 * EXPB
-        print("bench N=%d E=%d: %.3f ms / dispatch, %.1f GB/s of Q4_K weights (all %d experts, gate+up, %d WGs)"
-              % (CASE_B["N"], CASE_B["E"], ns / iters / 1e6, w_bytes * iters / ns, CASE_B["E"], n_wg_b))
+        for label, v in (("full", ns), ("no math (loads only)", ns_nomath), ("no W loads (math only)", ns_nowload)):
+            print("bench N=%d E=%d %-24s %.3f ms / dispatch, %.1f GB/s of Q4_K weights (%d WGs)"
+                  % (CASE_B["N"], CASE_B["E"], label, v / iters / 1e6, w_bytes * iters / v, n_wg_b))
     print("PASS" if good else "FAIL")
     return 0 if good else 1
 

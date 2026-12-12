@@ -1,8 +1,8 @@
 ; ============================================================================
 ; test_gu.asm - standalone KFD test + benchmark: k_moe_bin -> k_moe_gu_q4k_grp (see verify_gu.py).
 ; Case A (N=40, 12 experts) -> build/gu_out.bin = bin output (0xA000 B) | H (0x200000 B)
-; Case B (N=256, 64 experts, zero weights): 10 timed dispatches of the grouped kernel -> build/gu_time.bin
-;   = u64 ns | u64 iterations | u64 workgroups
+; Case B (N=256, 64 experts, zero weights): 10 timed dispatches of the grouped kernel per mode -> build/gu_time.bin
+;   = u64 ns (full) | u64 iterations | u64 workgroups | u64 ns (no math) | u64 ns (no W loads)
 ; Run: python3 verify_gu.py --gen ; ./build/test_gu ; python3 verify_gu.py --check
 ; ============================================================================
 bits 64
@@ -183,7 +183,13 @@ _start:
     call set_gu
     mov r13d,[rbx+0x1001C]
     mov [nwg],r13d
-    mov edi,r13d
+    mov eax,r13d
+    mov [rbx+0x7F00010],rax
+    mov qword [rbx+0x7F00008],NITER
+    xor r12d,r12d               ; mode 0 = full, 1 = no math, 2 = no W loads
+.mode_lp:
+    mov [rbx+0x8040+0x3C],r12d
+    mov edi,[nwg]
     call run_gu                 ; warm-up
     call now_ns
     mov r14,rax
@@ -195,10 +201,16 @@ _start:
     jnz .bench
     call now_ns
     sub rax,r14
-    mov [rbx+0x7F00000],rax
-    mov qword [rbx+0x7F00008],NITER
-    mov eax,[nwg]
-    mov [rbx+0x7F00010],rax
+    mov ecx,r12d
+    lea ecx,[16+ecx*8]
+    test r12d,r12d
+    jnz .store_t
+    xor ecx,ecx
+.store_t:
+    mov [rbx+0x7F00000+rcx],rax
+    inc r12d
+    cmp r12d,3
+    jb .mode_lp
 
     mov edi,AT_FDCWD
     lea rsi,[p_time]
@@ -209,7 +221,7 @@ _start:
     mov r12,rax
     mov edi,r12d
     lea rsi,[rbx+0x7F00000]
-    mov edx,24
+    mov edx,40
     mov eax,SYS_write
     syscall
     mov edi,r12d

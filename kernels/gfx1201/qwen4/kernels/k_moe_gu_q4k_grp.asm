@@ -23,7 +23,7 @@
 ;   +0x30 u32 K          (multiple of 256)
 ;   +0x34 u32 I          (multiple of 64, power of two)
 ;   +0x38 u32 rg_shift   log2(I / 64)
-;   +0x3C u32 pad
+;   +0x3C u32 mode      0 = normal; bit0 = skip the math, bit1 = skip the W loads (bandwidth / compute split benchmark only)
 ; Launch: block_x = 128, grid_x = n_wg_bound * 128 (n_wg_bound >= n_tiles * I/64; extra WGs exit), lds = 5120
 ; ============================================================================
 bits 64
@@ -263,6 +263,9 @@ times (256 - 64) db 0
     R4_GLOBAL_LOAD_B64   108, 6, 10, 0
     R4_GLOBAL_LOAD_B128  100, 6, 10, 8
     R4_GLOBAL_LOAD_B128  104, 6, 10, 24
+    R4_S_AND_B32         41, 19, R_IMM(2)
+    R4_S_CMP_EQ_U32      41, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .skip_wload
     ; W gate: header (d, dmin, scales[12]) + this lane's 16 B of each of the 4 qs pairs
     R4_GLOBAL_LOAD_B128  24, 4, 6, 0
     R4_GLOBAL_LOAD_B128  48, 5, 6, 16
@@ -275,6 +278,7 @@ times (256 - 64) db 0
     R4_GLOBAL_LOAD_B128  72, 5, 8, 48
     R4_GLOBAL_LOAD_B128  76, 5, 8, 80
     R4_GLOBAL_LOAD_B128  80, 5, 8, 112
+.skip_wload:
     R4_S_WAIT_LOADCNT    0
 
     ; q slabs: row = [x bytes 0..7 | 16..23] (slab 0) and [8..15 | 24..31] (slab 1), 16 B per token
@@ -286,6 +290,9 @@ times (256 - 64) db 0
     R4_S_WAIT_DSCNT      0
     R4_S_BARRIER
 
+    R4_S_AND_B32         41, 19, R_IMM(1)
+    R4_S_CMP_EQ_U32      41, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .skip_math
     HDR_PREP             24, 112, 113
     HDR_PREP             64, 114, 115
     SUBBLK               0
@@ -296,6 +303,7 @@ times (256 - 64) db 0
     SUBBLK               5
     SUBBLK               6
     SUBBLK               7
+.skip_math:
 
     R4_S_BARRIER
     R4_S_ADD_CO_U32      6, 6, 33
