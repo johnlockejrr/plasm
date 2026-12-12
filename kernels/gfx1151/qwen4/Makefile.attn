@@ -1,0 +1,39 @@
+# Makefile.attn - standalone hardware test + benchmark of k_attn_pf_wmma (flash-style prefill attention, f16 WMMA).
+#   make -f Makefile.attn test-attn     # correctness cases against the float64 reference (needs /dev/kfd)
+#   make -f Makefile.attn bench-attn    # timing: prints elapsed_ns for 3 repeats of (seq_len, ntok) = (1024,256) (3584,256) (7680,256)
+#   make -f Makefile.attn emu-attn      # same correctness cases through the instruction-level emulator (no GPU, ~3 min)
+BUILD := build
+
+$(BUILD):
+	mkdir -p $@
+
+$(BUILD)/k_attn_pf_wmma.bin: kernels/k_attn_pf_wmma.asm ../../../toolchain/rdna35_gfx1151.inc | $(BUILD)
+	nasm -Wall -Werror -w-unknown-warning -I kernels -f bin $< -o $@
+
+$(BUILD)/kfd.o: ../kfd.asm ../kfd_consts.inc | $(BUILD)
+	nasm -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I.. -f elf64 $< -o $@
+
+$(BUILD)/test_attn.o: test_attn.asm ../kfd_consts.inc $(BUILD)/k_attn_pf_wmma.bin | $(BUILD)
+	nasm -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I.. -I. -f elf64 $< -o $@
+
+$(BUILD)/test_attn: $(BUILD)/test_attn.o $(BUILD)/kfd.o
+	ld -static -nostdlib -z noexecstack -o $@ $^
+
+.PHONY: test-attn bench-attn emu-attn verify-attn
+verify-attn: $(BUILD)/k_attn_pf_wmma.bin
+	python3 ../../../toolchain/rdna.py --arch gfx1151 --skip-desc 256 $(BUILD)/k_attn_pf_wmma.bin | tail -n 1
+	python3 verify_attn_pf.py --selftest
+
+test-attn: $(BUILD)/test_attn verify-attn
+	python3 verify_attn_pf.py --gen
+	./$(BUILD)/test_attn
+	python3 verify_attn_pf.py --check
+
+bench-attn: $(BUILD)/test_attn
+	python3 verify_attn_pf.py --gen --bench
+	./$(BUILD)/test_attn
+
+emu-attn: $(BUILD)/k_attn_pf_wmma.bin
+	python3 verify_attn_pf.py --gen
+	python3 emu_attn_pf.py
+	python3 verify_attn_pf.py --check

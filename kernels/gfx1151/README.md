@@ -139,3 +139,8 @@ For profiling with rocprof counters: `sudo amd-smi set --perf-level STABLE_STD`.
     python3 toolchain/port_gfx1201_to_gfx1151.py --check  # is the tree up to date?
     python3 toolchain/test_rdna35_macros.py
     python3 toolchain/verify_port_gfx1151.py              # needs llvm-mc/objdump >= 17
+
+## qwen4 flash-style prefill attention (hand-written, no gfx1201 twin)
+
+`qwen4/kernels/k_attn_pf_wmma.asm` (f16 WMMA prefill attention), its job-player test `qwen4/test_attn.asm`, `qwen4/Makefile.attn`,
+`qwen4/verify_attn_pf.py` and the instruction-level emulator `qwen4/emu_attn_pf.py`; see docs/PREFILL_ATTENTION.md.
