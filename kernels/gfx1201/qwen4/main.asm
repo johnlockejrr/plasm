@@ -3606,7 +3606,9 @@ serve_sample_verify:
     ret
 
 
-%ifdef PLASM_SNAP_VERIFY
+; The copy is always waited for: the next kernels update the live state in place (single-token path) and would
+; otherwise race with the copy. -DPLASM_SNAP_NOSYNC restores the old unsynchronised behaviour (debugging only).
+%ifndef PLASM_SNAP_NOSYNC
 %ifndef PLASM_SNAP_SYNC
 %define PLASM_SNAP_SYNC 1
 %endif
@@ -3616,7 +3618,7 @@ serve_sample_verify:
 ; Prefix cache (serve mode)
 ; ---------------------------------------------------------------------------
 ; snap_copy(rdi = dst, rsi = src): copy one 64 MiB state slot on the GPU queue
-; Debug builds: -DPLASM_SNAP_SYNC waits for the copy to finish; -DPLASM_SNAP_VERIFY also compares dst with src on the CPU
+; -DPLASM_SNAP_VERIFY additionally compares dst with src on the CPU
 ; and prints SNAPCOPY OK / SNAPCOPY MISMATCH to the engine log.
 snap_copy:
 %ifdef PLASM_SNAP_SYNC

@@ -58,13 +58,14 @@ def main(argv=None):
     cold2 = run("C cold, snap aligned only", [aligned])
     warm_al = run("D warm from aligned", [])
     run("flush (other prompt)", [], other)
-    run("E cold, snap unaligned only", [unaligned])
+    cold_un = run("E cold, snap unaligned only", [unaligned])
     warm_un = run("F warm from unaligned", [])
     eng.close()
     print()
     for name, x, y in (("A vs C  (cold, cold)", cold, cold2), ("A vs B  (warm from end)", cold, warm_end),
-                       ("A vs D  (warm, aligned)", cold, warm_al), ("A vs F  (warm, unaligned)", cold, warm_un)):
-        print("%-28s step1: %s | step2: %s" % (name, diff(x, y, 0), diff(x, y, 1)))
+                       ("A vs D  (warm, aligned)", cold, warm_al), ("A vs F  (warm, unaligned)", cold, warm_un),
+                       ("A vs E  (cold, split at unaligned)", cold, cold_un), ("E vs F  (cold vs warm, same split)", cold_un, warm_un)):
+        print("%-36s step1: %s | step2: %s" % (name, diff(x, y, 0), diff(x, y, 1)))
 
 
 if __name__ == "__main__":
