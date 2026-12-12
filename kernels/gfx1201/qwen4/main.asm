@@ -3424,10 +3424,11 @@ pf_km_replay:
 PF_GEMV_GRP pf_gemv_bf16_grp, KSLOT_GEMV_BF16
 PF_GEMV_GRP pf_gemv_f32_grp, KSLOT_GEMV_F32
 
-; BF16 GEMV of ALL groups of the pass, row-interleaved (wg = row << log2(G') | group, G' = G rounded up to a power of two): the waves of
-; one weight row run together, so the matrix is fetched from memory about once per pass instead of once per group.
+; BF16 GEMV of ALL groups of the pass, tile-interleaved: the T = 2^PLE_TILE_LOG2 waves of one weight row (one per group of a tile) run together, so the
+; matrix is fetched T times less often than group-major, while a tile's x rows (T * 32 KiB) stay in L2.
 ; x of group g is at x + g * 32768 (host-written staging rows: 4 tokens x 8 KiB), y of group g at y + g * PF_GRP_SPAN.
 ; rdi = y (group 0), rsi = W, rdx = x (group 0), ecx = M (power of two), r8d = K, r9d = barrier, eax = y_stride, r10d = x_stride
+%define PLE_TILE_LOG2 3
 pf_gemv_bf16_ple:
     ALLOC_KA r11
     mov [r11+0x00],rdi
@@ -3444,20 +3445,12 @@ pf_gemv_bf16_ple:
     mov [r11+0x34],eax
     mov eax,[g_pf_groups]
     mov [r11+0x40],eax
-    lea edx,[rax-1]
-    xor ecx,ecx
-    test edx,edx
-    jz .g_one
-    bsr ecx,edx
-    inc ecx                     ; ceil(log2 G)
-.g_one:
-    lea edx,[rcx+1]
-    mov [r11+0x3C],edx          ; interleave flag = log2(G') + 1
-    mov eax,1
-    shl eax,cl                  ; G'
+    mov dword [r11+0x3C],(PLE_TILE_LOG2 + 1)    ; tiles of 2^k groups share each weight row
+    add eax,((1 << PLE_TILE_LOG2) - 1)
+    and eax,~((1 << PLE_TILE_LOG2) - 1)         ; groups rounded up to whole tiles (the extra waves exit)
     mov edx,[r11+0x18]
     shl edx,5
-    imul edx,eax                ; M * G' waves * 32 threads
+    imul edx,eax                ; M * groups' * 32 threads
     mov rdi,[g_code_vram]
     add rdi,KSLOT_GEMV_BF16
     mov rsi,r11

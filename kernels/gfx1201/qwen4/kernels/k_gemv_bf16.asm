@@ -11,7 +11,7 @@
 ;   +0x20: u32 y_stride_bytes (0 => B=1 mode; >0 => B=4 mode reading W ONCE!)
 ;   +0x24: u32 x_stride_bytes
 ;   +0x30: u32 group_stride_bytes (0 => single group), +0x34: u32 log2(M)  (wg = group << log2(M) | row; y offset by group_stride * group)
-;   +0x38: u32 x_group_stride_bytes (group mode), +0x3C: u32 interleave (0 = group-major; else log2(G')+1 with wg = row << log2(G') | group),
+;   +0x38: u32 x_group_stride_bytes (group mode), +0x3C: u32 interleave (0 = group-major; else k + 1: tiles of T = 2^k groups, wg = tile << (log2(M) + k) | row << k | g_low),
 ;   +0x40: u32 G (interleaved: waves of groups >= G exit)
 ; Launch: block_x = 32, grid_x = M * 32
 ; ============================================================================
@@ -38,13 +38,20 @@ times (256 - 64) db 0
     R4_S_SUB_CO_U32      39, 39, R_IMM(1)           ; M - 1
     R4_S_AND_B32         2, 2, 39                   ; row = wg & (M - 1)
     R4_S_BRANCH          .grp_go
-.grp_il:                                            ; interleaved: wg = row << log2(G') | group (waves of one row run together:
-    R4_S_SUB_CO_U32      44, 41, R_IMM(1)           ; the weight row is fetched once for all groups); groups >= G exit
-    R4_S_MOV_B32         39, R_IMM(1)
+.grp_il:                                            ; tile-interleaved: wg = tile << (log2(M) + k) | row << k | g_low  (T = 2^k groups per tile, k = s41 - 1):
+    R4_S_SUB_CO_U32      44, 41, R_IMM(1)           ; the T waves of one weight row run together (the row is fetched once for T groups)
+    R4_S_MOV_B32         39, R_IMM(1)               ; while one tile's x rows (T groups) stay in L2.  Groups >= G exit.
     R4_S_LSHL_B32        39, 39, 44
     R4_S_SUB_CO_U32      39, 39, R_IMM(1)
-    R4_S_AND_B32         38, 2, 39                  ; group
-    R4_S_LSHR_B32        2, 2, 44                   ; row
+    R4_S_AND_B32         38, 2, 39                  ; g_low
+    R4_S_LSHR_B32        2, 2, 44                   ; wg >> k
+    R4_S_MOV_B32         39, R_IMM(1)
+    R4_S_LSHL_B32        39, 39, 37
+    R4_S_SUB_CO_U32      39, 39, R_IMM(1)           ; M - 1
+    R4_S_LSHR_B32        45, 2, 37                  ; tile
+    R4_S_AND_B32         2, 2, 39                   ; row
+    R4_S_LSHL_B32        45, 45, 44
+    R4_S_OR_B32          38, 38, 45                 ; group = tile * T + g_low
     R4_S_CMP_LT_U32      38, 42
     R4_S_CBRANCH_SCC1    .grp_go
     R4_S_ENDPGM

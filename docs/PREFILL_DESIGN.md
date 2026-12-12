@@ -352,3 +352,9 @@ token group (re-read 246 times) inside a per-group loop that also did the host l
 +0x40 G; wg = row << log2(G') | group, so the waves of one weight row run together and the matrix is fetched ~once per pass), the per-token norms /
 gate (`SEG_PLE_NORM`) run kernel-major, and only the conv-state chain (`SEG_PLE_CONV`) stays group-major.  The router / shared-gate group
 GEMVs now also set +0x38 / +0x3C.  KMAJOR builds only.
+
+### 0078 result and 0079 (tile-interleaved PLE GEMV)
+0078 was correct (logits exact) but ~2x slower: 985 tokens 2283 ms (was 1191).  The fully row-interleaved GEMV lets consecutive waves run different
+groups, so a wave's 32 KiB of x rows is no longer re-read from L2 by the next rows (8192 rows x 246 groups x 32 KiB if it misses).  0079 interleaves
+inside tiles of T = 8 groups only (`wg = tile << (log2 M + k) | row << k | g_low`, k = 3): each weight row is shared by 8 groups (8x less matrix traffic than
+group-major) and a tile's x rows (256 KiB) stay in L2.
