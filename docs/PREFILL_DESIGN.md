@@ -59,17 +59,19 @@ A second forward path, `qwen4_forward_prefill(tokens, n)`, N up to 256 (chunked)
 3. Only the last prompt token needs logits; MTP KV rows use the existing KV-only mode (batched over N later).
 4. The existing B=4 verify path is untouched (decode, prefix-cache tail, short prompts).
 
-Whether the GEMMs use DP4A or WMMA: gfx1151 has `v_dot4_i32_iu8` and the INT8 WMMA bridge (2 `v_permlanex16` + 4
+**Decision for P1: WMMA.** Whether the GEMMs use DP4A or WMMA: gfx1151 has `v_dot4_i32_iu8` and the INT8 WMMA bridge (2 `v_permlanex16` + 4
 `v_cndmask` per WMMA, see kernels/gfx1151/README.md). Compute at N=256 is ~0.8 TMAC per pass of dense+expert work,
-well inside DP4A reach; start with DP4A (simple, exact), measure, and move the hot kernels to WMMA only if they are
-compute-bound.
+well inside DP4A reach; P1 reuses the existing hardware-verified WMMA Q4_0 kernel (16 tokens x 64 rows, X tile in LDS, exact int32 dots) and only adds the
+token-tile loop, which is the lowest-risk way to get a GEMM when kernels can only be tested on the user's GPU.
+Known limits of this first version: grid = M/64 workgroups only (small M under-fills the GPU), a workgroup re-reads its
+weights from L2 once per 16-token tile; tiling over tokens x rows in 2D and 32-token tiles are tuning steps after the first numbers.
 
 ## Milestones (each is a patch with a hardware-checkable result)
 
 | # | milestone | check |
 |---|---|---|
 | P0 | this document + kernel inventory of everything that depends on `B_VERIFY` | review |
-| P1 | `k_gemm_q4_0_nt`: tiled Q4_0 x Q8_1 GEMM for N tokens (dense projections), standalone test vs host reference | test passes, GB/s and TMAC/s at N = 16/64/256 |
+| P1 | `k_gemm_q4_0_nt`: the hardware-verified 16-token WMMA Q4_0 kernel with a token-tile loop inside each workgroup (N = 16 x n_tiles), standalone test `make test-gemm` | `verify_gemm.py --check` PASS on two shapes; ms, TMAC/s and W-stream GB/s at N=256 vs N=16 |
 | P2 | prefill arena + layer-major driver using P1 for the dense projections only (MoE/GDN/attention still per 4 tokens inside the driver) | logits match the current path (batchcheck); tok/s up |
 | P3 | N-parametric element-wise kernels (HC, conv, router, norm) | same, plus fewer dispatches per token |
 | P4 | MoE binning kernel + grouped GEMM for the Q4_K gate/up experts (the largest expert tensor) | standalone test, then end-to-end |
