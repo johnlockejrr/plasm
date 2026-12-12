@@ -380,3 +380,10 @@ pass halves that traffic against 512-token passes.  Limits lifted:
 
 Build: `make clean && make NASM_EXTRA="-DPLASM_LAYER_MAJOR -DPLASM_GROUPED_MOE -DPLASM_KMAJOR -DPF_GROUPS=256" build/qwen4_kfd`.
 The default stays `PF_GROUPS=128` until the 256 build is measured.
+
+## 0083: faster k_moe_bin
+
+The binning kernel is one workgroup that scans every pair three times; with one serial LDS read (and wait) per element it
+cost ~1 ms per layer at 8192 pairs.  The count and scatter scans now issue 8 LDS reads per wait (unrolled; requires
+`n_pairs % 8 == 0`, always true: 8 pairs per token), and the scatter stores sit behind an `s_cbranch_vccz`: only the wave
+owning the expert of a pair stores (about 1 in 8 elements per wave).  Results are bit-identical (`make test-bin`).
