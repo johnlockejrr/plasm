@@ -20,7 +20,7 @@ bits 64
 %include "../../../../toolchain/rdna4_gfx12.inc"
 %include "q8_1_inline.inc"
 
-RDNA4_KERNEL_DESC 256, 64, 1024, 40, 0, 0x80
+RDNA4_KERNEL_DESC 256, 64, 1024, 56, 0, 0x80
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = tgid (0..15)
@@ -94,18 +94,34 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32     2, R_IMM(0)                ; v2 = sum_sq = 0.0f
 
     ; --- Pass 1: Update 8 elements in res_hc, cache in v24..v31, accumulate sum_sq ---
-    R4_S_CMP_EQ_U32      30, R_IMM(0)
-    R4_S_CBRANCH_SCC1    .p1_no_shexp
-
+    ; All loads (res_hc, block/moe out, shexp out, next norm weights) are issued before the single wait; the
+    ; arithmetic and its order are unchanged.
 %assign _k 0
 %rep 8
     %assign _off (_k * 1024)
     R4_GLOBAL_LOAD_B32   (24 + _k), 1, 4, _off      ; res_hc
-    R4_GLOBAL_LOAD_B32   5, 1, 6, _off              ; moe_out
-    R4_GLOBAL_LOAD_B32   6, 1, 10, _off             ; shexp_out
+    R4_GLOBAL_LOAD_B32   (32 + _k), 1, 6, _off      ; moe_out / block_out
+    R4_GLOBAL_LOAD_B32   (48 + _k), 1, 14, _off     ; next_norm_w[k*256 + tid]
+%assign _k (_k + 1)
+%endrep
+    R4_S_CMP_EQ_U32      30, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .p1_ld_done
+%assign _k 0
+%rep 8
+    %assign _off (_k * 1024)
+    R4_GLOBAL_LOAD_B32   (40 + _k), 1, 10, _off     ; shexp_out
+%assign _k (_k + 1)
+%endrep
+.p1_ld_done:
     R4_S_WAIT_LOADCNT    0
-    R4_V_FMAC_F32_E32    5, R_VSRC(6), 4            ; moe_out + sigmoid(gate)*shexp
-    R4_V_FMAC_F32_E32    (24 + _k), R_VSRC(5), 3    ; new_res
+
+    R4_S_CMP_EQ_U32      30, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .p1_no_shexp
+%assign _k 0
+%rep 8
+    %assign _off (_k * 1024)
+    R4_V_FMAC_F32_E32    (32 + _k), R_VSRC(40 + _k), 4    ; moe_out + sigmoid(gate)*shexp
+    R4_V_FMAC_F32_E32    (24 + _k), R_VSRC(32 + _k), 3    ; new_res
     R4_GLOBAL_STORE_B32  1, (24 + _k), 4, _off
     R4_V_FMAC_F32_E32    2, R_VSRC(24 + _k), (24 + _k)
 %assign _k (_k + 1)
@@ -116,10 +132,7 @@ times (256 - 64) db 0
 %assign _k 0
 %rep 8
     %assign _off (_k * 1024)
-    R4_GLOBAL_LOAD_B32   (24 + _k), 1, 4, _off      ; res_hc
-    R4_GLOBAL_LOAD_B32   5, 1, 6, _off              ; block_out
-    R4_S_WAIT_LOADCNT    0
-    R4_V_FMAC_F32_E32    (24 + _k), R_VSRC(5), 3    ; new_res
+    R4_V_FMAC_F32_E32    (24 + _k), R_VSRC(32 + _k), 3    ; new_res
     R4_GLOBAL_STORE_B32  1, (24 + _k), 4, _off
     R4_V_FMAC_F32_E32    2, R_VSRC(24 + _k), (24 + _k)
 %assign _k (_k + 1)
@@ -160,9 +173,7 @@ times (256 - 64) db 0
 %assign _k 0
 %rep 8
     %assign _off (_k * 1024)
-    R4_GLOBAL_LOAD_B32   5, 1, 14, _off             ; next_norm_w[k*256 + tid]
-    R4_S_WAIT_LOADCNT    0
-    R4_V_MUL_F32_E32     5, R_VSRC(24 + _k), 5
+    R4_V_MUL_F32_E32     5, R_VSRC(24 + _k), (48 + _k)
     R4_V_MUL_F32_E32     5, R_VSRC(5), 7            ; val = res * w * inv_rms
     R4_GLOBAL_STORE_B32  1, 5, 16, _off             ; out_xn
     %if _k == 0

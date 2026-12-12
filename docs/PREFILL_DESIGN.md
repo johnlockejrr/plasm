@@ -246,3 +246,8 @@ HC mix GEMVs (K8192/K256) 6.5 %, small F32 / quantise kernels ~5 %, MTP draft ~1
 k_gemv_bf16 B4 mode waited for memory twice per iteration (16 iterations, ~1 us DRAM latency each): now a 4x-unrolled
 loop issues all loads of 4 iterations before one wait; the FMA order per accumulator is unchanged, so the result is
 bit-identical (K % 512 != 0 falls back to the old loop).
+
+D2 (0066): k_hc_comb_norm issued its 8 res/moe/shexp loads one at a time, each followed by a wait, and loaded the next
+norm weights one at a time in pass 2 (~16 serial DRAM latencies in a 16-workgroup kernel, ~29 us per call, 79 calls per
+decode step).  All loads (res, moe/block out, shexp out, norm weights) are now issued before a single wait; arithmetic and
+its order are unchanged, so the output is bit-identical.  VGPRs 40 -> 56.
