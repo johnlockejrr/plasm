@@ -325,3 +325,11 @@ position of k_gqa_split8 (64 dot FMAs, 48 reduction ops, ~100 softmax ops, 128 O
 rescale (l and 64 O values, ~75 ops) behind an any-lane `score > m` branch; the result is bit-identical (alpha is exactly 1
 otherwise).  Real fix for long context = WMMA flash attention (S^T = K Q^T, P^T straight from the C layout as the B operand,
 V transposed through LDS), estimated ~5x on the attention stage; not started.
+
+### 0075 result and 0076 (MTP KV rows without a host sync per token)
+0075: 7635 tokens 12625 -> 11243 ms (679 tok/s); short-prompt logits unchanged.  Without attention that prompt is 8948 ms (853 tok/s),
+so the non-attention stages (~1.17 ms/token) are now the bulk at every length.
+0076: the blk.40 (MTP) KV-only rows of a layer-major pass were 4*G separate `qwen4_mtp_step` calls, each with a host embedding and a
+`kfd_sync` (the earlier profile showed ~6500 dispatches / 68 ms per 435 tokens).  They are now issued back to back, 6 steps per
+sync: each step embeds into its own HOST_EMB row (`g_mtp_slot`), the kernarg ring is reset only for slot 0, and `g_mtp_sync` marks the
+step that syncs (every 6th and the last of the pass).  Decode / single-token / 4-token paths are unchanged (`g_mtp_defer` = 0).

@@ -210,6 +210,9 @@ g_kv_k:         resq 1          ; attention K cache (KV_TOTAL_BYTES)
 g_kv_v:         resq 1          ; attention V cache (KV_TOTAL_BYTES)
 g_attn_part:    resq 1          ; split-KV partials (ATTN_PART_BYTES)
 g_attn_gs_o:    resq 1          ; layer-major prefill (PLASM_KMAJOR): per-group stride of the O partials (0 = single shared region)
+g_mtp_defer:    resd 1          ; layer-major prefill MTP KV-only steps: 1 = batch steps between host syncs
+g_mtp_slot:     resd 1          ;   step index inside the batch (HOST_EMB row; kernarg ring is reset only for slot 0)
+g_mtp_sync:     resd 1          ;   1 = this step ends the batch (kfd_sync after it)
 g_attn8:        resd 1          ; 1 = run_gqa_attn uses k_gqa_split8 (8 query heads per wave; layer-major prefill only)
 g_attn_gs_ml:   resq 1          ;   per-group stride of the (m, l) partials
 g_attn_ml_off:  resq 1          ;   offset of group 0's (m, l) partials inside g_attn_part
@@ -1487,15 +1490,21 @@ qwen4_mtp_step:
     push rcx                    ; [rsp] = do_lm_head
     mov rbx,[g_state]
 
-    ; Reset kernarg cursor
+    ; Reset kernarg cursor (a deferred-sync batch keeps one ring across its steps: only slot 0 resets it)
+    cmp dword [g_mtp_slot],0
+    jne .mtp_noreset
     mov rax,[g_arena]
     add rax,KSLOT_KERNARG_BASE
     mov [g_ka_ptr],rax
+.mtp_noreset:
 
-    ; 1. Host-side token embedding -> KSLOT_HOST_EMB
+    ; 1. Host-side token embedding -> KSLOT_HOST_EMB (row g_mtp_slot: 8 KiB per row)
     mov edi,r12d
     mov rsi,[g_arena]
     add rsi,KSLOT_HOST_EMB
+    mov eax,[g_mtp_slot]
+    shl eax,13
+    add rsi,rax
     call qwen4_embed_token
 
     ; 2. RMSNorm emb (1 group -> ACT_MTP_E_Q8) & h_in (4 groups -> ACT_MTP_H_Q8) in parallel!
@@ -1503,7 +1512,10 @@ qwen4_mtp_step:
     ALLOC_KA r9
     lea rdx,[rbx+ACT_CUR]       ; dummy f32 dst (2048 floats)
     mov [r9+0x00],rdx
+    mov ecx,[g_mtp_slot]
+    shl ecx,13
     lea rdx,[rax+KSLOT_HOST_EMB]
+    add rdx,rcx
     mov [r9+0x08],rdx
     mov rdx,[g_mtp_enorm]
     mov [r9+0x10],rdx
@@ -1653,7 +1665,17 @@ qwen4_mtp_step:
     cmp dword [rsp],2
     jne .mtp_not_kv_only
     pop rcx                     ; KV-only: the cache rows are written, nothing else is needed
-    jmp .mtp_sync
+    cmp dword [g_mtp_defer],0
+    je .mtp_sync
+    cmp dword [g_mtp_sync],0
+    jne .mtp_sync
+    pop r15                     ; deferred batch: no host sync after this step
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    xor eax,eax
+    ret
 .mtp_not_kv_only:
 
     ; GQA decode + sigmoid(gate) + fused inline Q8_1 -> ACT_MIX_Q8!
@@ -3988,6 +4010,24 @@ _start:
     mov [g_ple_cur],rdx
     xor r15d,r15d
 .pfb_mtp16:
+    ; KV-only MTP steps are issued back to back, 6 per host sync (one HOST_EMB row each); slot = i % 6
+    mov eax,r15d
+    xor edx,edx
+    mov ecx,6
+    div ecx
+    mov [g_mtp_slot],edx
+    xor ecx,ecx
+    cmp edx,5
+    sete cl
+    mov eax,[g_pf_groups]
+    shl eax,2
+    dec eax
+    cmp r15d,eax
+    sete al
+    movzx eax,al
+    or ecx,eax
+    mov [g_mtp_sync],ecx
+    mov dword [g_mtp_defer],1
     lea eax,[r14d+r15d]
     mov edi,[tok_hist+rax*4+4]
     mov esi,eax
@@ -4011,6 +4051,8 @@ _start:
     shl eax,2
     cmp r15d,eax
     jb .pfb_mtp16
+    mov dword [g_mtp_defer],0
+    mov dword [g_mtp_slot],0
     mov eax,[g_pf_groups]
     shl eax,2
     add r14d,eax
