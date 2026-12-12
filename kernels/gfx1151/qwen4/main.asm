@@ -159,6 +159,9 @@ INCBIN_K bk_topk_s1,"build/k_topk_s1.bin"
 INCBIN_K bk_topk_s2,"build/k_topk_s2.bin"
 INCBIN_K bk_gqa_split,"build/k_gqa_split.bin"
 INCBIN_K bk_gqa_combine,"build/k_gqa_combine.bin"
+%ifdef PLASM_LAYER_MAJOR
+INCBIN_K bk_gemm_q4_0_nt,"build/k_gemm_q4_0_nt.bin"
+%endif
 
 section .bss
 align 16
@@ -204,6 +207,12 @@ mtp_steps:      resq 1
 ; --- serve mode (see docs/SERVE_DESIGN.md) ---
 g_serve:        resb 1          ; 1 = resident request loop on fds 3 (in) / 4 (out)
 g_sample:       resb 1          ; 1 = current request is sampled by the frontend (candidates exchange)
+%ifdef PLASM_LAYER_MAJOR
+g_pf_toks:      resq 1          ; layer-major prefill: &toks[0] of the current 16-token chunk
+g_pf_state:     resq 1          ; g_state at chunk start (group 0 activation block)
+g_pf_pos:       resd 1          ; position of the chunk's first token
+g_pf_cur0:      resd 1          ; g_cur_slot at chunk start
+%endif
 g_skip_head:    resb 1          ; 1 = forward_token skips output HC mix + LM head + argmax (prompt tokens whose logits nobody reads)
 g_cand_now:     resb 1          ; 1 = forward_token must also produce top-K candidates
 g_cancel:       resb 1
@@ -1876,7 +1885,9 @@ run_hc_mix_b4:
     mov r13,rsi                 ; down_w
     mov r14,rdx                 ; up_w
     mov r15d,ecx                ; down_M (260 or 256)
-    mov rbx,[g_state]
+%ifndef PLASM_LAYER_MAJOR
+    mov rbx,[g_state]            ; (layer-major prefill: rbx is the caller's group block)
+%endif
 
     ; 1. ONE batched k_hc_norm (16 groups = 4 tokens x 4 streams, fused Q8_1!)
     ALLOC_KA r9
@@ -1902,7 +1913,9 @@ run_hc_mix_b4_after_norm:
     mov r13,rsi                 ; down_w
     mov r14,rdx                 ; up_w
     mov r15d,ecx                ; down_M
-    mov rbx,[g_state]
+%ifndef PLASM_LAYER_MAJOR
+    mov rbx,[g_state]            ; (layer-major prefill: rbx is the caller's group block)
+%endif
 
 hc_b4_body:
     ; 2. ONE batched down_w (Q8_0) @ ACT_XN_Q8[0..B-1] -> ACT_HC_LO_INJ[0..B-1] (stride 2048B)
@@ -2776,6 +2789,332 @@ qwen4_forward_batch4:
     mov rdi,0xE022
     jmp fatal
 
+
+%ifdef PLASM_LAYER_MAJOR
+; ============================================================================
+; Layer-major prefill (build flag -DPLASM_LAYER_MAJOR): 16 prompt tokens = 4 groups of 4 per pass.
+; Group g keeps its activations in the ACT block at g_state + g * PF_GRP_SPAN (group 0 = the normal block, so
+; rbx = g_state + g * PF_GRP_SPAN makes every rbx+ACT_* stage of the 4-token path work on group g unchanged).
+; Every layer runs the per-group stages (SEG_* macros) for groups 0..3 in order -- GDN / PLE-conv state and the KV
+; cache are sequential across groups, so the order is exactly that of 4 consecutive forward_batch4 calls -- and
+; the dense Q4_0 projections once for all 16 tokens with k_gemm_q4_0_nt (weights read once per 16 tokens).
+; ============================================================================
+%if B_VERIFY != 4
+%error "PLASM_LAYER_MAJOR needs MTP_K=3 (B_VERIFY = 4)"
+%endif
+%define PF_N        16
+%define PF_GRP_SPAN 0x400000
+
+; pf_group_setup: r12d = group g -> rbx = group block base, r13d = position of the group's first token,
+; g_b4_slots / g_b4_bases = the group's 4 target checkpoint slots, g_gdn/conv/ple_cur = the slot it reads.
+; Clobbers rax, rcx, rdx, rsi.
+pf_group_setup:
+    mov rbx,[g_pf_state]
+    mov eax,r12d
+    shl rax,22                  ; g * PF_GRP_SPAN
+    add rbx,rax
+    mov r13d,[g_pf_pos]
+    lea r13d,[r13d + r12d*4]
+    mov edx,[g_pf_cur0]
+    lea edx,[rdx + r12*4]
+.mod:
+    cmp edx,ST_N_SLOTS
+    jb .mod_done
+    sub edx,ST_N_SLOTS
+    jmp .mod
+.mod_done:                      ; edx = slot this group reads (chain: previous group's last target)
+    mov rax,rdx
+    shl rax,26
+    add rax,[g_pf_state]
+    mov [g_gdn_cur],rax
+    lea rcx,[rax+ST_GDN_CONV]
+    mov [g_conv_cur],rcx
+    lea rcx,[rax+ST_PLE_CONV]
+    mov [g_ple_cur],rcx
+%assign _t 0
+%rep 4
+    inc edx
+    xor ecx,ecx
+    cmp edx,ST_N_SLOTS
+    cmove edx,ecx
+    mov [g_b4_slots + _t*4],edx
+    mov rax,rdx
+    shl rax,26
+    add rax,[g_pf_state]
+    mov [g_b4_bases + _t*8],rax
+%assign _t (_t + 1)
+%endrep
+    ret
+
+; Dense Q4_0 x Q8_1 projection of all 16 tokens (4 groups, PF_GRP_SPAN apart) with k_gemm_q4_0_nt.
+; Same register contract as run_gemv_q4_0_b4: rdi=y (group 0), rsi=W_q4_0, rdx=x_q8 (group 0), ecx=M, r8d=K,
+; r9d=barrier, eax=y_stride, r10d=x_stride.
+run_gemm_q4_0_nt:
+    ALLOC_KA r11
+    mov [r11+0x00],rdi
+    mov [r11+0x08],rsi
+    mov [r11+0x10],rdx
+    mov [r11+0x18],ecx
+    mov [r11+0x1C],r8d
+    mov [r11+0x20],eax
+    mov [r11+0x24],r10d
+    mov dword [r11+0x28],1              ; one 16-token tile
+    mov dword [r11+0x2C],PF_GRP_SPAN    ; x_gstride
+    mov dword [r11+0x30],PF_GRP_SPAN    ; y_gstride
+    mov dword [r11+0x34],0
+    mov edx,ecx
+    shr edx,6                           ; M / 64 workgroups
+    shl edx,7                           ; x 128 threads
+    mov rdi,[g_code_vram]
+    add rdi,KSLOT_GEMM_Q4_0_NT
+    mov rsi,r11
+    mov ecx,128
+    mov r8d,2560
+    KFD_ENQ_TAIL
+
+%macro PF_FOR_GROUPS 1                  ; run the stage macro %1 for groups 0..3 in order
+    xor r12d,r12d
+%%g:
+    call pf_group_setup
+    %1
+    inc r12d
+    cmp r12d,4
+    jb %%g
+%endmacro
+
+; rdi = &toks[0] (16 tokens), esi = position of toks[0].  Leaves g_b4_slots / g_b4_bases of group 3 for the caller's commit.
+qwen4_forward_prefill16:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+
+    mov [g_pf_toks],rdi
+    mov [g_pf_pos],esi
+    mov rax,[g_state]
+    mov [g_pf_state],rax
+    mov eax,[g_cur_slot]
+    mov [g_pf_cur0],eax
+
+    mov rax,[g_arena]
+    add rax,KSLOT_KERNARG_BASE
+    mov [g_ka_ptr],rax
+
+    ; 1. embeddings + hyper-connection init, one group at a time (the host staging buffer holds 4 tokens)
+    xor r12d,r12d
+.pf_init_g:
+    call pf_group_setup
+    xor r14d,r14d
+.pf_emb:
+    lea eax,[r12d*4 + r14d]
+    mov rcx,[g_pf_toks]
+    mov edi,[rcx+rax*4]
+    mov rsi,r14
+    shl rsi,13
+    add rsi,[g_arena]
+    add rsi,KSLOT_HOST_EMB
+    call qwen4_embed_token
+    inc r14d
+    cmp r14d,4
+    jb .pf_emb
+    mov rax,[g_arena]
+    ALLOC_KA r9
+    lea rdx,[rbx+ACT_RES_HC]
+    mov [r9+0x00],rdx
+    lea rdx,[rax+KSLOT_HOST_EMB]
+    mov [r9+0x08],rdx
+    ENQ KSLOT_INIT_HC, (4*Q4_N_EMBD), 256, 0, 2
+    call kfd_sync               ; the GPU has consumed the staging buffer
+    inc r12d
+    cmp r12d,4
+    jb .pf_init_g
+
+    ; 2. layers
+    xor r14d,r14d
+    lea r15,[g_layers]
+.pf_layer_lp:
+    call kfd_sync               ; everything of the previous layer is done: restart the kernarg ring
+    mov rax,[g_arena]
+    add rax,KSLOT_KERNARG_BASE
+    mov [g_ka_ptr],rax
+
+    cmp r14d,1
+    jne .pf_ple_done
+    xor r12d,r12d
+.pf_ple_g:                      ; layer 1 PLE: the host fills the staging buffer per group
+    call pf_group_setup
+%assign _t 0
+%rep 4
+    lea rdi,[tok_hist]
+    lea esi,[r13d + _t]
+    mov rdx,[g_arena]
+    add rdx,(KSLOT_HOST_PLE + _t*8192)
+    call qwen4_ple_lookup
+%assign _t (_t + 1)
+%endrep
+    ALLOC_KA r9                 ; no-op copy whose barrier (SYS acquire) makes the CPU writes visible
+    lea rdx,[rbx+ACT_PLE_EMB]
+    mov [r9+0x00],rdx
+    mov [r9+0x08],rdx
+    mov dword [r9+0x10],1024
+    ENQ KSLOT_COPY_F32, 256, 256, 0, 2
+    SEG_PLE
+    call kfd_sync               ; before the next group overwrites the staging buffer
+    inc r12d
+    cmp r12d,4
+    jb .pf_ple_g
+.pf_ple_done:
+
+    PF_FOR_GROUPS SEG_PRE
+
+    mov rbx,[g_pf_state]
+    cmp dword [r15+Q4Layer.is_full_attn],0
+    jne .pf_full_attn
+
+    ; === Gated DeltaNet ===
+    lea rdi,[rbx+ACT_QKVZ]
+    mov rsi,[r15+Q4Layer.attn_q]
+    lea rdx,[rbx+ACT_CUR_Q8]
+    mov ecx,12288
+    mov r8d,Q4_N_EMBD
+    mov r9d,1
+    mov eax,49152
+    mov r10d,2560
+    call run_gemm_q4_0_nt
+
+    PF_FOR_GROUPS SEG_GDN_B
+
+    mov rbx,[g_pf_state]
+    lea rdi,[rbx+ACT_BLOCK_OUT]
+    mov rsi,[r15+Q4Layer.attn_out]
+    lea rdx,[rbx+ACT_MIX_Q8]
+    mov ecx,Q4_N_EMBD
+    mov r8d,Q4_SSM_VAL_DIM
+    mov r9d,1
+    mov eax,8192
+    mov r10d,5120
+    call run_gemm_q4_0_nt
+    jmp .pf_after_mixer
+
+.pf_full_attn:
+    lea rdi,[rbx+ACT_ATTN_QFULL]
+    mov rsi,[r15+Q4Layer.attn_q]
+    lea rdx,[rbx+ACT_CUR_Q8]
+    mov ecx,8192
+    mov r8d,Q4_N_EMBD
+    mov r9d,1
+    mov eax,32768
+    mov r10d,2560
+    call run_gemm_q4_0_nt
+
+    lea rdi,[rbx+ACT_ATTN_K]
+    mov rsi,[r15+Q4Layer.attn_k]
+    lea rdx,[rbx+ACT_CUR_Q8]
+    mov ecx,512
+    mov r8d,Q4_N_EMBD
+    xor r9d,r9d
+    mov eax,2048
+    mov r10d,2560
+    call run_gemm_q4_0_nt
+
+    lea rdi,[rbx+ACT_ATTN_V]
+    mov rsi,[r15+Q4Layer.attn_v]
+    lea rdx,[rbx+ACT_CUR_Q8]
+    mov ecx,512
+    mov r8d,Q4_N_EMBD
+    xor r9d,r9d
+    mov eax,2048
+    mov r10d,2560
+    call run_gemm_q4_0_nt
+
+    PF_FOR_GROUPS SEG_ATTN_B
+
+    mov rbx,[g_pf_state]
+    lea rdi,[rbx+ACT_BLOCK_OUT]
+    mov rsi,[r15+Q4Layer.attn_out]
+    lea rdx,[rbx+ACT_MIX_Q8]
+    mov ecx,Q4_N_EMBD
+    mov r8d,4096
+    mov r9d,1
+    mov eax,8192
+    mov r10d,5120
+    call run_gemm_q4_0_nt
+
+.pf_after_mixer:
+    PF_FOR_GROUPS SEG_FFN_A
+
+    mov rbx,[g_pf_state]
+    lea rdi,[rbx+ACT_SHEXP_G]
+    mov rsi,[r15+Q4Layer.ffn_gate_shexp]
+    lea rdx,[rbx+ACT_CUR_Q8]
+    mov ecx,Q4_N_FF_SHEXP
+    mov r8d,Q4_N_EMBD
+    mov r9d,1
+    mov eax,2048
+    mov r10d,2560
+    call run_gemm_q4_0_nt
+
+    lea rdi,[rbx+ACT_SHEXP_U]
+    mov rsi,[r15+Q4Layer.ffn_up_shexp]
+    lea rdx,[rbx+ACT_CUR_Q8]
+    mov ecx,Q4_N_FF_SHEXP
+    mov r8d,Q4_N_EMBD
+    xor r9d,r9d
+    mov eax,2048
+    mov r10d,2560
+    call run_gemm_q4_0_nt
+
+    PF_FOR_GROUPS SEG_FFN_B
+
+    mov rbx,[g_pf_state]
+    lea rdi,[rbx+ACT_SHEXP_OUT]
+    mov rsi,[r15+Q4Layer.ffn_down_shexp]
+    lea rdx,[rbx+ACT_SHEXP_G_Q8]
+    mov ecx,Q4_N_EMBD
+    mov r8d,Q4_N_FF_SHEXP
+    mov r9d,1
+    mov eax,8192
+    mov r10d,640
+    call run_gemm_q4_0_nt
+
+    PF_FOR_GROUPS SEG_FFN_C
+
+    add r15,Q4Layer_size
+    inc r14d
+    cmp r14d,Q4_N_LAYER
+    jb .pf_layer_lp
+
+    ; 3. save every group's post-L39 hidden state for the MTP KV rows
+    xor r12d,r12d
+.pf_trunk_g:
+    call pf_group_setup
+    ALLOC_KA r9
+    lea rdx,[rbx+ACT_H_TRUNK]
+    mov [r9+0x00],rdx
+    lea rdx,[rbx+ACT_RES_HC]
+    mov [r9+0x08],rdx
+    mov dword [r9+0x10],(4 * Q4_HC_DIM)
+    ENQ KSLOT_COPY_F32, ((4 * Q4_HC_DIM) / 4), 256, 0, 1
+    inc r12d
+    cmp r12d,4
+    jb .pf_trunk_g
+
+    mov rbx,[g_pf_state]
+    call kfd_sync
+    test rax,rax
+    js .pf_err
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.pf_err:
+    mov rdi,0xE023
+    jmp fatal
+%endif
+
 %include "../model_paths.inc"
 
 ; ============================================================================
@@ -2926,6 +3265,9 @@ _start:
 %ifdef SPLIT_ATTN
     LOAD_K KSLOT_GQA_SPLIT,        bk_gqa_split
     LOAD_K KSLOT_GQA_COMBINE,      bk_gqa_combine
+%ifdef PLASM_LAYER_MAJOR
+    LOAD_K KSLOT_GEMM_Q4_0_NT,     bk_gemm_q4_0_nt
+%endif
 %endif
 
     ; Attention KV cache (K and V), sized by Q4_MAX_SEQ
@@ -3018,7 +3360,59 @@ _start:
     ; Batched prefill: B_VERIFY prompt tokens per pass through the batched trunk (weights are read once for
     ; all of them). The last prompt token always goes through the single-token path below, which also
     ; produces the logits / candidates and the hidden state for the first draft.
+%ifdef PLASM_LAYER_MAJOR
 .pfb_lp:
+    ; 16-token layer-major pass (needs more than 16 tokens left: the last prompt token always takes the single-token path)
+    lea rax,[r14 + PF_N]
+    cmp rax,r13
+    jae .pfb_lp4
+    call snap_next_pos
+    lea ecx,[r14d + PF_N]
+    cmp ecx,eax
+    ja .pfb_lp4
+    mov byte [g_skip_head],1
+    mov byte [g_cand_now],0
+    lea rdi,[tok_hist+r14*4]
+    mov esi,r14d
+    call qwen4_forward_prefill16
+    mov eax,[g_b4_slots+(B_VERIFY-1)*4]
+    mov [g_cur_slot],eax
+    mov rax,[g_b4_bases+(B_VERIFY-1)*8]
+    mov [g_gdn_cur],rax
+    lea rdx,[rax+ST_GDN_CONV]
+    mov [g_conv_cur],rdx
+    lea rdx,[rax+ST_PLE_CONV]
+    mov [g_ple_cur],rdx
+    xor r15d,r15d
+.pfb_mtp16:
+    lea eax,[r14d+r15d]
+    mov edi,[tok_hist+rax*4+4]
+    mov esi,eax
+    mov edx,r15d
+    and edx,3
+    shl rdx,15                  ; (i & 3) * 32768
+    mov ecx,r15d
+    shr ecx,2
+    shl rcx,22                  ; (i >> 2) * PF_GRP_SPAN
+    add rdx,rcx
+    add rdx,[g_state]
+    add rdx,ACT_H_TRUNK
+%ifdef PLASM_NO_MTP_KV_ONLY
+    xor ecx,ecx
+%else
+    mov ecx,2
+%endif
+    call qwen4_mtp_step
+    inc r15d
+    cmp r15d,PF_N
+    jb .pfb_mtp16
+    add r14d,PF_N
+    call snap_check
+    jmp .pfb_lp
+.pfb_lp4:
+%else
+.pfb_lp:
+%endif
     lea rax,[r14 + B_VERIFY]
     cmp rax,r13
     jae .pf_lp                  ; fewer than B_VERIFY+1 tokens left

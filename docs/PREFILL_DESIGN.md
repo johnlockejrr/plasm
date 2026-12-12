@@ -90,7 +90,8 @@ kernels. Instead:
 | P0 | this document + kernel inventory of everything that depends on `B_VERIFY` | review |
 | P1 | `k_gemm_q4_0_nt`: the hardware-verified 16-token WMMA Q4_0 kernel with a token-tile loop inside each workgroup (N = 16 x n_tiles), standalone test `make test-gemm` | `verify_gemm.py --check` PASS on two shapes; ms, TMAC/s and W-stream GB/s at N=256 vs N=16 |
 | P2a | GEMM group strides (`x_gstride`, `y_gstride`) so group-major activations feed the GEMM; `make test-gemm` case C | PASS incl. untouched padding |
-| P2 | prefill arena + layer-major driver using P1 for the dense projections only (MoE/GDN/attention still per 4 tokens inside the driver) | logits match the current path (batchcheck); tok/s up |
+| P2 (0043) | build flag `-DPLASM_LAYER_MAJOR`: `qwen4_forward_prefill16` (16 tokens = 4 groups, group-major arena at g_state + g * 4 MiB), per-group SEG_* stages + `k_gemm_q4_0_nt` for the 8 dense projections per layer (QKVZ/ssm_out or Q/K/V/attn_out, shared-expert gate/up/down) |
+| P2 (plan) | prefill arena + layer-major driver using P1 for the dense projections only (MoE/GDN/attention still per 4 tokens inside the driver) | logits match the current path (batchcheck); tok/s up |
 | P3 | N-parametric element-wise kernels (HC, conv, router, norm) | same, plus fewer dispatches per token |
 | P4 | MoE binning kernel + grouped GEMM for the Q4_K gate/up experts (the largest expert tensor) | standalone test, then end-to-end |
 | P5 | grouped GEMM for Q5_K / Q6_K / IQ4_XS and the down projections | end-to-end prefill at N=256 |
@@ -105,3 +106,11 @@ measured with `plasm_serve.batchcheck` (logits vs the current path, ttft) and th
   (pattern: `test_gqa.asm` + `verify_gqa_split.py`).
 * GDN delta-rule numerics: batching must keep the exact sequential recurrence; the chunked form is not bit-identical.
 * LDS/VGPR budgets decide tile sizes; expect iteration on hardware.
+
+## Layer-major prefill driver (patch 0043)
+
+Build: `make clean && make NASM_EXTRA=-DPLASM_LAYER_MAJOR` (MTP_K=3 only). The default build is byte-identical to before.
+The prompt loop tries a 16-token pass first (needs > 16 tokens left and no snapshot position inside the chunk), then the
+4-token pass, then single tokens. Differences from `forward_batch4`: embeddings and the layer-1 PLE staging are done per group
+(the host staging buffers hold 4 tokens, with a SYS-acquire no-op dispatch after the CPU writes), the kernarg ring is
+restarted after a `kfd_sync` at every layer, the HC-mix helpers keep the caller's rbx instead of reloading g_state.
