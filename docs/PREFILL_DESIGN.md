@@ -202,3 +202,11 @@ which kernel hangs; stages below 5 produce wrong output and are for bisecting on
 Debug (0059): `-DPLASM_GMOE_MASK=<bits>` (with `-DPLASM_GROUPED_MOE`) runs layer l through the grouped MoE iff bit l is set and through the old per-group
 path otherwise (mask 0 = all old, must reproduce the layer-major result exactly).  First hardware result of P4g: coherent output, top-1 identical at
 every length, prefill 290-298 tok/s vs 240-247 (+22%), but row-0 logit differences vs layer-major of 1-3, far above reassociation noise -> bisect by layer range.
+
+### P4h (0060): N groups per pass (`-DPF_GROUPS=<g>`) and profiler buckets
+
+`PF_GROUPS` (default 4 = unchanged) sets the number of 4-token groups per layer-major pass: PF_N = 4 * PF_GROUPS tokens (<= 512).  All group loops use it, the
+dense GEMM gets n_tiles = PF_GROUPS / 4 (the kernel already loops over tiles with the 4-token group stride), the grouped MoE bounds scale with PF_N, and the
+grouped-MoE scratch sits behind the group arenas (ST_TOTAL_SIZE grows to 896 MiB when PF_GROUPS is given on the command line; an assembly-time guard checks the fit).
+The profiler now has 512 one-KiB buckets per phase, so the grouped-MoE kernels (code slots >= 0x60000) get their own rows.
+Measured at PF_GROUPS=4 (profile of a 155-token prompt): grouped MoE 29% of wall, router GEMVs ~13%, hyper-connection kernels ~19%, dispatch overhead ~20% (39k dispatches).

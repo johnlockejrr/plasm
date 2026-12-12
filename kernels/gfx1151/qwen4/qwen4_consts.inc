@@ -181,7 +181,11 @@ endstruc
 ; (~1.31 MiB) for B_VERIFY = 6: the two arrays are 1.5 MiB apart so rows 4 and 5 of VAL do not run into IDX.
 %define ACT_TOPK_VAL        0x22B00000  ; float[256 * 64] per row, row stride 0x40000
 %define ACT_TOPK_IDX        0x22C80000  ; u32[256 * 64] per row, row stride 0x40000
+%ifdef PF_GROUPS
+%define ST_TOTAL_SIZE       0x38000000  ; 896 MiB: room for 64 groups x 4 MiB arenas + grouped-MoE scratch
+%else
 %define ST_TOTAL_SIZE       0x28000000  ; 640 MiB
+%endif
 
 ; --- Executable Kernel & Kernarg GTT Arena (256 KiB = 0x40000) ---
 %define KSLOT_GEMV_Q8       0x00000

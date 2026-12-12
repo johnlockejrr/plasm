@@ -193,8 +193,8 @@ g_prof_w0:      resq 2
 g_prof_tok:     resq 1
 g_prof_hdr:     resq 1
 g_prof_phase:   resq 1          ; 0 = trunk / prefill / verify, 1 = inside qwen4_mtp_step (draft)
-g_prof_ns:      resq 768        ; per phase * 384 + kernel slot (code offset >> 10): total ns, wall clock of enqueue + sync
-g_prof_cnt:     resq 768
+g_prof_ns:      resq 1024       ; per phase * 512 + kernel slot (code offset >> 10): total ns, wall clock of enqueue + sync
+g_prof_cnt:     resq 1024
 %endif
 g_ka_ptr:       resq 1          ; bump pointer inside kernarg ring (reset per token/batch)
 g_state:        resq 1          ; 640 MiB VRAM_PUBLIC state + activations (7 x 64 MiB slots)
@@ -2833,7 +2833,10 @@ qwen4_forward_batch4:
 %if B_VERIFY != 4
 %error "PLASM_LAYER_MAJOR needs MTP_K=3 (B_VERIFY = 4)"
 %endif
-%define PF_N        16
+%ifndef PF_GROUPS
+%define PF_GROUPS   4               ; 4-token groups per layer-major pass (-DPF_GROUPS=16 -> 64 tokens); PF_N = 4 * PF_GROUPS <= 512
+%endif
+%define PF_N        (PF_GROUPS*4)
 %ifdef PLASM_GROUPED_MOE
 %ifndef PLASM_LAYER_MAJOR
 %error "PLASM_GROUPED_MOE needs PLASM_LAYER_MAJOR"
@@ -2894,7 +2897,7 @@ run_gemm_q4_0_nt:
     mov [r11+0x1C],r8d
     mov [r11+0x20],eax
     mov [r11+0x24],r10d
-    mov dword [r11+0x28],1              ; one 16-token tile
+    mov dword [r11+0x28],(PF_GROUPS/4)  ; 16-token tiles
     mov dword [r11+0x2C],PF_GRP_SPAN    ; x_gstride
     mov dword [r11+0x30],PF_GRP_SPAN    ; y_gstride
     mov dword [r11+0x34],0
@@ -2914,7 +2917,7 @@ run_gemm_q4_0_nt:
     call pf_group_setup
     %1
     inc r12d
-    cmp r12d,4
+    cmp r12d,PF_GROUPS
     jb %%g
 %endmacro
 
@@ -2932,10 +2935,20 @@ run_gemm_q4_0_nt:
 %define PF_ROWS_B   (PF_N*8 + 15*PF_E)                       ; padded-row bound
 %define PF_NWG_GU   ((PF_N*8/16 + PF_E) * (Q4_N_FF_EXP/64))
 %define PF_NWG_DN   ((PF_N*8/16 + PF_E) * (Q4_N_EMBD/64))
-%define PF_SCR_BIN  0x24000000                               ; 0x30000 B
-%define PF_SCR_H    0x24040000                               ; f32 [rows][512]
+%if PF_GROUPS > 8
+%define PF_SCR_BIN  (0x22000000 + PF_GROUPS*PF_GRP_SPAN)     ; past the group arenas; 0x30000 B
+%else
+%define PF_SCR_BIN  0x24000000                               ; past the arenas (and the bin kernel's id over-read of groups < 8)
+%endif
+%define PF_SCR_H    (PF_SCR_BIN + 0x40000)                   ; f32 [rows][512]
 %define PF_SCR_HQ   (PF_SCR_H + PF_ROWS_B*Q4_N_FF_EXP*4)     ; Q8_1 [rows][640 B]
 %define PF_SCR_O    (PF_SCR_HQ + ((PF_ROWS_B*640 + 0xFFFF) & ~0xFFFF))   ; f32 [rows][2048]
+%if (PF_SCR_O + PF_ROWS_B*8192 + 16) > ST_TOTAL_SIZE
+%error "grouped-MoE scratch does not fit in ST_TOTAL_SIZE (raise it in qwen4_consts.inc)"
+%endif
+%if PF_N > 512
+%error "PF_N must be <= 512 (k_moe_bin handles at most 4096 pairs)"
+%endif
 %ifndef PLASM_GMOE_STAGE
 %define PLASM_GMOE_STAGE 5           ; debug: 1 = bin only, 2 = + gate/up, 3 = + quantise, 4 = + down, 5 = all (stages < 5 give wrong output)
 %endif
@@ -3103,7 +3116,7 @@ qwen4_forward_prefill16:
     ENQ KSLOT_INIT_HC, (4*Q4_N_EMBD), 256, 0, 2
     call kfd_sync               ; the GPU has consumed the staging buffer
     inc r12d
-    cmp r12d,4
+    cmp r12d,PF_GROUPS
     jb .pf_init_g
 
     ; 2. layers
@@ -3138,7 +3151,7 @@ qwen4_forward_prefill16:
     SEG_PLE
     call kfd_sync               ; before the next group overwrites the staging buffer
     inc r12d
-    cmp r12d,4
+    cmp r12d,PF_GROUPS
     jb .pf_ple_g
 .pf_ple_done:
 
@@ -3297,7 +3310,7 @@ qwen4_forward_prefill16:
     mov dword [r9+0x10],(4 * Q4_HC_DIM)
     ENQ KSLOT_COPY_F32, ((4 * Q4_HC_DIM) / 4), 256, 0, 1
     inc r12d
-    cmp r12d,4
+    cmp r12d,PF_GROUPS
     jb .pf_trunk_g
 
     mov rbx,[g_pf_state]
@@ -4388,7 +4401,7 @@ prof_begin:                     ; start of the prefill window: clear the tables,
     PROF_SAVE
     lea rdi,[g_prof_ns]
     xor eax,eax
-    mov ecx,768*2
+    mov ecx,1024*2
     rep stosq
     mov qword [g_prof_phase],0
     lea rsi,[g_prof_w0]
@@ -4404,12 +4417,12 @@ prof_enqueue:                   ; drop-in for kfd_enqueue (same arguments and re
     mov rax,rdi
     sub rax,[g_code_vram]
     shr rax,10
-    cmp rax,383
+    cmp rax,511
     jbe .ok
-    mov eax,383
+    mov eax,511
 .ok:
     mov rcx,[g_prof_phase]
-    imul rcx,rcx,384
+    imul rcx,rcx,512
     add rax,rcx
     mov [g_prof_idx],rax
     lea rsi,[g_prof_t0]
@@ -4458,16 +4471,16 @@ prof_dump:                      ; end of a profiled window: edi = token count, r
     lea rdi,[m_prof_s]
     call kfd_print_str
     mov rdi,rbx
-    cmp rdi,384
+    cmp rdi,512
     jb .ph0
-    sub rdi,384
+    sub rdi,512
 .ph0:
     shl rdi,10
     call kfd_print_hex64
     lea rdi,[m_prof_ph]
     call kfd_print_str
     xor edi,edi
-    cmp rbx,384
+    cmp rbx,512
     setae dil
     call kfd_print_hex64
     lea rdi,[m_prof_n]
@@ -4484,7 +4497,7 @@ prof_dump:                      ; end of a profiled window: edi = token count, r
     call kfd_print_str
 .nx:
     inc ebx
-    cmp ebx,768
+    cmp ebx,1024
     jb .lp
     lea rdi,[m_prof_w]
     call kfd_print_str
