@@ -10,32 +10,50 @@
 ;   +0x1C: u32 K              (multiple of 128)
 ;   +0x20: u32 y_stride_bytes (0 => B=1 mode; >0 => B=4 mode reading W ONCE!)
 ;   +0x24: u32 x_stride_bytes
-;   +0x30: u32 group_stride_bytes (0 => single group), +0x34: u32 log2(M)  (wg = group << log2(M) | row; y, x offset by group_stride * group)
+;   +0x30: u32 group_stride_bytes (0 => single group), +0x34: u32 log2(M)  (wg = group << log2(M) | row; y offset by group_stride * group)
+;   +0x38: u32 x_group_stride_bytes (group mode), +0x3C: u32 interleave (0 = group-major; else log2(G')+1 with wg = row << log2(G') | group),
+;   +0x40: u32 G (interleaved: waves of groups >= G exit)
 ; Launch: block_x = 32, grid_x = M * 32
 ; ============================================================================
 bits 64
 %include "../../../../toolchain/rdna35_gfx1151.inc"
 
-RDNA4_KERNEL_DESC 256, 56, 0, 144, 0, 0x80
+RDNA4_KERNEL_DESC 256, 64, 0, 144, 0, 0x80
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = row
     R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=y, s[6:7]=W, s[8:9]=x0, s10=M, s11=K
     R4_S_LOAD_B128       24, 0, 32                  ; s24=y_stride, s25=x_stride, s26=n_tok
     R4_S_LOAD_B64        36, 0, 0x30                ; s36 = group stride, s37 = log2(M)
+    R4_S_LOAD_B128       40, 0, 0x38                ; s40 = x group stride, s41 = interleave (log2(G')+1, 0 = group-major), s42 = G
     R4_S_WAIT_KMCNT      0
     ; --- group dimension (kernarg +0x30 = group stride in bytes, +0x34 = log2(M); stride 0 = one group) ---
     R4_S_CMP_EQ_U32      36, R_IMM(0)
     R4_S_CBRANCH_SCC1    .no_grp
+    R4_S_CMP_EQ_U32      41, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .grp_il
     R4_S_LSHR_B32        38, 2, 37                  ; group = wg >> log2(M)
     R4_S_MOV_B32         39, R_IMM(1)
     R4_S_LSHL_B32        39, 39, 37
     R4_S_SUB_CO_U32      39, 39, R_IMM(1)           ; M - 1
     R4_S_AND_B32         2, 2, 39                   ; row = wg & (M - 1)
-    R4_S_MUL_I32         38, 38, 36                 ; group byte offset
+    R4_S_BRANCH          .grp_go
+.grp_il:                                            ; interleaved: wg = row << log2(G') | group (waves of one row run together:
+    R4_S_SUB_CO_U32      44, 41, R_IMM(1)           ; the weight row is fetched once for all groups); groups >= G exit
+    R4_S_MOV_B32         39, R_IMM(1)
+    R4_S_LSHL_B32        39, 39, 44
+    R4_S_SUB_CO_U32      39, 39, R_IMM(1)
+    R4_S_AND_B32         38, 2, 39                  ; group
+    R4_S_LSHR_B32        2, 2, 44                   ; row
+    R4_S_CMP_LT_U32      38, 42
+    R4_S_CBRANCH_SCC1    .grp_go
+    R4_S_ENDPGM
+.grp_go:
+    R4_S_MUL_I32         43, 38, 40                 ; x group byte offset
+    R4_S_MUL_I32         38, 38, 36                 ; y group byte offset
     R4_S_ADD_CO_U32      4, 4, 38
     R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
-    R4_S_ADD_CO_U32      8, 8, 38
+    R4_S_ADD_CO_U32      8, 8, 43
     R4_S_ADD_CO_CI_U32   9, 9, R_IMM(0)
 .no_grp:
 

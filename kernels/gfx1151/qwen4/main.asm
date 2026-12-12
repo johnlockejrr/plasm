@@ -1063,7 +1063,7 @@ qwen4_mtp_kv_rec:
 %else
 %define MTP_KV_S      8                                  ; tokens per kernel-major round (one 8 KiB embedding row each)
 %endif
-%define MTP_EMB_OFF   (KSLOT_ARENA_SIZE - KSLOT_KA_SLACK)  ; 64 KiB tail of the arena (never handed out as kernargs)
+%define MTP_EMB_OFF   (KSLOT_RING_END - KSLOT_KA_SLACK)  ; 64 KiB tail of the arena (never handed out as kernargs)
 ; ----------------------------------------------------------------------------
 ; pf_mtp_kv_rows: blk.40 (MTP) KV rows of the 4*[g_pf_groups] tokens of a layer-major pass starting at position r14d.
 ; Rounds of MTP_KV_S tokens: each token runs the recorded KV-only step in its own scratch ACT block (g_state + slot * PF_GRP_SPAN;
@@ -2316,11 +2316,7 @@ hc_b4_body:
 ; Each works on ONE 4-token group whose activations are at rbx + ACT_*; r14d = layer, r15 = layer record.
 ; The dense Q4_0 projections between them stay in the caller (GEMV here, GEMM in the prefill driver).
 ; ============================================================================
-%macro SEG_PLE 0   ; Layer-1 PLE / Engram for the 4-token group whose activations live at rbx+ACT_*
-    ; --- Layer 1 PLE / Engram (B_VERIFY tokens) ---
-    cmp r14d,1
-    jne .b4_skip_ple
-
+%macro SEG_PLE_GEMV 0   ; layer-1 PLE key / value projections of the 4-token group (reads the host PLE rows 0..3)
 %assign _t 0
 %rep B_VERIFY
     lea rdi,[rbx+ACT_PLE_KEY + _t*32768]
@@ -2347,6 +2343,9 @@ hc_b4_body:
 %assign _t (_t + 1)
 %endrep
 
+%endmacro
+
+%macro SEG_PLE_NORM 0   ; per-token norms / gate of the PLE (independent of the neighbours: can run kernel-major)
 %assign _t 0
 %rep B_VERIFY
     ALLOC_KA r9
@@ -2418,6 +2417,9 @@ hc_b4_body:
 %assign _t (_t + 1)
 %endrep
 
+%endmacro
+
+%macro SEG_PLE_CONV 0   ; PLE dilated conv1d + add: chains the conv state from token to token (group-major)
     ; PLE dilated conv1d: checkpoint per token t=0..B_VERIFY-1 into g_b4_bases[t] + ST_PLE_CONV!
 %assign _t 0
 %rep B_VERIFY
@@ -2451,6 +2453,16 @@ hc_b4_body:
 %assign _t (_t + 1)
 %endrep
 
+%endmacro
+
+%macro SEG_PLE 0   ; Layer-1 PLE / Engram for the 4-token group whose activations live at rbx+ACT_*
+    ; --- Layer 1 PLE / Engram (B_VERIFY tokens) ---
+    cmp r14d,1
+    jne .b4_skip_ple
+
+    SEG_PLE_GEMV
+    SEG_PLE_NORM
+    SEG_PLE_CONV
 .b4_skip_ple:
 %endmacro
 
@@ -3259,7 +3271,7 @@ run_gemm_q4_0_nt:
 ; ----------------------------------------------------------------------------
 rec_enqueue:                    ; same arguments and register contract as kfd_enqueue
     mov rax,[g_arena]
-    add rax,(KSLOT_ARENA_SIZE - KSLOT_KA_SLACK)
+    add rax,(KSLOT_RING_END - KSLOT_KA_SLACK)
     cmp rsi,rax                 ; kernarg ring overflow: fail cleanly instead of faulting on the host or the GPU
     jae .ka_ovf
     cmp dword [g_rec_on],0
@@ -3395,6 +3407,8 @@ pf_km_replay:
     mov [r11+0x24],r10d
     mov dword [r11+0x28],B_VERIFY
     mov dword [r11+0x30],PF_GRP_SPAN
+    mov dword [r11+0x38],PF_GRP_SPAN        ; x group stride (BF16 kernel; the F32 one ignores it)
+    mov dword [r11+0x3C],0                  ; group-major
     bsf eax,ecx
     mov [r11+0x34],eax
     mov edx,ecx
@@ -3409,6 +3423,47 @@ pf_km_replay:
 %endmacro
 PF_GEMV_GRP pf_gemv_bf16_grp, KSLOT_GEMV_BF16
 PF_GEMV_GRP pf_gemv_f32_grp, KSLOT_GEMV_F32
+
+; BF16 GEMV of ALL groups of the pass, row-interleaved (wg = row << log2(G') | group, G' = G rounded up to a power of two): the waves of
+; one weight row run together, so the matrix is fetched from memory about once per pass instead of once per group.
+; x of group g is at x + g * 32768 (host-written staging rows: 4 tokens x 8 KiB), y of group g at y + g * PF_GRP_SPAN.
+; rdi = y (group 0), rsi = W, rdx = x (group 0), ecx = M (power of two), r8d = K, r9d = barrier, eax = y_stride, r10d = x_stride
+pf_gemv_bf16_ple:
+    ALLOC_KA r11
+    mov [r11+0x00],rdi
+    mov [r11+0x08],rsi
+    mov [r11+0x10],rdx
+    mov [r11+0x18],ecx
+    mov [r11+0x1C],r8d
+    mov [r11+0x20],eax
+    mov [r11+0x24],r10d
+    mov dword [r11+0x28],B_VERIFY
+    mov dword [r11+0x30],PF_GRP_SPAN
+    mov dword [r11+0x38],(B_VERIFY*8192)
+    bsf eax,ecx
+    mov [r11+0x34],eax
+    mov eax,[g_pf_groups]
+    mov [r11+0x40],eax
+    lea edx,[rax-1]
+    xor ecx,ecx
+    test edx,edx
+    jz .g_one
+    bsr ecx,edx
+    inc ecx                     ; ceil(log2 G)
+.g_one:
+    lea edx,[rcx+1]
+    mov [r11+0x3C],edx          ; interleave flag = log2(G') + 1
+    mov eax,1
+    shl eax,cl                  ; G'
+    mov edx,[r11+0x18]
+    shl edx,5
+    imul edx,eax                ; M * G' waves * 32 threads
+    mov rdi,[g_code_vram]
+    add rdi,KSLOT_GEMV_BF16
+    mov rsi,r11
+    mov ecx,32
+    xor r8d,r8d
+    KFD_ENQ_TAIL
 
 %macro PF_FOR_GROUPS_KM 1               ; PF_FOR_GROUPS, issued kernel-major
     mov dword [g_rec_n],0
@@ -3673,6 +3728,56 @@ qwen4_forward_prefill16:
 
     cmp r14d,1
     jne .pf_ple_done
+%ifdef PLASM_KMAJOR
+    ; layer 1 PLE for the whole pass: the host fills one staging row per token, then ONE row-interleaved GEMV per matrix serves all
+    ; groups (the 32 MB key matrix is fetched about once per pass, not once per group), the per-token norms run kernel-major and only
+    ; the conv-state chain stays group-major.
+    xor r12d,r12d
+.pf_ple_h:
+    lea rdi,[tok_hist]
+    mov esi,[g_pf_pos]
+    add esi,r12d
+    mov rdx,r12
+    shl rdx,13
+    add rdx,[g_arena]
+    add rdx,KSLOT_PLE_STG
+    call qwen4_ple_lookup
+    inc r12d
+    mov eax,[g_pf_groups]
+    shl eax,2
+    cmp r12d,eax
+    jb .pf_ple_h
+    mov rbx,[g_pf_state]
+    ALLOC_KA r9                 ; no-op copy whose barrier (SYS acquire) makes the CPU writes visible
+    lea rdx,[rbx+ACT_PLE_EMB]
+    mov [r9+0x00],rdx
+    mov [r9+0x08],rdx
+    mov dword [r9+0x10],1024
+    ENQ KSLOT_COPY_F32, 256, 256, 0, 2
+    lea rdi,[rbx+ACT_PLE_KEY]
+    mov rsi,[g_ple_key]
+    mov rdx,[g_arena]
+    add rdx,KSLOT_PLE_STG
+    mov ecx,Q4_HC_DIM
+    mov r8d,Q4_N_EMBD
+    mov r9d,1
+    mov eax,32768
+    mov r10d,8192
+    call pf_gemv_bf16_ple
+    lea rdi,[rbx+ACT_PLE_VAL]
+    mov rsi,[g_ple_val]
+    mov rdx,[g_arena]
+    add rdx,KSLOT_PLE_STG
+    mov ecx,Q4_N_EMBD
+    mov r8d,Q4_N_EMBD
+    xor r9d,r9d
+    mov eax,8192
+    mov r10d,8192
+    call pf_gemv_bf16_ple
+    PF_FOR_GROUPS_KM SEG_PLE_NORM
+    PF_FOR_GROUPS SEG_PLE_CONV
+    call kfd_sync               ; the layer's ring restarts at the top of the loop anyway; keeps the staging rows safe
+%else
     xor r12d,r12d
 .pf_ple_g:                      ; layer 1 PLE: the host fills the staging buffer per group
     call pf_group_setup
@@ -3696,6 +3801,7 @@ qwen4_forward_prefill16:
     inc r12d
     cmp r12d,[g_pf_groups]
     jb .pf_ple_g
+%endif
 .pf_ple_done:
 
 %if (PLASM_PF_SKIP & 2) == 0

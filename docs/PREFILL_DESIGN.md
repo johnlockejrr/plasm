@@ -342,3 +342,13 @@ recorded `qwen4_mtp_kv_rec` (the KV-only step minus embedding and sync) working 
 never overlaps the trunk hidden at ACT_H_TRUNK it reads), and `pf_km_replay` (with g_pf_groups temporarily = 8) issues dispatch i of the 8 tokens
 before i + 1, so the 16-step latency chain is paid once per 8 tokens.  Embeddings go to 8 rows in the unused 64 KiB tail of the arena.
 Only KMAJOR builds; other builds keep the per-token loop (0076).
+
+### 0077 result and 0078 (layer-1 PLE batched over the pass)
+0077 (kernel-major MTP KV rows): 985 tokens 1221 -> 1191 ms, logits exact - so the MTP rows were not the floor.  Profile of a 985-token prompt
+(`PLASM_PROFILE`): GEMV_BF16 = 2170 calls, 352 ms GPU - 985 x 2 are the layer-1 PLE key (32 MB) and value (8 MB) matrices, run per
+token group (re-read 246 times) inside a per-group loop that also did the host lookup and a `kfd_sync` per group.
+0078: the host stages the PLE rows of the whole pass (`KSLOT_PLE_STG`, 8 KiB per token, new region behind the kernarg ring; the ring limit is now
+`KSLOT_RING_END`), one row-interleaved BF16 GEMV per matrix serves all groups (`k_gemv_bf16`: +0x38 x group stride, +0x3C interleave = log2(G')+1,
++0x40 G; wg = row << log2(G') | group, so the waves of one weight row run together and the matrix is fetched ~once per pass), the per-token norms /
+gate (`SEG_PLE_NORM`) run kernel-major, and only the conv-state chain (`SEG_PLE_CONV`) stays group-major.  The router / shared-gate group
+GEMVs now also set +0x38 / +0x3C.  KMAJOR builds only.

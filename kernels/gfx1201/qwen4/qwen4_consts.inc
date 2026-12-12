@@ -277,11 +277,14 @@ endstruc
 %define KSLOT_KERNARG_STRIDE 128
 %ifdef PF_GROUPS
 %if PF_GROUPS > 64
-%define KSLOT_ARENA_SIZE    0x200000    ; 2 MiB: a 128-group layer-major pass needs ~G x 50 kernarg slots between syncs
+%define KSLOT_RING_END      0x200000    ; kernarg ring limit: a 128-group layer-major pass needs ~G x 50 kernarg slots between syncs
 %else
-%define KSLOT_ARENA_SIZE    0x100000    ; 1 MiB
+%define KSLOT_RING_END      0x100000
 %endif
+%define KSLOT_PLE_STG       KSLOT_RING_END                       ; layer-major prefill: host-written PLE rows of the whole pass (8 KiB per token)
+%define KSLOT_ARENA_SIZE    (KSLOT_RING_END + PF_GROUPS*0x8000)
 %else
+%define KSLOT_RING_END      0x100000
 %define KSLOT_ARENA_SIZE    0x100000    ; 1 MiB
 %endif
 %define KSLOT_KA_SLACK      0x10000     ; the last 64 KiB of the arena is never handed out (overflow guard in rec_enqueue)
