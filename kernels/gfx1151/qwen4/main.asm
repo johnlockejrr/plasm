@@ -229,6 +229,7 @@ g_pf_toks:      resq 1          ; layer-major prefill: &toks[0] of the current 1
 g_pf_state:     resq 1          ; g_state at chunk start (group 0 activation block)
 g_pf_pos:       resd 1          ; position of the chunk's first token
 g_pf_cur0:      resd 1          ; g_cur_slot at chunk start
+g_pf_groups:    resd 1          ; 4-token groups of the pass being run (runtime, <= PF_GROUPS)
 %endif
 g_skip_head:    resb 1          ; 1 = forward_token skips output HC mix + LM head + argmax (prompt tokens whose logits nobody reads)
 g_cand_now:     resb 1          ; 1 = forward_token must also produce top-K candidates
@@ -2897,7 +2898,9 @@ run_gemm_q4_0_nt:
     mov [r11+0x1C],r8d
     mov [r11+0x20],eax
     mov [r11+0x24],r10d
-    mov dword [r11+0x28],(PF_GROUPS/4)  ; 16-token tiles
+    mov edx,[g_pf_groups]
+    shr edx,2
+    mov [r11+0x28],edx                  ; 16-token tiles
     mov dword [r11+0x2C],PF_GRP_SPAN    ; x_gstride
     mov dword [r11+0x30],PF_GRP_SPAN    ; y_gstride
     mov dword [r11+0x34],0
@@ -2917,7 +2920,7 @@ run_gemm_q4_0_nt:
     call pf_group_setup
     %1
     inc r12d
-    cmp r12d,PF_GROUPS
+    cmp r12d,[g_pf_groups]
     jb %%g
 %endmacro
 
@@ -2946,12 +2949,23 @@ run_gemm_q4_0_nt:
 %if (PF_SCR_O + PF_ROWS_B*8192 + 16) > ST_TOTAL_SIZE
 %error "grouped-MoE scratch does not fit in ST_TOTAL_SIZE (raise it in qwen4_consts.inc)"
 %endif
+%if (PF_GROUPS & (PF_GROUPS - 1)) != 0 || PF_GROUPS < 4
+%error "PF_GROUPS must be a power of two >= 4"
+%endif
 %if PF_N > 512
 %error "PF_N must be <= 512 (k_moe_bin handles at most 4096 pairs)"
 %endif
 %ifndef PLASM_GMOE_STAGE
 %define PLASM_GMOE_STAGE 5           ; debug: 1 = bin only, 2 = + gate/up, 3 = + quantise, 4 = + down, 5 = all (stages < 5 give wrong output)
 %endif
+%macro PF_LOAD_E 1                      ; %1 (r32) = distinct experts bound = min(256, 32 * groups)
+    mov %1,[g_pf_groups]
+    shl %1,5
+    cmp %1,256
+    jbe %%ok
+    mov %1,256
+%%ok:
+%endmacro
 pf_moe_grouped:
     ; 1. binning
     ALLOC_KA r9
@@ -2959,7 +2973,9 @@ pf_moe_grouped:
     mov [r9+0x00],rdx
     lea rdx,[rbx+PF_SCR_BIN]
     mov [r9+0x08],rdx
-    mov dword [r9+0x10],(PF_N*8)
+    mov eax,[g_pf_groups]
+    shl eax,5                               ; n_pairs = 32 * groups
+    mov [r9+0x10],eax
     mov dword [r9+0x14],15                  ; groups PF_GRP_SPAN (2^22) apart: shift 7 + 15
     ENQ KSLOT_MOE_BIN_GRP, 256, 256, 0x4400, 1
 %if PLASM_GMOE_STAGE < 2
@@ -3000,7 +3016,10 @@ pf_moe_grouped:
     mov rdi,[g_code_vram]
     add rdi,r10
     mov rsi,r9
-    mov edx,(PF_NWG_GU*128)
+    PF_LOAD_E edx
+    mov eax,[g_pf_groups]
+    lea edx,[rdx+rax*2]
+    shl edx,10                              ; (2*groups + E) * 8 WGs * 128 threads
     mov ecx,128
     mov r8d,5120
     mov r9d,1
@@ -3012,7 +3031,12 @@ pf_moe_grouped:
     ; 3. quantise H (all padded rows) to Q8_1
     lea rdi,[rbx+PF_SCR_HQ]
     lea rsi,[rbx+PF_SCR_H]
-    mov edx,(PF_ROWS_B*Q4_N_FF_EXP)
+    PF_LOAD_E edx
+    imul edx,edx,15
+    mov eax,[g_pf_groups]
+    shl eax,5
+    add edx,eax                             ; padded-row bound = 32*groups + 15*E
+    shl edx,9                               ; x 512 elements
     mov r9d,1
     call run_quant_q8_1
 %if PLASM_GMOE_STAGE < 4
@@ -3046,7 +3070,10 @@ pf_moe_grouped:
     mov rdi,[g_code_vram]
     add rdi,r10
     mov rsi,r9
-    mov edx,(PF_NWG_DN*128)
+    PF_LOAD_E edx
+    mov eax,[g_pf_groups]
+    lea edx,[rdx+rax*2]
+    shl edx,12                              ; (2*groups + E) * 32 WGs * 128 threads
     mov ecx,128
     mov r8d,5120
     mov r9d,1
@@ -3067,7 +3094,15 @@ pf_moe_grouped:
     mov [r9+0x18],rdx
     mov dword [r9+0x20],15                  ; wextra: dense group stride 2^7 -> PF_GRP_SPAN 2^22
     mov dword [r9+0x24],7                   ; oextra: dense group stride 2^15 -> PF_GRP_SPAN 2^22
-    ENQ KSLOT_MOE_COMBINE_GRP, (PF_N*256), 256, 0, 1
+    mov rdi,[g_code_vram]
+    add rdi,KSLOT_MOE_COMBINE_GRP
+    mov rsi,r9
+    mov edx,[g_pf_groups]
+    shl edx,10                              ; 4 * groups tokens * 256 threads
+    mov ecx,256
+    xor r8d,r8d
+    mov r9d,1
+    KFD_ENQ
     ret
 %endif
 
@@ -3116,7 +3151,7 @@ qwen4_forward_prefill16:
     ENQ KSLOT_INIT_HC, (4*Q4_N_EMBD), 256, 0, 2
     call kfd_sync               ; the GPU has consumed the staging buffer
     inc r12d
-    cmp r12d,PF_GROUPS
+    cmp r12d,[g_pf_groups]
     jb .pf_init_g
 
     ; 2. layers
@@ -3151,7 +3186,7 @@ qwen4_forward_prefill16:
     SEG_PLE
     call kfd_sync               ; before the next group overwrites the staging buffer
     inc r12d
-    cmp r12d,PF_GROUPS
+    cmp r12d,[g_pf_groups]
     jb .pf_ple_g
 .pf_ple_done:
 
@@ -3310,7 +3345,7 @@ qwen4_forward_prefill16:
     mov dword [r9+0x10],(4 * Q4_HC_DIM)
     ENQ KSLOT_COPY_F32, ((4 * Q4_HC_DIM) / 4), 256, 0, 1
     inc r12d
-    cmp r12d,PF_GROUPS
+    cmp r12d,[g_pf_groups]
     jb .pf_trunk_g
 
     mov rbx,[g_pf_state]
@@ -3584,14 +3619,21 @@ _start:
     ; produces the logits / candidates and the hidden state for the first draft.
 %ifdef PLASM_LAYER_MAJOR
 .pfb_lp:
-    ; 16-token layer-major pass (needs more than 16 tokens left: the last prompt token always takes the single-token path)
-    lea rax,[r14 + PF_N]
+    ; layer-major pass of 4*groups tokens, biggest first (PF_GROUPS, /4, ... down to 4 groups = 16 tokens); it needs more than that
+    ; many tokens left (the last prompt token always takes the single-token path) and no snapshot position inside it
+    mov dword [g_pf_groups],PF_GROUPS
+.pfb_try:
+    mov eax,[g_pf_groups]
+    shl eax,2
+    lea rax,[r14 + rax]
     cmp rax,r13
-    jae .pfb_lp4
+    jae .pfb_smaller
     call snap_next_pos
-    lea ecx,[r14d + PF_N]
+    mov ecx,[g_pf_groups]
+    shl ecx,2
+    add ecx,r14d
     cmp ecx,eax
-    ja .pfb_lp4
+    ja .pfb_smaller
     mov byte [g_skip_head],1
     mov byte [g_cand_now],0
     lea rdi,[tok_hist+r14*4]
@@ -3626,11 +3668,22 @@ _start:
 %endif
     call qwen4_mtp_step
     inc r15d
-    cmp r15d,PF_N
+    mov eax,[g_pf_groups]
+    shl eax,2
+    cmp r15d,eax
     jb .pfb_mtp16
-    add r14d,PF_N
+    mov eax,[g_pf_groups]
+    shl eax,2
+    add r14d,eax
     call snap_check
     jmp .pfb_lp
+.pfb_smaller:
+    mov eax,[g_pf_groups]
+    shr eax,2
+    cmp eax,4
+    jb .pfb_lp4
+    mov [g_pf_groups],eax
+    jmp .pfb_try
 .pfb_lp4:
 %else
 .pfb_lp:

@@ -210,3 +210,7 @@ dense GEMM gets n_tiles = PF_GROUPS / 4 (the kernel already loops over tiles wit
 grouped-MoE scratch sits behind the group arenas (ST_TOTAL_SIZE grows to 896 MiB when PF_GROUPS is given on the command line; an assembly-time guard checks the fit).
 The profiler now has 512 one-KiB buckets per phase, so the grouped-MoE kernels (code slots >= 0x60000) get their own rows.
 Measured at PF_GROUPS=4 (profile of a 155-token prompt): grouped MoE 29% of wall, router GEMVs ~13%, hyper-connection kernels ~19%, dispatch overhead ~20% (39k dispatches).
+
+Note (0061): the pass size is a runtime value (`g_pf_groups`).  The prompt loop tries PF_GROUPS groups first, then /4 down to 4 groups (16 tokens), then the old 4-token path,
+so a build with a large PF_GROUPS no longer drops short prompts and tails onto the slow path.  PF_GROUPS must be a power of two >= 4.
+Measured before this (0060, fallback straight to the 4-token path): 64 tokens/pass 344-403 tok/s; 256 tokens/pass only 190 (prompts < 256 tokens) / 303 (435 tokens).
