@@ -2,6 +2,7 @@
 ; qwen4/kernels/k_scale_silu.asm - RDNA4 (gfx1201) silu(x*0.25) -> Q8_1!
 ; Kernarg (24B): { u64 out_q8_1, u64 in_f32, u32 N } (N=256)
 ; Launch: block_x = 256, grid_x = 256 (8 Wave32s = 8 Q8_1 blocks)
+; -DGROUPED (k_scale_silu_g): grid_x = G * 4 * 256, workgroup = group * 4 + tok, both buffers offset by group * kernarg[+0x70]
 ; ============================================================================
 bits 64
 %include "../../../../toolchain/rdna4_gfx12.inc"
@@ -12,7 +13,19 @@ times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = tok (0 for B=1, 0..3 for B=4)
     R4_S_LOAD_B128       4, 0, 0                    ; s[4:5]=out_q8_1, s[6:7]=in_f32
+%ifdef GROUPED
+    R4_S_LOAD_B32        20, 0, 0x70                ; group stride (bytes)
+%endif
     R4_S_WAIT_KMCNT      0
+%ifdef GROUPED
+    R4_S_LSHR_B32        26, 2, R_IMM(2)            ; group
+    R4_S_AND_B32         2, 2, R_IMM(3)             ; tok
+    R4_S_MUL_I32         26, 26, 20
+    R4_S_ADD_CO_U32      4, 4, 26
+    R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
+    R4_S_ADD_CO_U32      6, 6, 26
+    R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
+%endif
 
     ; Offset out_q8 by tok * 320, in_f32 by tok * 2048
     R4_S_MOV_B32_LIT     8, 320

@@ -126,6 +126,9 @@ INCBIN_K bk_delta128_b4, "build/k_delta128_b4.bin"
 INCBIN_K bk_conv4_b4,    "build/k_conv4_silu_b4.bin"
 INCBIN_K bk_gemv_q4_0,   "build/k_gemv_q4_0.bin"
 INCBIN_K bk_hc_comb_norm,"build/k_hc_comb_norm.bin"
+INCBIN_K bk_scale_silu_g, "build/k_scale_silu_g.bin"
+INCBIN_K bk_hc_pre_mix_g, "build/k_hc_pre_mix_g.bin"
+INCBIN_K bk_hc_comb_norm_g,"build/k_hc_comb_norm_g.bin"
 INCBIN_K bk_moe_gu_q4k,  "build/k_moe_gu_q4k.bin"
 INCBIN_K bk_moe_gu_q5k,  "build/k_moe_gu_q5k.bin"
 INCBIN_K bk_moe_gu_iq4xs,"build/k_moe_gu_iq4xs.bin"
@@ -3362,6 +3365,15 @@ pf_km_replay:
     je .batch
     cmp eax,KSLOT_GEMV_Q8_B4_FAST
     je .batch
+    mov edx,KSLOT_SCALE_SILU_G          ; group-batched variants of the small per-group kernels (group stride at kernarg +0x70)
+    cmp eax,KSLOT_SCALE_SILU
+    je .gbatch
+    mov edx,KSLOT_HC_PRE_MIX_G
+    cmp eax,KSLOT_HC_PRE_MIX
+    je .gbatch
+    mov edx,KSLOT_HC_COMB_NORM_G
+    cmp eax,KSLOT_HC_COMB_NORM
+    je .gbatch
     xor r12d,r12d               ; g
 .g_lp:
     mov eax,r12d
@@ -3389,6 +3401,20 @@ pf_km_replay:
     cmp ebp,r13d
     jb .i_lp
     jmp .done
+.gbatch:
+    mov rsi,[r10+8]             ; group 0's kernarg: the kernel adds group * stride to every per-group pointer
+    mov dword [rsi+0x70],PF_GRP_SPAN
+    mov eax,[r10+16]
+    imul eax,[g_pf_groups]      ; grid threads of all groups
+    mov edx,edx
+    mov rdi,[g_code_vram]
+    add rdi,rdx                 ; batched kernel slot
+    mov edx,eax
+    mov ecx,[r10+20]
+    mov r8d,[r10+24]
+    mov r9d,[r10+28]
+    call REAL_ENQ
+    jmp .i_next
 .batch:
     mov rsi,[r10+8]             ; group 0's kernarg (the other groups' differ only by group * PF_GRP_SPAN in y / x)
     mov eax,[r10+16]
@@ -4239,6 +4265,9 @@ _start:
     LOAD_K KSLOT_GQA_SPLIT,        bk_gqa_split
     LOAD_K KSLOT_GQA_COMBINE,      bk_gqa_combine
     LOAD_K KSLOT_GQA_SPLIT8,       bk_gqa_split8
+    LOAD_K KSLOT_SCALE_SILU_G,     bk_scale_silu_g
+    LOAD_K KSLOT_HC_PRE_MIX_G,     bk_hc_pre_mix_g
+    LOAD_K KSLOT_HC_COMB_NORM_G,   bk_hc_comb_norm_g
 %ifdef PLASM_LAYER_MAJOR
     LOAD_K KSLOT_GEMM_Q4_0_NT,     bk_gemm_q4_0_nt
 %ifdef PLASM_GROUPED_MOE

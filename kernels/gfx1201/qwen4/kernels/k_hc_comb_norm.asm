@@ -15,6 +15,8 @@
 ;   +0x30: u64 out_xn       (float[B, 4, 2048])
 ;   +0x38: u64 out_xn_q8    (Q8_1[B, 4, 2048], stride 2560B/stream)
 ; Launch: block_x = 256, grid_x = B * 4 * 256 (16*256 for B=4), lds_bytes = 1024
+; -DGROUPED (k_hc_comb_norm_g): grid_x = G * 16 * 256, workgroup = group * 16 + tok * 4 + c; every per-group buffer (not next_norm_w)
+; is offset by group * kernarg[+0x70]
 ; ============================================================================
 bits 64
 %include "../../../../toolchain/rdna4_gfx12.inc"
@@ -26,7 +28,25 @@ times (256 - 64) db 0
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = tgid (0..15)
     R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=res_hc, s[6:7]=blk, s[8:9]=inj, s[10:11]=shexp_out
     R4_S_LOAD_B256       12, 0, 32                  ; s[12:13]=shexp_gate, s[14:15]=norm_w, s[16:17]=out_xn, s[18:19]=out_q8
+%ifdef GROUPED
+    R4_S_LOAD_B32        24, 0, 0x70                ; group stride (bytes)
+%endif
     R4_S_WAIT_KMCNT      0
+%ifdef GROUPED
+    R4_S_LSHR_B32        25, 2, R_IMM(4)            ; group
+    R4_S_AND_B32         2, 2, R_IMM(15)
+    R4_S_MUL_I32         25, 25, 24
+    R4_S_ADD_CO_U32      4, 4, 25
+    R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
+    R4_S_ADD_CO_U32      6, 6, 25
+    R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
+    R4_S_ADD_CO_U32      8, 8, 25
+    R4_S_ADD_CO_CI_U32   9, 9, R_IMM(0)
+    R4_S_ADD_CO_U32      16, 16, 25
+    R4_S_ADD_CO_CI_U32   17, 17, R_IMM(0)
+    R4_S_ADD_CO_U32      18, 18, 25
+    R4_S_ADD_CO_CI_U32   19, 19, R_IMM(0)
+%endif
 
     ; tok = tgid >> 2, c = tgid & 3
     R4_S_LSHR_B32        20, 2, R_IMM(2)            ; s20 = tok (0..3)
@@ -61,6 +81,12 @@ times (256 - 64) db 0
     R4_S_OR_B32          30, 10, 11
     R4_S_CMP_EQ_U32      30, R_IMM(0)
     R4_S_CBRANCH_SCC1    .no_sh_setup
+%ifdef GROUPED
+    R4_S_ADD_CO_U32      10, 10, 25
+    R4_S_ADD_CO_CI_U32   11, 11, R_IMM(0)
+    R4_S_ADD_CO_U32      12, 12, 25
+    R4_S_ADD_CO_CI_U32   13, 13, R_IMM(0)
+%endif
     R4_S_LSHL_B32        22, 20, R_IMM(13)          ; tok * 8192
     R4_S_ADD_CO_U32      10, 10, 22
     R4_S_ADD_CO_CI_U32   11, 11, R_IMM(0)

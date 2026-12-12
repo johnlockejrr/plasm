@@ -397,3 +397,13 @@ and each walks ceil(n_tiles/S) consecutive token tiles (workgroup w -> row block
 exit).  The driver doubles S (up to 16, and never beyond the tile count) until the grid has >= 256 workgroups.  Weights are
 re-read S times, but neighbouring splits run concurrently and hit in L2/MALL.  Arithmetic per tile is unchanged (bit-identical).
 `test_gemm` covers shifts 1, 2 (with empty splits), 1 and 3.
+
+## 0086: group-batched small kernels in the kernel-major replay
+
+After 0085 the remaining per-group kernels (`k_scale_silu`, `k_hc_pre_mix`, `k_hc_comb_norm`: 6 dispatches per group per
+layer, 256 groups x 40 layers = ~60K tiny dispatches per 1024-token pass, a few microseconds of command-processor time each)
+are the bulk of the SEG_PRE / SEG_FFN_A / FFN tail stages.  `k_*_g` builds (`-DGROUPED`, wrappers that `%include` the
+plain source) take the group in the workgroup id (`wg = group * WPG + local`, WPG a power of two) and add
+`group * kernarg[+0x70]` to every per-group pointer (the weights pointer of `k_hc_comb_norm` and null optional pointers are
+left alone).  `pf_km_replay` issues ONE dispatch of group 0's record with the batched slot, `kernarg[+0x70] = PF_GRP_SPAN` and
+`grid * G` threads, exactly like the batched GEMVs.  The plain kernels (decode, serial prefill) are unchanged.

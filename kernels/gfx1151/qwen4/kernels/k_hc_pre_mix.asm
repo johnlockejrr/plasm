@@ -4,6 +4,7 @@
 ; Writes BOTH cur (f32) AND cur_q8 (Q8_1) in one pass!
 ; Kernarg (32B): { u64 cur, u64 xn, u64 gate, u64 cur_q8 }
 ; Launch: block_x = 256, grid_x = 2048 (8 workgroups of 256)
+; -DGROUPED (k_hc_pre_mix_g): grid_x = G * 8192, workgroup = group * 32 + tok * 8 + wg, all four buffers offset by group * kernarg[+0x70]
 ; ============================================================================
 bits 64
 %include "../../../../toolchain/rdna35_gfx1151.inc"
@@ -14,7 +15,23 @@ times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9
     R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=cur, s[6:7]=xn, s[8:9]=gate, s[10:11]=cur_q8
+%ifdef GROUPED
+    R4_S_LOAD_B32        20, 0, 0x70                ; group stride (bytes)
+%endif
     R4_S_WAIT_KMCNT      0
+%ifdef GROUPED
+    R4_S_LSHR_B32        26, 2, R_IMM(5)            ; group
+    R4_S_AND_B32         2, 2, R_IMM(31)
+    R4_S_MUL_I32         26, 26, 20
+    R4_S_ADD_CO_U32      4, 4, 26
+    R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
+    R4_S_ADD_CO_U32      6, 6, 26
+    R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
+    R4_S_ADD_CO_U32      8, 8, 26
+    R4_S_ADD_CO_CI_U32   9, 9, R_IMM(0)
+    R4_S_ADD_CO_U32      10, 10, 26
+    R4_S_ADD_CO_CI_U32   11, 11, R_IMM(0)
+%endif
 
     ; Support B=1 (grid=2048) and B=4 (grid=8192): tok = tgid >> 3, wg = tgid & 7
     R4_S_LSHR_B32        12, 2, R_IMM(3)            ; s12 = tok (0..3)
