@@ -1,7 +1,7 @@
 ; ============================================================================
 ; test_bin.asm - standalone KFD test for k_moe_bin (expert token binning).
 ; Reads build/bin_in.bin = 4 x u32 n_pairs, pad to 64 B, then 4 id arrays of 4096 u32 (see verify_bin.py),
-; runs the kernel once per case, writes build/bin_out.bin = 4 x 0xA000 bytes (first 0xA000 bytes of each out area).
+; runs the kernel once per case, writes build/bin_out.bin = 4 x 0xE000 bytes (first 0xE000 bytes of each out area).
 ; Run: python3 verify_bin.py --gen ; ./build/test_bin ; python3 verify_bin.py --check
 ; ============================================================================
 bits 64
@@ -12,7 +12,7 @@ extern kfd_init, kfd_alloc, kfd_dispatch, kfd_fini
 
 %define NCASE      4
 %define IN_BYTES   (64 + NCASE*16384)
-%define OUT_CASE   0xA000
+%define OUT_CASE   0xE000
 
 section .rodata
 p_in:  db 'build/bin_in.bin',0

@@ -13,7 +13,7 @@
 ;   topk_ids must be readable up to roundup(n_pairs, 256) entries (the tail is
 ;   never used).
 ; Launch: grid_x = block_x = 256, lds = 0x4400.
-; Out (u32 offsets, all relative to `out`; ~0xA100 B incl. dummy slot, the kernel also
+; Out (u32 offsets, all relative to `out`; ~0xE000 B incl. dummy slot, the kernel also
 ; writes a dummy word at +0x22000):
 ;   +0x0000 n_tiles          total padded rows / 16
 ;   +0x0004 total_rows       sum of padded counts
@@ -21,6 +21,7 @@
 ;   +0x0500 off[256]         first padded row of each expert (multiple of 16)
 ;   +0x0900 tile_expert[496] expert of tile t (rows 16t..16t+15)
 ;   +0x2000 list[7936]       pair index per padded row, 0xFFFFFFFF for padding
+;   +0xA000 rowmap[4096]     padded row of pair i (inverse of list; entries >= n_pairs untouched)
 ; ============================================================================
 bits 64
 %include "../../../../toolchain/rdna4_gfx12.inc"
@@ -35,6 +36,7 @@ times (256 - 64) db 0
     R4_V_LSHLREV_B32_E32 1, R_IMM(2), 0             ; v1 = tid * 4
     R4_V_MOV_B32_E32     7, R_IMM(1)                ; v7 = 1
     R4_V_MOV_B32_LIT     18, 0x20000                ; v18 = dummy store offset
+    R4_V_MOV_B32_LIT     25, 0x18000                ; v25 = dummy offset for the rowmap store (0xA000 + 0x18000 = 0x22000)
 
     ; ---- phase 1: ids -> LDS
     R4_S_LSHL_B32        15, R_IMM(1), R_IMM(8)     ; s15 = 256
@@ -115,6 +117,9 @@ times (256 - 64) db 0
     R4_V_LSHLREV_B32_E32 16, R_IMM(2), 17
     R4_V_CNDMASK_B32_E32 19, R_VSRC(18), 16         ; match ? addr : dummy
     R4_GLOBAL_STORE_B32  19, 20, 6, 0x2000
+    R4_V_MOV_B32_E32     29, 13                     ; v29 = i*4
+    R4_V_CNDMASK_B32_E32 30, R_VSRC(25), 29         ; match ? i*4 : dummy
+    R4_GLOBAL_STORE_B32  30, 17, 6, 0xA000          ; rowmap[i] = off + rank
     R4_V_CNDMASK_B32_E32 6, R_IMM(0), 7
     R4_V_ADD_NC_U32_E32  15, R_VSRC(6), 15
     R4_S_ADD_CO_U32      12, 12, R_IMM(1)

@@ -140,3 +140,10 @@ Measured (patch 0048, gfx1151): `k_moe_gu_q4k_grp` streams unique Q4_K weights a
   X = `k_quant_q8_1` over the padded H rows (flat K = rows*512 works as-is: row r, block b at (16r+b)*40), so no
   gather is needed; output `O[row][2048]` in padded-row order.  The router-weighted combine over the 8 slots of a token
   is a separate gather kernel (needs a pair->row map from `k_moe_bin`), deterministic (no atomics).
+
+Measured (patch 0049, gfx1151): `k_moe_dn_q5k_grp` streams unique Q5_K weights at 154 GB/s (N=256, 1.20 ms/layer)
+and 128 GB/s at N=512.  Gate/up + down together are about 2.8 ms per layer at N=256.
+
+* **P4c-2 `k_moe_combine`**: `k_moe_bin` also writes `rowmap[pair]` (padded row of each token/slot pair, +0xA000).
+  One workgroup per token gathers its 8 rows of `O` through the map and sums `w[slot] * O[row]` in fixed slot order
+  into `out[tok][2048]` (the layout `ACT_MOE_OUT` expects).  No atomics, so the result is bit-reproducible.

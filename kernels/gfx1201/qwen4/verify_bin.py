@@ -20,7 +20,8 @@ from pathlib import Path
 import numpy as np
 
 CASES = [6, 64, 256, 512]
-OUT_CASE = 0xA000
+OUT_CASE = 0xE000
+ROWMAP_OFF = 0xA000
 LIST_OFF, TILE_OFF, OFF_OFF, CNT_OFF = 0x2000, 0x900, 0x500, 0x100
 LIST_MAX = 7936
 
@@ -60,6 +61,9 @@ def oracle(n_pairs, ids):
         for r, i in enumerate(lists[e]):
             rows[off[e] + r] = i
     struct.pack_into("<%dI" % total, out, LIST_OFF, *rows)
+    for r, i in enumerate(rows):
+        if i != 0xFFFFFFFF:
+            struct.pack_into("<I", out, ROWMAP_OFF + 4 * i, r)
     return bytes(out)
 
 
