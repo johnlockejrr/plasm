@@ -8,11 +8,12 @@ set -u
 : "${MD:?export MD first}"; : "${GGUF:?export GGUF first}"
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BINS=${BINS:-/mnt/data/work/plasm-bins}
-BASE="-DPLASM_LAYER_MAJOR -DPLASM_GROUPED_MOE -DPLASM_KMAJOR -DPF_GROUPS=128"
+PFG=${PFG:-256}      # 4-token groups per pass (256 = 1024-token passes); skip binaries are named per PFG
+BASE="-DPLASM_LAYER_MAJOR -DPLASM_GROUPED_MOE -DPLASM_KMAJOR -DPF_GROUPS=$PFG"
 declare -A NAME=( [0]="nothing skipped" [1]="dense GEMMs" [2]="SEG_PRE" [4]="GDN recurrence" [8]="attention" \
                   [16]="FFN_A" [32]="router+topk (FFN_B)" [64]="grouped MoE" [128]="FFN_C tail" )
 for m in 0 1 2 4 8 16 32 64 128; do
-  bin=$BINS/qwen4_skip_$m
+  bin=$BINS/qwen4_skip${PFG}_$m
   if [ ! -x "$bin" ]; then
     ( cd "$ROOT/kernels/gfx1151/qwen4" && make clean >/dev/null 2>&1 && \
       make NASM_EXTRA="$BASE -DPLASM_PF_SKIP=$m" build/qwen4_kfd >/tmp/skip_build_$m.log 2>&1 && cp build/qwen4_kfd "$bin" ) \
