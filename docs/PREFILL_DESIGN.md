@@ -132,3 +132,11 @@ IQ4_XS in layers 0-7, Q5_K in 32-40; down Q5_K in 0-31 and 40, Q6_K in 32-39 (la
   waited for; double-buffering the weight stream is a tuning step once correctness is proven.
 * Next: quantise H to Q8_1 (N-parametric), grouped down kernels (Q5_K first, then Q6_K) with weighted scatter-add,
   then Q5_K and IQ4_XS gate/up variants.
+
+Measured (patch 0048, gfx1151): `k_moe_gu_q4k_grp` streams unique Q4_K weights at 189 GB/s (N=256, 256 experts, 259 tiles,
+1.59 ms per layer) and 164 GB/s at N=512; the loads alone take as long as the full kernel, math-only is 1.0 ms.
+
+* **P4c `k_moe_dn_q5k_grp`**: same skeleton for the down projection (Q5_K, K=512, 2048 output rows, 64 rows per WG).
+  X = `k_quant_q8_1` over the padded H rows (flat K = rows*512 works as-is: row r, block b at (16r+b)*40), so no
+  gather is needed; output `O[row][2048]` in padded-row order.  The router-weighted combine over the 8 slots of a token
+  is a separate gather kernel (needs a pair->row map from `k_moe_bin`), deterministic (no atomics).
