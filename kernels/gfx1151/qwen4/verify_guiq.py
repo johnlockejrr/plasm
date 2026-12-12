@@ -3,7 +3,7 @@
 
   python3 verify_guiq.py --gen | ./build/test_guiq | python3 verify_guiq.py --check | --selftest
 Same cases as verify_gu.py (A: N=40 / 12 experts, K=2048, I=512; B/C: N=256 / 512 over 256 experts, timing only) with
-IQ4_XS gate/up weights (176 B / super-block, 5th bit of sub-block s = bit s of qh[l]).
+IQ4_XS gate/up weights (136 B / super-block, see decode_w).
 """
 import argparse
 import re
@@ -82,8 +82,8 @@ def reference():
     N, E = CASE_A["N"], CASE_A["E"]
     ids = np.frombuffer(data, dtype=np.uint32, count=4096, offset=0x40)
     xb = np.frombuffer(data, dtype=np.uint8, count=NTOK_X * g.XROW, offset=FILE_X).reshape(NTOK_X, K // 32, 40)
-    wg = np.frombuffer(data, dtype=np.uint8, count=E * EXPB, offset=FILE_WG).reshape(E, I, NSB, 176)
-    wu = np.frombuffer(data, dtype=np.uint8, count=E * EXPB, offset=FILE_WU).reshape(E, I, NSB, 176)
+    wg = np.frombuffer(data, dtype=np.uint8, count=E * EXPB, offset=FILE_WG).reshape(E, I, NSB, 136)
+    wu = np.frombuffer(data, dtype=np.uint8, count=E * EXPB, offset=FILE_WU).reshape(E, I, NSB, 136)
     dx = xb[:N, :, 0:4].copy().view(np.float32).reshape(N, K // 32)
     sx = xb[:N, :, 4:8].copy().view(np.float32).reshape(N, K // 32)
     qx = xb[:N, :, 8:40].copy().view(np.int8).reshape(N, K // 32, 32)
