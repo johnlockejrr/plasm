@@ -127,6 +127,7 @@ INCBIN_K bk_conv4_b4,    "build/k_conv4_silu_b4.bin"
 INCBIN_K bk_gemv_q4_0,   "build/k_gemv_q4_0.bin"
 INCBIN_K bk_hc_comb_norm,"build/k_hc_comb_norm.bin"
 INCBIN_K bk_gemm_q8_0_nt,"build/k_gemm_q8_0_nt.bin"
+INCBIN_K bk_gemm_q5k_nt,"build/k_gemm_q5k_nt.bin"
 INCBIN_K bk_scale_silu_g, "build/k_scale_silu_g.bin"
 INCBIN_K bk_hc_pre_mix_g, "build/k_hc_pre_mix_g.bin"
 INCBIN_K bk_hc_comb_norm_g,"build/k_hc_comb_norm_g.bin"
@@ -923,6 +924,13 @@ run_hc_mix_q5k:
 ;   rdi = VA of the host-written embedding row (next prompt token), esi = pos, rdx = VA of the trunk hidden (h_in)
 ;   [g_mtp_base] = scratch base (this slot's ACT block; ACT_* are offsets from it)
 ; ----------------------------------------------------------------------------
+%ifdef PLASM_KMAJOR
+%ifdef PF_GROUPS
+%if PF_GROUPS >= 8
+%define EH_GEMM 1               ; pf_mtp_kv_rows rounds are multiples of 4 slots: the eh_proj GEMM tiles (4 slots x 4 streams) are full
+%endif
+%endif
+%endif
 qwen4_mtp_kv_rec:
     push rbx
     push r12
@@ -969,6 +977,23 @@ qwen4_mtp_kv_rec:
     mov [r9+0x10],rdx
     ENQ KSLOT_MTP_PACK_EH, 768, 256, 0, 2
 
+%ifdef EH_GEMM
+    ; 4. eh_proj (Q5_K: 2048 x 4096) for all 4 streams c=0..3 -> ACT_RES_HC: ONE recorded GEMM descriptor (the 4 streams = 4 tokens
+    ;    of a group, token stride 8192 B in y / 5120 B in x).  pf_km_replay merges the tokens (slots) of the round into 16-token
+    ;    tiles (4 slots x 4 streams), so the 5.8 MB of weights are read once per round instead of 4 times per token.
+    ALLOC_KA r9
+    lea rdx,[rbx+ACT_RES_HC]
+    mov [r9+0x00],rdx
+    mov rdx,[g_mtp_eh_proj]
+    mov [r9+0x08],rdx
+    lea rdx,[rbx+ACT_MTP_EH_Q8]
+    mov [r9+0x10],rdx
+    mov dword [r9+0x18],Q4_N_EMBD
+    mov dword [r9+0x1C],4096
+    mov dword [r9+0x20],8192
+    mov dword [r9+0x24],5120
+    ENQ KSLOT_GEMM_Q5K_NT, (32*128), 128, 2560, 1   ; (grid / block are recomputed at replay)
+%else
     ; 4. eh_proj (Q5_K: 2048 x 4096) for all 4 streams c=0..3 IN PARALLEL -> ACT_RES_HC!
     lea rdi,[rbx+ACT_RES_HC+0*8192]
     mov rsi,[g_mtp_eh_proj]
@@ -1001,6 +1026,8 @@ qwen4_mtp_kv_rec:
     mov r8d,4096
     xor r9d,r9d
     call run_gemv_q5k
+
+%endif
 
     ; 5. Layer 40 (Full Attention, state_idx=10, Q5_K dense weights!)
     lea r15,[g_layers + 40 * Q4Layer_size]
@@ -3364,6 +3391,10 @@ pf_km_replay:
     je .gemm8
     cmp eax,KSLOT_GEMV_Q8_B4_K256
     je .gemm8
+%ifdef EH_GEMM
+    cmp eax,KSLOT_GEMM_Q5K_NT
+    je .gemm5
+%endif
     cmp eax,KSLOT_GEMV_Q8_B4_FAST
     je .batch
     mov edx,KSLOT_SCALE_SILU_G          ; group-batched variants of the small per-group kernels (group stride at kernarg +0x70)
@@ -3460,6 +3491,65 @@ pf_km_replay:
     mov r9d,[r10+28]
     call REAL_ENQ
     jmp .i_next
+%ifdef EH_GEMM
+.gemm5:
+    ; MTP eh_proj (Q5_K, K = 4096): the recorded descriptor of each token (slot) of the round -> ONE WMMA GEMM over all of them
+    ; (slot = group of 4 streams = 4 GEMM tokens; a 16-token tile = 4 slots)
+    mov eax,[g_pf_groups]
+    test eax,3
+    jnz .g5_bad
+    shr eax,2                   ; 16-token tiles
+    mov rsi,[r10+8]             ; slot 0's descriptor
+    mov edx,[rsi+0x18]
+    add edx,63
+    shr edx,6                   ; row blocks
+    xor r9d,r9d                 ; split shift k
+    mov r8d,1                   ; S
+.g5_sp:
+    cmp edx,256
+    jae .g5_sp_done
+    cmp r9d,4
+    jae .g5_sp_done
+    lea ecx,[r8+r8]
+    cmp ecx,eax
+    ja .g5_sp_done
+    mov r8d,ecx
+    add edx,edx
+    inc r9d
+    jmp .g5_sp
+.g5_sp_done:
+    ALLOC_KA r11
+    mov [r11+0x34],r9d          ; split_shift
+    mov [r11+0x28],eax          ; n_tiles
+    mov rax,[rsi+0x00]
+    mov [r11+0x00],rax
+    mov rax,[rsi+0x08]
+    mov [r11+0x08],rax
+    mov rax,[rsi+0x10]
+    mov [r11+0x10],rax
+    mov eax,[rsi+0x18]
+    mov [r11+0x18],eax
+    mov eax,[rsi+0x1C]
+    mov [r11+0x1C],eax
+    mov eax,[rsi+0x20]
+    mov [r11+0x20],eax
+    mov eax,[rsi+0x24]
+    mov [r11+0x24],eax
+    mov dword [r11+0x2C],PF_GRP_SPAN
+    mov dword [r11+0x30],PF_GRP_SPAN
+    shl edx,7                   ; x 128 threads
+    mov rdi,[g_code_vram]
+    add rdi,KSLOT_GEMM_Q5K_NT
+    mov rsi,r11
+    mov ecx,128
+    mov r8d,2560
+    mov r9d,[r10+28]
+    call REAL_ENQ
+    jmp .i_next
+.g5_bad:
+    mov rdi,0xE0A3              ; a round of eh_proj slots that is not a multiple of 4
+    jmp fatal
+%endif
 .gbatch:
     mov rsi,[r10+8]             ; group 0's kernarg: the kernel adds group * stride to every per-group pointer
     mov dword [rsi+0x70],PF_GRP_SPAN
@@ -4325,6 +4415,7 @@ _start:
     LOAD_K KSLOT_GQA_COMBINE,      bk_gqa_combine
     LOAD_K KSLOT_GQA_SPLIT8,       bk_gqa_split8
     LOAD_K KSLOT_GEMM_Q8_0_NT,     bk_gemm_q8_0_nt
+    LOAD_K KSLOT_GEMM_Q5K_NT,      bk_gemm_q5k_nt
     LOAD_K KSLOT_SCALE_SILU_G,     bk_scale_silu_g
     LOAD_K KSLOT_HC_PRE_MIX_G,     bk_hc_pre_mix_g
     LOAD_K KSLOT_HC_COMB_NORM_G,   bk_hc_comb_norm_g

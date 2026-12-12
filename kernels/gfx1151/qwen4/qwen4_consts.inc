@@ -277,7 +277,8 @@ endstruc
 %define KSLOT_HC_PRE_MIX_G      0x72000     ; 4 KiB (group-batched k_hc_pre_mix)
 %define KSLOT_HC_COMB_NORM_G    0x73000     ; 8 KiB (group-batched k_hc_comb_norm)
 %define KSLOT_GEMM_Q8_0_NT      0x76000     ; 4 KiB (Q8_0 x Q8_1 WMMA GEMM for the hyper-connection low-rank projections)
-%define KSLOT_CODE_SIZE         0x77000     ; code arena
+%define KSLOT_GEMM_Q5K_NT       0x77000     ; 8 KiB (Q5_K x Q8_1 WMMA GEMM for the MTP eh_proj; 4.3 KiB on gfx1151)
+%define KSLOT_CODE_SIZE         0x79000     ; code arena
 %define KSLOT_KERNARG           0x4B000
 %define KSLOT_KERNARG_BASE  0x50000     ; 5632 * 128B = 704 KiB kernarg ring for B=6 async AQL
 %define KSLOT_KERNARG_STRIDE 128

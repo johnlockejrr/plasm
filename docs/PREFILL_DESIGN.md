@@ -419,3 +419,34 @@ offset term).  Weight rows are clamped to M-1 per lane, so M need not be a multi
 y_stride >= 4 * roundup(M, 64): 2048 B for M=260).  `pf_km_replay` turns the recorded K8192 / K256 GEMV dispatches into one
 GEMM for all tokens of the pass (falling back to the batched GEMV if the Y row would overflow).  The accumulation order
 differs from the GEMV (fp32 rounding only); `make test-gemm8` checks against a float64 reference.
+
+## 0088: masked padded-column stores in the Q8_0 GEMM
+
+`k_gemm_q8_0_nt` recomputes row M-1 for the padded rows (the weight rows are clamped) and used to store those padded
+columns too, which is only safe if the rest of the token's y row is free.  The stores are now masked with `exec`
+(`s90` = lane mask `row_base + col < M`, saved from the clamp compare), so only the M real columns are written.  This
+turned out not to be the cause of the small logit differences 0087 introduced (those are fp32 summation order, amplified by
+activation requantisation and router top-k flips; the output stayed closer to the reference than before).
+
+## 0089: Q5_K WMMA GEMM for the MTP eh_proj
+
+Each prompt token of a layer-major pass also runs the KV-only step of the MTP block (blk.40) so the MTP KV cache is filled
+(`qwen4_mtp_kv_rec` / `pf_mtp_kv_rows`).  Its biggest cost was `eh_proj` (Q5_K 2048 x 4096 = 5.8 MB) applied to the 4
+hyper-connection streams of every token as four separate GEMVs: 4 x 5.8 MB of weights per token, ~7800 `GEMV_Q5K` dispatches
+per 1000 tokens, ~80-100 ms of a ~840 ms prefill.
+
+`k_gemm_q5k_nt` is the Q5_K counterpart of the Q8_0 GEMM (same tiling, LDS X tile, token-tile split, clamped rows, masked
+stores).  A Q5_K super-block (256 elements, 176 B) is two K=128 halves of the loop.  Per sub-block j (32 elements) each lane
+rebuilds its 16 q values (0..31) in registers (`(qs >> 4*(j&1)) & 0x0F0F0F0F | ((qh >> j) & 1) << 4`, via a shifted
+`0x10101010` mask), the two K=16 WMMAs give the exact int32 dot, and the epilogue per element is
+`acc += (d*sc_j) * (d_x * dot) + (-dmin*m_j) * s_x` (`s_x` = the Q8_1 `d*sum(q)` field; the min term replaces the `-8*s_x` of
+Q4_0).  `sc_j`, `m_j` come from the 12 packed scale bytes with `v_bfe` (j < 4: 6-bit fields; j >= 4: nibble + two high bits
+borrowed from the first 8 bytes).  K must be a multiple of 256; `make test-gemm5` checks M=2048 K=4096 N=32 (the real shape),
+M=130 (clamped rows + the padded columns must stay untouched), M=64 K=256 and M=8192 K=256 with empty splits against a
+float64 ggml-layout reference.
+
+Engine: with `PF_GROUPS >= 8` (so the rounds of `pf_mtp_kv_rows` are multiples of 4 slots) `qwen4_mtp_kv_rec` records ONE
+descriptor per token for the 4 streams (token stride 8192 B in y, 5120 B in x) instead of four GEMVs;
+`pf_km_replay` (`.gemm5`) merges the descriptors of a round into a single GEMM: slot = group of 4 streams (stride
+`PF_GRP_SPAN`), 4 slots = one 16-token tile, split shift as in the Q4_0 / Q8_0 drivers.  The weights are read once per round
+of 8 tokens instead of 32 times.  `attn_k` / `attn_v` / the HC mix GEMVs of the MTP block are small and stay per token.
