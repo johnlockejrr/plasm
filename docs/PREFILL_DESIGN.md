@@ -195,3 +195,6 @@ Note (0056): the first hardware run of P4g died with SIGBUS.  The grouped kernel
 (IQ4_XS gate/up 8.7 KiB, Q4_K/Q5_K gate/up 6.8/7.8 KiB, Q5_K down 4.4 KiB); each slot was overwritten by the next kernel's upload, so layer 0
 (IQ4_XS) ran corrupted code.  Slots are now 12 KiB (gate/up) / 8 KiB (down) and main.asm has assembly-time guards (negative TIMES) that fail the
 build if a kernel outgrows its slot.
+
+Debug (0057): `-DPLASM_GMOE_STAGE=n` stops `pf_moe_grouped` after stage n (1 bin, 2 gate/up, 3 quantise, 4 down, 5 everything = default) to find
+which kernel hangs; stages below 5 produce wrong output and are for bisecting only.

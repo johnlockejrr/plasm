@@ -2936,6 +2936,9 @@ run_gemm_q4_0_nt:
 %define PF_SCR_H    0x24040000                               ; f32 [rows][512]
 %define PF_SCR_HQ   (PF_SCR_H + PF_ROWS_B*Q4_N_FF_EXP*4)     ; Q8_1 [rows][640 B]
 %define PF_SCR_O    (PF_SCR_HQ + ((PF_ROWS_B*640 + 0xFFFF) & ~0xFFFF))   ; f32 [rows][2048]
+%ifndef PLASM_GMOE_STAGE
+%define PLASM_GMOE_STAGE 5           ; debug: 1 = bin only, 2 = + gate/up, 3 = + quantise, 4 = + down, 5 = all (stages < 5 give wrong output)
+%endif
 pf_moe_grouped:
     ; 1. binning
     ALLOC_KA r9
@@ -2946,6 +2949,9 @@ pf_moe_grouped:
     mov dword [r9+0x10],(PF_N*8)
     mov dword [r9+0x14],15                  ; groups PF_GRP_SPAN (2^22) apart: shift 7 + 15
     ENQ KSLOT_MOE_BIN_GRP, 256, 256, 0x4400, 1
+%if PLASM_GMOE_STAGE < 2
+    ret
+%endif
 
     ; 2. gate/up + SwiGLU
     ALLOC_KA r9
@@ -2986,6 +2992,9 @@ pf_moe_grouped:
     mov r8d,5120
     mov r9d,1
     KFD_ENQ
+%if PLASM_GMOE_STAGE < 3
+    ret
+%endif
 
     ; 3. quantise H (all padded rows) to Q8_1
     lea rdi,[rbx+PF_SCR_HQ]
@@ -2993,6 +3002,9 @@ pf_moe_grouped:
     mov edx,(PF_ROWS_B*Q4_N_FF_EXP)
     mov r9d,1
     call run_quant_q8_1
+%if PLASM_GMOE_STAGE < 4
+    ret
+%endif
 
     ; 4. down
     ALLOC_KA r9
@@ -3026,6 +3038,9 @@ pf_moe_grouped:
     mov r8d,5120
     mov r9d,1
     KFD_ENQ
+%if PLASM_GMOE_STAGE < 5
+    ret
+%endif
 
     ; 5. weighted combine -> ACT_MOE_OUT of every group
     ALLOC_KA r9
