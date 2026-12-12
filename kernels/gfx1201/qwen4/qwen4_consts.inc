@@ -256,12 +256,12 @@ endstruc
 %define KSLOT_GQA_COMBINE       0x5E000     ; 4 KiB (split-KV GQA stage 2: merge partials + sigmoid(gate))
 %define KSLOT_GEMM_Q4_0_NT      0x5F000     ; 4 KiB (prefill: 16-token WMMA Q4_0 GEMM, PLASM_LAYER_MAJOR)
 %define KSLOT_MOE_BIN_GRP       0x60000     ; 4 KiB (prefill: expert binning, PLASM_GROUPED_MOE)
-%define KSLOT_MOE_GU_Q4K_GRP    0x61000     ; 8 KiB
-%define KSLOT_MOE_GU_Q5K_GRP    0x63000     ; 8 KiB
-%define KSLOT_MOE_GU_IQ4XS_GRP  0x65000     ; 8 KiB
-%define KSLOT_MOE_DN_Q5K_GRP    0x67000     ; 4 KiB
-%define KSLOT_MOE_DN_Q6K_GRP    0x68000     ; 8 KiB
-%define KSLOT_MOE_COMBINE_GRP   0x6A000     ; 4 KiB
+%define KSLOT_MOE_GU_Q4K_GRP    0x61000     ; 12 KiB (gfx1151 port: ~6.8 KiB)
+%define KSLOT_MOE_GU_Q5K_GRP    0x64000     ; 12 KiB (~7.8 KiB)
+%define KSLOT_MOE_GU_IQ4XS_GRP  0x67000     ; 12 KiB (~8.7 KiB)
+%define KSLOT_MOE_DN_Q5K_GRP    0x6A000     ; 8 KiB (~4.4 KiB)
+%define KSLOT_MOE_DN_Q6K_GRP    0x6C000     ; 8 KiB (~5 KiB)
+%define KSLOT_MOE_COMBINE_GRP   0x6E000     ; 4 KiB
 %define KSLOT_CODE_SIZE         0x70000     ; 448 KiB code arena
 %define KSLOT_KERNARG           0x4B000
 %define KSLOT_KERNARG_BASE  0x50000     ; 5632 * 128B = 704 KiB kernarg ring for B=6 async AQL

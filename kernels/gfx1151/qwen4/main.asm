@@ -169,6 +169,14 @@ INCBIN_K bk_moe_gu_iq4xs_grp,"build/k_moe_gu_iq4xs_grp.bin"
 INCBIN_K bk_moe_dn_q5k_grp,"build/k_moe_dn_q5k_grp.bin"
 INCBIN_K bk_moe_dn_q6k_grp,"build/k_moe_dn_q6k_grp.bin"
 INCBIN_K bk_moe_combine,"build/k_moe_combine.bin"
+; slot-size guards: a kernel larger than its KSLOT would be overwritten by the next one (negative TIMES = assembly error)
+times (0x1000 - bk_moe_bin_SZ) db 0
+times (0x3000 - bk_moe_gu_q4k_grp_SZ) db 0
+times (0x3000 - bk_moe_gu_q5k_grp_SZ) db 0
+times (0x3000 - bk_moe_gu_iq4xs_grp_SZ) db 0
+times (0x2000 - bk_moe_dn_q5k_grp_SZ) db 0
+times (0x2000 - bk_moe_dn_q6k_grp_SZ) db 0
+times (0x1000 - bk_moe_combine_SZ) db 0
 %endif
 %endif
 

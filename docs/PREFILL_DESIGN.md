@@ -190,3 +190,8 @@ Per layer the 16-token pass replaces the 4 x (expert dedup + gate/up + quantise 
 * The default and `PLASM_LAYER_MAJOR`-only builds are unchanged (SEG_FFN_B / SEG_FFN_C are now compositions of the new sub-macros).
 * Validate: `python3 -m plasm_serve.batchcheck` (logits vs the existing path; expect differences only at fp32 reassociation level because
   the combine sums the 8 slots in fixed order) and prefill tok/s.  Not yet exercised on hardware.
+
+Note (0056): the first hardware run of P4g died with SIGBUS.  The grouped kernels are larger than their code slots once ported to gfx1151
+(IQ4_XS gate/up 8.7 KiB, Q4_K/Q5_K gate/up 6.8/7.8 KiB, Q5_K down 4.4 KiB); each slot was overwritten by the next kernel's upload, so layer 0
+(IQ4_XS) ran corrupted code.  Slots are now 12 KiB (gate/up) / 8 KiB (down) and main.asm has assembly-time guards (negative TIMES) that fail the
+build if a kernel outgrows its slot.
