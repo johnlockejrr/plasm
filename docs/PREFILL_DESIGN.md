@@ -407,3 +407,15 @@ plain source) take the group in the workgroup id (`wg = group * WPG + local`, WP
 `group * kernarg[+0x70]` to every per-group pointer (the weights pointer of `k_hc_comb_norm` and null optional pointers are
 left alone).  `pf_km_replay` issues ONE dispatch of group 0's record with the batched slot, `kernarg[+0x70] = PF_GRP_SPAN` and
 `grid * G` threads, exactly like the batched GEMVs.  The plain kernels (decode, serial prefill) are unchanged.
+
+## 0087: Q8_0 WMMA GEMM for the hyper-connection low-rank projections
+
+The profile of the 1024-token engine (summed per-dispatch time) shows the two batched Q8_0 GEMVs of the hyper-connection
+mixes (`k_gemv_q8_b4_k8192`: down, M=260 K=8192; `k_gemv_q8_b4_k256`: up, M=8192 K=256) at ~110 ms, which together with
+`k_hc_comb_norm` / `k_hc_pre_mix` (bandwidth bound, ~40 ms each) is all of SEG_PRE + SEG_FFN_A.  The GEMV re-reads the 2 MB of
+weights from L2 once per 4-token group.  `k_gemm_q8_0_nt` (derived from `k_gemm_q4_0_nt`: same tiling, LDS X tile, token-tile
+split) reads them once per 16 tokens through int8 WMMA; the weights are loaded straight into the B operand (no unpack, no -8
+offset term).  Weight rows are clamped to M-1 per lane, so M need not be a multiple of 64 (the padded Y columns need
+y_stride >= 4 * roundup(M, 64): 2048 B for M=260).  `pf_km_replay` turns the recorded K8192 / K256 GEMV dispatches into one
+GEMM for all tokens of the pass (falling back to the batched GEMV if the Y row would overflow).  The accumulation order
+differs from the GEMV (fp32 rounding only); `make test-gemm8` checks against a float64 reference.

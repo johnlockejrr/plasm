@@ -30,10 +30,10 @@ KERNELS := k_gemv_q8 k_gemv_f32 k_gemv_bf16 k_gemv_q5k k_moe_q4k k_moe_q5k k_moe
            k_delta128_b4_fast k_gdn_norm_gate_q8 \
            k_lmhead_q4_0_b4_r128 k_lmhead_q4_0_b1_r128 k_argmax_partials \
            k_gqa_gate_fast k_gemv_q8_b4_k256 k_gemv_q8_b4_k8192 \
-           k_topk_s1 k_topk_s2 k_gqa_split k_gqa_combine k_gqa_split8 k_gemm_q4_0_nt k_moe_bin k_moe_gu_q4k_grp k_moe_dn_q5k_grp k_moe_combine k_moe_gu_q5k_grp k_moe_dn_q6k_grp k_moe_gu_iq4xs_grp k_scale_silu_g k_hc_pre_mix_g k_hc_comb_norm_g
+           k_topk_s1 k_topk_s2 k_gqa_split k_gqa_combine k_gqa_split8 k_gemm_q4_0_nt k_moe_bin k_moe_gu_q4k_grp k_moe_dn_q5k_grp k_moe_combine k_moe_gu_q5k_grp k_moe_dn_q6k_grp k_moe_gu_iq4xs_grp k_scale_silu_g k_hc_pre_mix_g k_hc_comb_norm_g k_gemm_q8_0_nt
 KERNEL_BINS := $(patsubst %,$(BUILD)/%.bin,$(KERNELS))
 
-.PHONY: all verify run clean test-topk test-gqa test-gqa8 test-gemm test-bin test-gu test-dn test-comb test-gu5 test-dn6 test-guiq
+.PHONY: all verify run clean test-topk test-gqa test-gqa8 test-gemm test-gemm8 test-bin test-gu test-dn test-comb test-gu5 test-dn6 test-guiq
 
 all: $(BUILD)/qwen4_kfd
 
@@ -127,6 +127,19 @@ test-gemm: $(BUILD)/test_gemm
 	python3 verify_gemm.py --gen
 	./$(BUILD)/test_gemm
 	python3 verify_gemm.py --check
+
+$(BUILD)/test_gemm8.o: test_gemm8.asm ../kfd_consts.inc $(BUILD)/k_gemm_q8_0_nt.bin | $(BUILD)
+	nasm $(NASMDEFS) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I.. -I. -f elf64 $< -o $@
+
+$(BUILD)/test_gemm8: $(BUILD)/test_gemm8.o $(BUILD)/kfd.o
+	ld -static -nostdlib -z noexecstack -o $@ $^
+
+# Standalone hardware test of the Q8_0 GEMM k_gemm_q8_0_nt (needs /dev/kfd)
+test-gemm8: $(BUILD)/test_gemm8
+	python3 verify_gemm8.py --selftest
+	python3 verify_gemm8.py --gen
+	./$(BUILD)/test_gemm8
+	python3 verify_gemm8.py --check
 
 $(BUILD)/test_bin.o: test_bin.asm ../kfd_consts.inc $(BUILD)/k_moe_bin.bin | $(BUILD)
 	nasm $(NASMDEFS) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I.. -I. -f elf64 $< -o $@

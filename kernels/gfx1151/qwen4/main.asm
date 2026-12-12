@@ -126,6 +126,7 @@ INCBIN_K bk_delta128_b4, "build/k_delta128_b4.bin"
 INCBIN_K bk_conv4_b4,    "build/k_conv4_silu_b4.bin"
 INCBIN_K bk_gemv_q4_0,   "build/k_gemv_q4_0.bin"
 INCBIN_K bk_hc_comb_norm,"build/k_hc_comb_norm.bin"
+INCBIN_K bk_gemm_q8_0_nt,"build/k_gemm_q8_0_nt.bin"
 INCBIN_K bk_scale_silu_g, "build/k_scale_silu_g.bin"
 INCBIN_K bk_hc_pre_mix_g, "build/k_hc_pre_mix_g.bin"
 INCBIN_K bk_hc_comb_norm_g,"build/k_hc_comb_norm_g.bin"
@@ -3360,9 +3361,9 @@ pf_km_replay:
     mov rax,[r10+0]
     sub rax,[g_code_vram]
     cmp eax,KSLOT_GEMV_Q8_B4_K8192
-    je .batch
+    je .gemm8
     cmp eax,KSLOT_GEMV_Q8_B4_K256
-    je .batch
+    je .gemm8
     cmp eax,KSLOT_GEMV_Q8_B4_FAST
     je .batch
     mov edx,KSLOT_SCALE_SILU_G          ; group-batched variants of the small per-group kernels (group stride at kernarg +0x70)
@@ -3401,6 +3402,64 @@ pf_km_replay:
     cmp ebp,r13d
     jb .i_lp
     jmp .done
+.gemm8:
+    ; hyper-connection low-rank projections (Q8_0 weights, K = 8192 / 256): one WMMA GEMM for all tokens of the pass
+    ; instead of one GEMV pass per 4-token group (the weights are re-read from L2 once per group by the GEMV)
+    mov rsi,[r10+8]             ; group 0's GEMV kernarg
+    mov eax,[rsi+0x18]
+    add eax,63
+    and eax,-64
+    shl eax,2                   ; the GEMM also writes the padded columns up to roundup(M, 64): they must fit in a token's y row
+    cmp eax,[rsi+0x20]
+    ja .batch
+    mov edx,[rsi+0x18]
+    add edx,63
+    shr edx,6                   ; row blocks
+    mov eax,[g_pf_groups]
+    shr eax,2                   ; 16-token tiles
+    xor r9d,r9d                 ; split shift k
+    mov r8d,1                   ; S
+.g8_sp:
+    cmp edx,256
+    jae .g8_sp_done
+    cmp r9d,4
+    jae .g8_sp_done
+    lea ecx,[r8+r8]
+    cmp ecx,eax
+    ja .g8_sp_done
+    mov r8d,ecx
+    add edx,edx
+    inc r9d
+    jmp .g8_sp
+.g8_sp_done:
+    ALLOC_KA r11
+    mov [r11+0x34],r9d          ; split_shift
+    mov [r11+0x28],eax          ; n_tiles
+    mov rax,[rsi+0x00]
+    mov [r11+0x00],rax
+    mov rax,[rsi+0x08]
+    mov [r11+0x08],rax
+    mov rax,[rsi+0x10]
+    mov [r11+0x10],rax
+    mov eax,[rsi+0x18]
+    mov [r11+0x18],eax
+    mov eax,[rsi+0x1C]
+    mov [r11+0x1C],eax
+    mov eax,[rsi+0x20]
+    mov [r11+0x20],eax
+    mov eax,[rsi+0x24]
+    mov [r11+0x24],eax
+    mov dword [r11+0x2C],PF_GRP_SPAN
+    mov dword [r11+0x30],PF_GRP_SPAN
+    shl edx,7                   ; x 128 threads
+    mov rdi,[g_code_vram]
+    add rdi,KSLOT_GEMM_Q8_0_NT
+    mov rsi,r11
+    mov ecx,128
+    mov r8d,2560
+    mov r9d,[r10+28]
+    call REAL_ENQ
+    jmp .i_next
 .gbatch:
     mov rsi,[r10+8]             ; group 0's kernarg: the kernel adds group * stride to every per-group pointer
     mov dword [rsi+0x70],PF_GRP_SPAN
@@ -4265,6 +4324,7 @@ _start:
     LOAD_K KSLOT_GQA_SPLIT,        bk_gqa_split
     LOAD_K KSLOT_GQA_COMBINE,      bk_gqa_combine
     LOAD_K KSLOT_GQA_SPLIT8,       bk_gqa_split8
+    LOAD_K KSLOT_GEMM_Q8_0_NT,     bk_gemm_q8_0_nt
     LOAD_K KSLOT_SCALE_SILU_G,     bk_scale_silu_g
     LOAD_K KSLOT_HC_PRE_MIX_G,     bk_hc_pre_mix_g
     LOAD_K KSLOT_HC_COMB_NORM_G,   bk_hc_comb_norm_g
