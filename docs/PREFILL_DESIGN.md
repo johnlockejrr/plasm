@@ -1,0 +1,87 @@
+# Large-batch prefill for qwen4 (Qwen4-35B-A3B Q4_K_M, Strix Halo gfx1151)
+
+Status: design. Baseline measured on hardware, 1035-token prompt: ~185 tok/s (4 tokens per pass, KV-only MTP rows).
+Target reference (Halogen, same model class): ~3,400 - 5,800 tok/s.
+
+## What the profile says (docs/PROFILING.md)
+
+| share of prefill wall | what |
+|---|---|
+| 42.5% | dense linears: Q4_0 B4 GEMV (attn/GDN projections, shared experts, LM head), BF16/F32 routers, PLE |
+| 35.7% | MoE experts (gate/up B128, down B128, router, dedup) |
+| 10.0% | hyper-connection kernels |
+| 4.8% / 4.4% | GDN conv+delta / attention |
+
+* Prefill at 6 tokens per pass (`MTP_K=5`) is only 8% faster than at 4 (200 vs 185 tok/s): the cost per pass grows with
+  the number of tokens, so nothing is amortised yet.
+* The B4 dense kernel assigns one workgroup to one output row and re-reads every token's Q8_1 activations for it
+  (~9 KB of activations against ~1.1 KB of weights per row at 4 tokens). It is cache-bound, not DRAM-bound, and gets
+  worse linearly with more tokens.
+
+## Why MoE sets the batch size
+
+With top-8 of 256 experts per token and N tokens per pass, the expected number of distinct experts per layer is
+`256 * (1 - (1 - 8/256)^N)`:
+
+| tokens per pass N | distinct experts / layer | expert bytes read per token | expert-only ceiling @215 GB/s |
+|---|---|---|---|
+| 4 | 31 | ~601 MB | ~360 tok/s |
+| 16 | 102 | ~502 MB | ~430 tok/s |
+| 64 | 222 | ~274 MB | ~790 tok/s |
+| 128 | 252 | ~155 MB | ~1,400 tok/s |
+| 256 | 256 | ~79 MB | ~2,700 tok/s |
+| 512 | 256 | ~39 MB | ~5,500 tok/s |
+
+Check against the hardware profile: at N=4 the expert-only ceiling is ~360 tok/s and the measured MoE category took 3,056 ms
+for 1,035 tokens = ~340 tok/s, so the MoE kernels already run at the memory limit; only a larger N can speed them up.
+
+(The ~20 GB total of all experts is derived from the measured Q4_K_M tensor sizes: 2,403 MB at 30.5 distinct experts.)
+
+Reading all experts once per pass costs ~94 ms at 215 GB/s, so the expert part alone allows ~1,400 tok/s at N=128,
+~2,700 at N=256 and ~5,400 at N=512. **Halogen-level prefill needs N >= 256 per pass and expert-grouped kernels**: the
+batch must be large enough that every expert's weights are read once and reused by all tokens routed to it.
+Dense weights are amortised much earlier (N around 32 - 64).
+
+## Architecture
+
+A second forward path, `qwen4_forward_prefill(tokens, n)`, N up to 256 (chunked), layer-major:
+
+1. Own activation arena sized for N tokens (the current activation block is sized for 6 tokens).
+2. Per layer, all N tokens move through each stage together:
+   * HC norm / mix / combine, conv4+SiLU: element-wise per token, grid scaled by N (kernels need N-parametric strides).
+   * GDN delta rule: the recurrence is sequential in tokens, parallel over heads (state is read and written once per pass,
+     so it amortises). Chunked (parallel scan) form is a later optimisation.
+   * Attention: `k_gqa_split` / `k_gqa_combine` already take `ntok` and a causal offset; reuse.
+   * Dense projections: **tiled GEMM** (R rows x N tokens per workgroup, K streamed through LDS, DP4A on Q4_0 x Q8_1).
+   * MoE: router for N tokens -> **bin tokens by expert** (histogram + scatter kernel, builds per-expert token lists)
+     -> **grouped GEMM per expert** (gate/up fused, then down) for Q4_K / Q5_K / Q6_K / IQ4_XS expert weights, one weight
+     pass per expert for all its tokens -> weighted scatter-add back.
+3. Only the last prompt token needs logits; MTP KV rows use the existing KV-only mode (batched over N later).
+4. The existing B=4 verify path is untouched (decode, prefix-cache tail, short prompts).
+
+Whether the GEMMs use DP4A or WMMA: gfx1151 has `v_dot4_i32_iu8` and the INT8 WMMA bridge (2 `v_permlanex16` + 4
+`v_cndmask` per WMMA, see kernels/gfx1151/README.md). Compute at N=256 is ~0.8 TMAC per pass of dense+expert work,
+well inside DP4A reach; start with DP4A (simple, exact), measure, and move the hot kernels to WMMA only if they are
+compute-bound.
+
+## Milestones (each is a patch with a hardware-checkable result)
+
+| # | milestone | check |
+|---|---|---|
+| P0 | this document + kernel inventory of everything that depends on `B_VERIFY` | review |
+| P1 | `k_gemm_q4_0_nt`: tiled Q4_0 x Q8_1 GEMM for N tokens (dense projections), standalone test vs host reference | test passes, GB/s and TMAC/s at N = 16/64/256 |
+| P2 | prefill arena + layer-major driver using P1 for the dense projections only (MoE/GDN/attention still per 4 tokens inside the driver) | logits match the current path (batchcheck); tok/s up |
+| P3 | N-parametric element-wise kernels (HC, conv, router, norm) | same, plus fewer dispatches per token |
+| P4 | MoE binning kernel + grouped GEMM for the Q4_K gate/up experts (the largest expert tensor) | standalone test, then end-to-end |
+| P5 | grouped GEMM for Q5_K / Q6_K / IQ4_XS and the down projections | end-to-end prefill at N=256 |
+| P6 | chunked GDN, batched MTP KV rows, tuning (tile sizes, LDS, WMMA where compute-bound) | profile-driven |
+
+Expected end state: roughly 6 - 9x today's prefill (1,000 - 1,500 tok/s) after P5, more after P6; each milestone is
+measured with `plasm_serve.batchcheck` (logits vs the current path, ttft) and the `PLASM_PROFILE` build.
+
+## Risks
+
+* All kernels are hand-assembled RDNA and verified on hardware only; every milestone needs a standalone test first
+  (pattern: `test_gqa.asm` + `verify_gqa_split.py`).
+* GDN delta-rule numerics: batching must keep the exact sequential recurrence; the chunked form is not bit-identical.
+* LDS/VGPR budgets decide tile sizes; expect iteration on hardware.
