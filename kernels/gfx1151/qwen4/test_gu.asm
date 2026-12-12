@@ -1,7 +1,7 @@
 ; ============================================================================
 ; test_gu.asm - standalone KFD test + benchmark: k_moe_bin -> k_moe_gu_q4k_grp (see verify_gu.py).
 ; Case A (N=40, 12 experts) -> build/gu_out.bin = bin output (0xA000 B) | H (0x200000 B)
-; Case B (N=256, 64 experts, zero weights): 10 timed dispatches of the grouped kernel per mode -> build/gu_time.bin
+; Case B (N=256, 256 experts, zero weights): 10 timed dispatches of the grouped kernel per mode -> build/gu_time.bin
 ;   = u64 ns (full) | u64 iterations | u64 workgroups | u64 ns (no math) | u64 ns (no W loads)
 ; Run: python3 verify_gu.py --gen ; ./build/test_gu ; python3 verify_gu.py --check
 ; ============================================================================
@@ -91,7 +91,7 @@ run_gu:
 
 _start:
     call kfd_init
-    mov rdi,0x8000000
+    mov rdi,0x16000000
     mov rsi,KFD_ALLOC_GTT_EXEC
     call kfd_alloc
     mov rbx,rax
@@ -116,7 +116,7 @@ _start:
     rep stosq
     lea rdi,[rbx+0x3000000]
     xor eax,eax
-    mov ecx,0x4800000 / 8
+    mov ecx,0x12000000 / 8
     rep stosq
 
     ; read input
@@ -179,13 +179,13 @@ _start:
     mov esi,[rbx+0x10010]
     call run_bin
     lea rdi,[rbx+0x3000000]
-    lea rsi,[rbx+0x5400000]
+    lea rsi,[rbx+0xC000000]
     call set_gu
     mov r13d,[rbx+0x1001C]
     mov [nwg],r13d
     mov eax,r13d
-    mov [rbx+0x7F00010],rax
-    mov qword [rbx+0x7F00008],NITER
+    mov [rbx+0x15F00010],rax
+    mov qword [rbx+0x15F00008],NITER
     xor r12d,r12d               ; mode 0 = full, 1 = no math, 2 = no W loads
 .mode_lp:
     mov [rbx+0x8040+0x3C],r12d
@@ -207,10 +207,31 @@ _start:
     jnz .store_t
     xor ecx,ecx
 .store_t:
-    mov [rbx+0x7F00000+rcx],rax
+    mov [rbx+0x15F00000+rcx],rax
     inc r12d
     cmp r12d,3
     jb .mode_lp
+
+    ; ---- case C: N=512 over 256 experts, full mode
+    lea rdi,[rbx+0x18040]
+    mov esi,[rbx+0x10020]
+    call run_bin
+    mov dword [rbx+0x8040+0x3C],0
+    mov r13d,[rbx+0x1002C]
+    mov edi,r13d
+    call run_gu
+    call now_ns
+    mov r14,rax
+    mov r15d,NITER
+.benchc:
+    mov edi,r13d
+    call run_gu
+    dec r15d
+    jnz .benchc
+    call now_ns
+    sub rax,r14
+    mov [rbx+0x15F00028],rax
+    mov [rbx+0x15F00030],r13
 
     mov edi,AT_FDCWD
     lea rsi,[p_time]
@@ -220,8 +241,8 @@ _start:
     syscall
     mov r12,rax
     mov edi,r12d
-    lea rsi,[rbx+0x7F00000]
-    mov edx,40
+    lea rsi,[rbx+0x15F00000]
+    mov edx,56
     mov eax,SYS_write
     syscall
     mov edi,r12d

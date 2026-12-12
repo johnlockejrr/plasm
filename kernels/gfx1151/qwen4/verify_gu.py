@@ -7,7 +7,8 @@
   python3 verify_gu.py --selftest   # oracle sanity only
 
 Case A (correctness): N=40 tokens, 12 experts, top-8 distinct, K=2048, I=512 (the real expert shape).
-Case B (bandwidth)  : N=256 tokens, 64 experts; the weights are never read back, only timed.
+Case B/C (bandwidth): N=256 / N=512 tokens over all 256 experts (the real prefill routing shape); the weights are
+never read back, only timed.
 Oracle: per sub-block (32 elements)  y += d*sc*dx*dot_int - dmin*m*sx, h = silu(gate) * up  (float64).
 """
 import argparse
@@ -24,9 +25,10 @@ NSB = K // 256                      # super-blocks per row
 ROWB = NSB * 144
 EXPB = I * ROWB
 XROW = (K // 32) * 40               # bytes per token row (Q8_1)
-NTOK_X = 256
+NTOK_X = 512
 CASE_A = dict(N=40, E=12)
-CASE_B = dict(N=256, E=64)
+CASE_B = dict(N=256, E=256)
+CASE_C = dict(N=512, E=256)
 FILE_X, FILE_WG, FILE_WU = 0x10000, 0x1F0000, 0x8F0000
 FILE_BYTES = FILE_WU + CASE_A["E"] * EXPB
 H_BYTES = 0x200000
@@ -104,11 +106,15 @@ def gen():
     rng = np.random.default_rng(20261212)
     Path("build").mkdir(exist_ok=True)
     blob = bytearray(FILE_BYTES)
-    hdr = struct.pack("<8I", CASE_A["N"] * 8, CASE_A["N"], CASE_A["E"], n_wg(**CASE_A),
-                      CASE_B["N"] * 8, CASE_B["N"], CASE_B["E"], n_wg(**CASE_B))
+    hdr = struct.pack("<12I", CASE_A["N"] * 8, CASE_A["N"], CASE_A["E"], n_wg(**CASE_A),
+                      CASE_B["N"] * 8, CASE_B["N"], CASE_B["E"], n_wg(**CASE_B),
+                      CASE_C["N"] * 8, CASE_C["N"], CASE_C["E"], n_wg(**CASE_C))
     blob[0:len(hdr)] = hdr
     blob[0x40:0x40 + 16384] = make_ids(rng, **CASE_A).tobytes()
-    blob[0x4040:0x4040 + 16384] = make_ids(rng, **CASE_B).tobytes()
+    ids_b = make_ids(rng, **CASE_B)
+    ids_c = make_ids(rng, **CASE_C)
+    blob[0x4040:0x4040 + 16384] = ids_b.tobytes()
+    blob[0x8040:0x8040 + 16384] = ids_c.tobytes()
     xb, _, _, _ = make_x(rng, NTOK_X)
     blob[FILE_X:FILE_X + xb.size] = xb.tobytes()
     wg = make_w(rng, CASE_A["E"]).tobytes()
@@ -172,11 +178,20 @@ def check():
     # timing
     t = Path("build/gu_time.bin")
     if t.exists():
-        ns, iters, n_wg_b, ns_nomath, ns_nowload = struct.unpack("<5Q", t.read_bytes()[:40])
-        w_bytes = CASE_B["E"] * 2 * EXPB
+        ns, iters, n_wg_b, ns_nomath, ns_nowload, ns_c, n_wg_c = struct.unpack("<7Q", t.read_bytes()[:56])
+        data = Path("build/gu_in.bin").read_bytes()
+
+        def stats(off, case):
+            ids = np.frombuffer(data, dtype=np.uint32, count=case["N"] * 8, offset=off)
+            cnt = np.bincount(ids, minlength=256)
+            return int((cnt > 0).sum()), int(((cnt + 15) // 16).sum())
+        eb, tb = stats(0x4040, CASE_B)
+        ec, tc = stats(0x8040, CASE_C)
         for label, v in (("full", ns), ("no math (loads only)", ns_nomath), ("no W loads (math only)", ns_nowload)):
-            print("bench N=%d E=%d %-24s %.3f ms / dispatch, %.1f GB/s of Q4_K weights (%d WGs)"
-                  % (CASE_B["N"], CASE_B["E"], label, v / iters / 1e6, w_bytes * iters / v, n_wg_b))
+            print("bench N=%d %-24s %.3f ms / dispatch, %.1f GB/s unique Q4_K weights (%d experts, %d tiles)"
+                  % (CASE_B["N"], label, v / iters / 1e6, eb * 2 * EXPB * iters / v, eb, tb))
+        print("bench N=%d %-24s %.3f ms / dispatch, %.1f GB/s unique Q4_K weights (%d experts, %d tiles)"
+              % (CASE_C["N"], "full", ns_c / iters / 1e6, ec * 2 * EXPB * iters / ns_c, ec, tc))
     print("PASS" if good else "FAIL")
     return 0 if good else 1
 
