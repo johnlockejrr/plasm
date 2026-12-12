@@ -2,8 +2,8 @@
 
 Run once against an engine built with -DPLASM_NO_BATCH_PREFILL (--save FILE), then against the normal build
 (--ref FILE).  For each prompt length it runs the prompt cold (no snapshots) and records the candidate logits of the
-first decode steps; --ref prints max|dlogit| and whether the top-1 token agrees.  A smooth growth with length is
-accumulated rounding; a jump at some length points at a position-dependent defect."""
+first decode steps; --ref prints max|dlogit| and whether the top-1 token agrees.  Only row 0 of decode step 1 is compared (it does not depend on the drafted tokens); the drafts are reported separately.
+To get a noise floor, also compare a -DPLASM_NO_BATCH_PREFILL build with KV_TYPE=f32 against one with KV_TYPE=f16."""
 import argparse
 import json
 
@@ -34,22 +34,23 @@ def main(argv=None):
         steps = []
 
         def trace(drafts, cands):
-            steps.append([(list(i), list(l)) for i, l in cands])
+            steps.append({"drafts": list(drafts), "cands": [(list(i), list(l)) for i, l in cands]})
 
         list(eng.generate(ids, p, 3, trace=trace, snap_positions=()))
         return steps
 
-    def diff(x, y, k):
-        if len(x) <= k or len(y) <= k:
-            return 0.0, True
-        worst, same = 0.0, True
-        for (xi, xl), (yi, yl) in zip(x[k], y[k]):
-            m = dict(zip(xi, xl))
-            worst = max([worst] + [abs(m[t] - l) for t, l in zip(yi, yl) if t in m])
-            same &= xi[0] == yi[0]
-        return worst, same
+    def row0(x, y, top=16):
+        """Step 1, row 0 (logits after the last prompt token: independent of the drafts).
+        Returns (max|dlogit| over the top candidates of x, max over all shared candidates, same top-1)."""
+        if not x or not y:
+            return 0.0, 0.0, True
+        (xi, xl), (yi, yl) = x[0]["cands"][0], y[0]["cands"][0]
+        mx, my = dict(zip(xi, xl)), dict(zip(yi, yl))
+        top_d = max([abs(mx[t] - my[t]) for t in xi[:top] if t in my] + [0.0])
+        all_d = max([abs(mx[t] - my[t]) for t in mx if t in my] + [0.0])
+        return top_d, all_d, xi[0] == yi[0]
 
-    print("%6s %6s | %s" % ("tokens", "n%4", "step1 max|d|  step2 max|d|  top1"))
+    print("%6s %6s | %s" % ("tokens", "n%4", "row0 top16 max|d|  row0 all max|d|  top1  drafts"))
     for r in [int(x) for x in a.repeats.split(",")]:
         for e in [int(x) for x in a.extra.split(",")]:
             text = "The quick brown fox jumps over the lazy dog. " * r + "word " * e + "What is 17 * 23? Answer briefly."
@@ -58,9 +59,9 @@ def main(argv=None):
             key = "%d_%d" % (r, e)
             res[key] = steps
             if ref is not None and key in ref:
-                d1, s1 = diff(steps, ref[key], 0)
-                d2, s2 = diff(steps, ref[key], 1)
-                print("%6d %6d | %9.4f %12.4f  %s" % (len(ids), len(ids) % 4, d1, d2, "same" if s1 and s2 else "DIFFERENT"))
+                d1, d2, s1 = row0(steps, ref[key])
+                sd = steps and ref[key] and steps[0]["drafts"] == ref[key][0]["drafts"]
+                print("%6d %6d | %12.4f %16.4f  %s  %s" % (len(ids), len(ids) % 4, d1, d2, "same" if s1 else "DIFF", "same" if sd else "differ"))
             else:
                 print("%6d %6d | recorded" % (len(ids), len(ids) % 4))
     eng.close()
