@@ -81,6 +81,7 @@ m_prof_w:       db 'PROFWALL ns=',0
 m_prof_k:       db ' tokens=',0
 m_prof_e:       db 'PROFEND',10,0
 m_prof_st:      db ' steps=',0
+m_prof_ph:      db ' ph=',0
 %endif
 s_opt_serve:    db '--serve',0
 
@@ -171,8 +172,9 @@ g_prof_t1:      resq 2
 g_prof_w0:      resq 2
 g_prof_tok:     resq 1
 g_prof_hdr:     resq 1
-g_prof_ns:      resq 384        ; per kernel slot (code offset >> 10): total ns, wall clock of enqueue + sync
-g_prof_cnt:     resq 384
+g_prof_phase:   resq 1          ; 0 = trunk / prefill / verify, 1 = inside qwen4_mtp_step (draft)
+g_prof_ns:      resq 768        ; per phase * 384 + kernel slot (code offset >> 10): total ns, wall clock of enqueue + sync
+g_prof_cnt:     resq 768
 %endif
 g_ka_ptr:       resq 1          ; bump pointer inside kernarg ring (reset per token/batch)
 g_state:        resq 1          ; 640 MiB VRAM_PUBLIC state + activations (7 x 64 MiB slots)
@@ -1399,6 +1401,9 @@ qwen4_mtp_step:
     push r13
     push r14
     push r15
+%ifdef PLASM_PROFILE
+    mov qword [g_prof_phase],1
+%endif
 
     mov r12d,edi                ; tok_id
     mov r13d,esi                ; pos
@@ -1837,6 +1842,9 @@ qwen4_mtp_step:
 
 .mtp_sync:
     call kfd_sync
+%ifdef PLASM_PROFILE
+    mov qword [g_prof_phase],0
+%endif
     test rax,rax
     js .mtp_err
 
@@ -3744,8 +3752,9 @@ prof_begin:                     ; start of the prefill window: clear the tables,
     PROF_SAVE
     lea rdi,[g_prof_ns]
     xor eax,eax
-    mov ecx,384*2
+    mov ecx,768*2
     rep stosq
+    mov qword [g_prof_phase],0
     lea rsi,[g_prof_w0]
     call prof_now
     mov qword [g_prof_on],1
@@ -3763,6 +3772,9 @@ prof_enqueue:                   ; drop-in for kfd_enqueue (same arguments and re
     jbe .ok
     mov eax,383
 .ok:
+    mov rcx,[g_prof_phase]
+    imul rcx,rcx,384
+    add rax,rcx
     mov [g_prof_idx],rax
     lea rsi,[g_prof_t0]
     call prof_now
@@ -3810,7 +3822,17 @@ prof_dump:                      ; end of a profiled window: edi = token count, r
     lea rdi,[m_prof_s]
     call kfd_print_str
     mov rdi,rbx
+    cmp rdi,384
+    jb .ph0
+    sub rdi,384
+.ph0:
     shl rdi,10
+    call kfd_print_hex64
+    lea rdi,[m_prof_ph]
+    call kfd_print_str
+    xor edi,edi
+    cmp rbx,384
+    setae dil
     call kfd_print_hex64
     lea rdi,[m_prof_n]
     call kfd_print_str
@@ -3826,7 +3848,7 @@ prof_dump:                      ; end of a profiled window: edi = token count, r
     call kfd_print_str
 .nx:
     inc ebx
-    cmp ebx,384
+    cmp ebx,768
     jb .lp
     lea rdi,[m_prof_w]
     call kfd_print_str

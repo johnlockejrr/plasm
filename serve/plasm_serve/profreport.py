@@ -35,9 +35,10 @@ def parse(text):
             parts = line.split()
             cur = {"rows": [], "wall": 0, "tokens": 0, "kind": parts[1] if len(parts) > 1 else "prefill"}
         elif cur is not None and line.startswith("PROF slot="):
-            m = re.match(r"PROF slot=([0-9a-f]+) n=([0-9a-f]+) ns=([0-9a-f]+)", line)
+            m = re.match(r"PROF slot=([0-9a-f]+)(?: ph=([0-9a-f]+))? n=([0-9a-f]+) ns=([0-9a-f]+)", line)
             if m:
-                cur["rows"].append(tuple(int(g, 16) for g in m.groups()))
+                slot, ph, n, ns = m.groups()
+                cur["rows"].append((int(slot, 16), int(n, 16), int(ns, 16), int(ph, 16) if ph else 0))
         elif cur is not None and line.startswith("PROFWALL"):
             m = re.match(r"PROFWALL ns=([0-9a-f]+) tokens=([0-9a-f]+)(?: steps=([0-9a-f]+))?", line)
             if m:
@@ -57,6 +58,7 @@ def name_of(names, slot):
 
 
 def category(name):
+    name = name.replace("draft:", "")
     for cat, keys in CATS[:-1]:
         if any(k in name for k in keys):
             return cat
@@ -64,7 +66,7 @@ def category(name):
 
 
 def report(block, names, out=sys.stdout):
-    rows = [(name_of(names, s), n, ns) for s, n, ns in block["rows"]]
+    rows = [(("draft:" if ph else "") + name_of(names, s), n, ns) for s, n, ns, ph in block["rows"]]
     wall, toks = block["wall"], block["tokens"]
     total = sum(ns for _, _, ns in rows)
     calls = sum(n for _, n, _ in rows)
@@ -80,6 +82,12 @@ def report(block, names, out=sys.stdout):
     if block.get("kind") == "decode" and steps:
         w("engine steps: %d -> %.2f tokens/step, %.1f ms/step wall, %.0f dispatches/step, %.2f ms/step outside dispatches (host + frontend round trip)\n" % (
             steps, toks / steps, wall / steps / 1e6, calls / steps, max(wall - total, 0) / steps / 1e6))
+    dr = sum(ns for nm, _, ns in rows if nm.startswith("draft:"))
+    dn = sum(n for nm, n, _ in rows if nm.startswith("draft:"))
+    if dr:
+        w("draft steps (qwen4_mtp_step): %d dispatches, %.1f ms (%.0f%% of wall)%s\n" % (
+            dn, dr / 1e6, 100.0 * dr / wall if wall else 0,
+            "; %.1f ms/step" % (dr / block["steps"] / 1e6) if block.get("steps") else ""))
     w("\n")
     w("%-26s %8s %10s %9s %8s %9s\n" % ("kernel", "calls", "total ms", "avg us", "% wall", "GPU est ms"))
     for name, n, ns in sorted(rows, key=lambda r: -r[2]):

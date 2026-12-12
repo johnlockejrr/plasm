@@ -22,6 +22,20 @@ TYPES = {0: (1, 4), 1: (1, 2), 2: (32, 18), 3: (32, 20), 6: (32, 22), 7: (32, 24
          24: (1, 1), 25: (1, 2), 26: (1, 4), 27: (1, 8), 28: (1, 8), 29: (256, 56), 30: (1, 2)}
 
 
+# The qwen4 engine repacks these Q8_0 trunk tensors (and output.weight) to Q4_0 at load time and converts the F32 routers to
+# BF16 (gguf_qwen4.asm step 6b / 7); the hc_* tensors stay Q8_0.  Only blk.0 .. blk.39 are repacked, not the MTP layer.
+REPACK_Q4_SUFFIXES = ("attn_qkv_gate.weight", "ssm_out.weight", "attn_q.weight", "attn_k.weight", "attn_v.weight",
+                      "attn_output.weight", "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight")
+Q8_0, F32, BF16 = 8, 0, 30
+
+
+def engine_type(name, t, layer, n_trunk):
+    """ggml type the engine actually streams for this tensor (after the load-time repack), plus a byte scale for F32 -> BF16."""
+    if t == Q8_0 and (name == "output.weight" or (layer is not None and layer < n_trunk and name.endswith(REPACK_Q4_SUFFIXES))):
+        return 2  # Q4_0
+    return t
+
+
 def tensor_bytes(dims, t):
     if t not in TYPES:
         raise ValueError("unknown ggml type %d" % t)
@@ -46,12 +60,16 @@ TYPE_NAMES = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 8:
 Q4_BYTES_PER_ELEM = 18 / 32.0   # Q4_0 (Q4_K is 144/256 = the same 0.5625)
 
 
-def breakdown(tensors, n_trunk=40, mtp_layer=40, n_used=8):
+def breakdown(tensors, n_trunk=40, mtp_layer=40, n_used=8, repack=True):
     """Bytes read per token for every tensor group (layer index removed) and ggml type: {(scope, group, type): [bytes, elements, count]}.
     Experts are scaled to the n_used experts a single token reads."""
     g = {}
     for name, dims, t in tensors:
         m = re.match(r"blk\.(\d+)\.(.*)", name)
+        if repack:
+            t = engine_type(m.group(2) if m else name, t, int(m.group(1)) if m else None, n_trunk)
+            if m and m.group(2) == "ffn_gate_inp.weight" and t == F32:
+                t = BF16
         if name == "output.weight":
             scope, grp = "head", "output.weight"
         elif m and int(m.group(1)) == mtp_layer:
@@ -90,12 +108,16 @@ def print_breakdown(g, out=sys.stdout, top=22):
         dense_q4 / 1e6, (dense - dense_q4) / 1e6, 100 * (dense - dense_q4) / tot))
 
 
-def analyse(tensors, n_trunk=40, n_used=8, mtp_layer=40, draft_head_mb=75.5):
+def analyse(tensors, n_trunk=40, n_used=8, mtp_layer=40, draft_head_mb=75.5, repack=True):
     """tensors: list of (name, dims, type).  Returns dict of byte counts."""
     a = {"trunk_dense": 0, "trunk_exp": 0, "n_expert": 0, "lm_head": 0, "mtp_dense": 0, "mtp_exp": 0, "skipped": 0}
     for name, dims, t in tensors:
-        b = tensor_bytes(dims, t)
         m = re.match(r"blk\.(\d+)\.(.*)", name)
+        if repack:
+            t = engine_type(m.group(2) if m else name, t, int(m.group(1)) if m else None, n_trunk)
+            if m and m.group(2) == "ffn_gate_inp.weight" and t == F32:
+                t = BF16
+        b = tensor_bytes(dims, t)
         if name == "output.weight":
             a["lm_head"] += b
         elif m:
@@ -141,15 +163,17 @@ def main(argv=None):
     ap.add_argument("--drafts", type=int, default=3)
     ap.add_argument("--mtp-layer", type=int, default=40)
     ap.add_argument("--n-used", type=int, default=8)
+    ap.add_argument("--as-stored", action="store_true", help="count the tensors as stored in the GGUF (no engine load-time repack)")
     ap.add_argument("--breakdown", action="store_true", help="also list the bytes per tensor group and type")
     a = ap.parse_args(argv)
     tensors = []
     for p in shards(a.gguf):
         tensors += read_tensor_infos(p)
-    an = analyse(tensors, n_trunk=a.mtp_layer, n_used=a.n_used, mtp_layer=a.mtp_layer)
+    an = analyse(tensors, n_trunk=a.mtp_layer, n_used=a.n_used, mtp_layer=a.mtp_layer, repack=not a.as_stored)
     parts = step_bytes(an, a.batch, a.drafts)
     total = sum(parts.values())
     w = sys.stdout.write
+    w("bytes as the engine reads them (%s)\n" % ("as stored in the GGUF" if a.as_stored else "after the load-time Q8_0 -> Q4_0 repack and F32 -> BF16 routers"))
     w("%d tensors from %d file(s); %d experts per layer, %d used per token\n\n" % (len(tensors), len(shards(a.gguf)), an["n_expert"], an["n_used"]))
     w("%-46s %10s %10s\n" % ("read per engine step (B=%d, K=%d)" % (a.batch, a.drafts), "MB", "ms @%.0f GB/s" % a.bw))
     for k, v in parts.items():
@@ -163,7 +187,7 @@ def main(argv=None):
     for tps in [float(x) for x in a.tokens_per_step.split(",")]:
         w("%-16.2f %9.0f t/s %9.0f t/s\n" % (tps, tps * 1e3 / ideal, tps * 1e3 / a.step_ms))
     if a.breakdown:
-        print_breakdown(breakdown(tensors, a.mtp_layer, a.mtp_layer, a.n_used))
+        print_breakdown(breakdown(tensors, a.mtp_layer, a.mtp_layer, a.n_used, repack=not a.as_stored))
 
 
 if __name__ == "__main__":

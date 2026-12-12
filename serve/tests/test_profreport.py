@@ -38,3 +38,15 @@ def test_profreport_decode_block():
     out = io.StringIO()
     profreport.report(blocks[1], {0x1C000: "GEMV_Q8_B4"}, out)
     assert "tokens/step" in out.getvalue() and "dispatches/step" in out.getvalue()
+
+
+def test_profreport_phases():
+    log = ("PROFBEGIN decode\nPROF slot=000000000001c000 ph=0000000000000000 n=0000000000000004 ns=0000000000100000\n"
+           "PROF slot=000000000001c000 ph=0000000000000001 n=0000000000000002 ns=0000000000200000\n"
+           "PROFWALL ns=0000000001000000 tokens=0000000000000008 steps=0000000000000002\nPROFEND\n")
+    b = profreport.parse(log)[0]
+    assert [r[3] for r in b["rows"]] == [0, 1]
+    out = io.StringIO()
+    profreport.report(b, {0x1C000: "GEMV_Q8_B4"}, out)
+    t = out.getvalue()
+    assert "draft:GEMV_Q8_B4" in t and "draft steps" in t
