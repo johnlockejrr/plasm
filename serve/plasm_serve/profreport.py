@@ -1,6 +1,6 @@
 """Turn the engine log of a -DPLASM_PROFILE build into a per-kernel table for the prefill phase.
 
-    python3 -m plasm_serve.profreport /tmp/engine.log [--last | --block N] [--consts PATH]
+    python3 -m plasm_serve.profreport /tmp/engine.log [--block N] [--consts PATH]
 
 Every dispatch in a profile build is followed by a sync, so each row is enqueue + GPU execution + sync latency.
 The smallest average over frequently called kernels is taken as the fixed per-dispatch cost and is shown separately,
@@ -91,7 +91,7 @@ def report(block, names, out=sys.stdout):
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("log")
-    ap.add_argument("--block", type=int, default=-1, help="which PROFBEGIN block (default: the last one)")
+    ap.add_argument("--block", type=int, default=-1, help="which PROFBEGIN block (default: the one that prefilled the most tokens)")
     ap.add_argument("--consts")
     a = ap.parse_args(argv)
     here = os.path.dirname(os.path.abspath(__file__))
@@ -105,7 +105,8 @@ def main(argv=None):
     blocks = parse(open(a.log, errors="replace").read())
     if not blocks:
         sys.exit("no PROFBEGIN/PROFEND block in %s (was the engine built with NASM_EXTRA=-DPLASM_PROFILE?)" % a.log)
-    report(blocks[a.block], load_names(consts))
+    block = blocks[a.block] if a.block >= 0 else max(blocks, key=lambda b: b["tokens"])
+    report(block, load_names(consts))
 
 
 if __name__ == "__main__":

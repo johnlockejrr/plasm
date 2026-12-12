@@ -261,8 +261,10 @@ print_u64:
 ; Preserves rbx, r12..r15
 %ifdef PLASM_PROFILE
 %define KFD_ENQ call prof_enqueue
+%define KFD_ENQ_TAIL jmp prof_enqueue
 %else
 %define KFD_ENQ call kfd_enqueue
+%define KFD_ENQ_TAIL jmp kfd_enqueue
 %endif
 %macro ENQ 5                    ; kslot, grid_x, block_x, lds_bytes, barrier
     mov rdi,[g_code_vram]
@@ -360,7 +362,7 @@ run_quant_q8_1:
     mov ecx,32
     xor r8d,r8d
     mov r9d,r10d
-    jmp kfd_enqueue
+    KFD_ENQ_TAIL
 
 ; Helper: call DP4A GEMV Q8 (rdi=y, rsi=W, rdx=x_q8_1, ecx=M, r8d=K, r9d=barrier)
 run_gemv_q8:
@@ -379,7 +381,7 @@ run_gemv_q8:
     mov ecx,32
     xor r8d,r8d
     mov r9d,r10d
-    jmp kfd_enqueue
+    KFD_ENQ_TAIL
 
 ; Helper: call GEMV F32 B=1 (rdi=y, rsi=W, rdx=x, ecx=M, r8d=K, r9d=barrier)
 run_gemv_f32:
@@ -399,7 +401,7 @@ run_gemv_f32:
     mov ecx,32
     xor r8d,r8d
     mov r9d,r10d
-    jmp kfd_enqueue
+    KFD_ENQ_TAIL
 
 ; Helper: call GEMV F32 Batched (reads W ONCE for B_VERIFY tokens!)
 ; rdi=y, rsi=W, rdx=x, ecx=M, r8d=K, r9d=barrier, eax=y_stride, r10d=x_stride
@@ -420,7 +422,7 @@ run_gemv_f32_b4:
     mov rsi,r11
     mov ecx,32
     xor r8d,r8d
-    jmp kfd_enqueue
+    KFD_ENQ_TAIL
 
 ; Helper: call Batched DP4A GEMV Q8 (reads W ONCE for B_VERIFY tokens!)
 ; rdi=y_base, rsi=W, rdx=x_q8_base, ecx=M, r8d=K, r9d=barrier, eax=y_stride, r10d=x_stride
@@ -448,19 +450,19 @@ run_gemv_q8_b4:
     add rdi,KSLOT_GEMV_Q8_B4_FAST
     mov ecx,64
     mov r8d,32
-    jmp kfd_enqueue
+    KFD_ENQ_TAIL
 .q8_k8192:
     shl edx,8                   ; M * 256 (8 Wave32s, b128, 0 K-loop for K=8192 hc_dn!)
     add rdi,KSLOT_GEMV_Q8_B4_K8192
     mov ecx,256
     mov r8d,128
-    jmp kfd_enqueue
+    KFD_ENQ_TAIL
 .q8_k256:
     shl edx,3                   ; (M / 4) * 32 = M * 8 (4 rows/Wave32, 0% idle lanes for K=256 hc_up!)
     add rdi,KSLOT_GEMV_Q8_B4_K256
     mov ecx,32
     xor r8d,r8d
-    jmp kfd_enqueue
+    KFD_ENQ_TAIL
 .q8_slow:
     shl edx,5
     add rdi,KSLOT_GEMV_Q8_B4
@@ -470,7 +472,7 @@ run_gemv_q8_b4:
 %endif
     mov ecx,32
     xor r8d,r8d
-    jmp kfd_enqueue
+    KFD_ENQ_TAIL
 
 ; Helper: call DP4A GEMV Q5_K (rdi=y, rsi=W_q5k, rdx=x_q8_1, ecx=M, r8d=K, r9d=barrier)
 run_gemv_q5k:
@@ -489,7 +491,7 @@ run_gemv_q5k:
     mov ecx,32
     xor r8d,r8d
     mov r9d,r10d
-    jmp kfd_enqueue
+    KFD_ENQ_TAIL
 
 ; Helper: call GEMV BF16 B=1 (rdi=y, rsi=W, rdx=x, ecx=M, r8d=K, r9d=barrier)
 run_gemv_bf16:
@@ -509,7 +511,7 @@ run_gemv_bf16:
     mov ecx,32
     xor r8d,r8d
     mov r9d,r10d
-    jmp kfd_enqueue
+    KFD_ENQ_TAIL
 
 ; Helper: call GEMV BF16 Batched (reads W_bf16 ONCE for B_VERIFY tokens!)
 run_gemv_bf16_b4:
@@ -529,7 +531,7 @@ run_gemv_bf16_b4:
     mov rsi,r11
     mov ecx,32
     xor r8d,r8d
-    jmp kfd_enqueue
+    KFD_ENQ_TAIL
 
 ; Helper: call DP4A Q4_0 x Q8_1 Batched (reads W_q4_0 ONCE for B_VERIFY tokens!)
 ; rdi=y_base, rsi=W_q4_0, rdx=x_q8_base, ecx=M, r8d=K, r9d=barrier, eax=y_stride, r10d=x_stride
@@ -553,7 +555,7 @@ run_gemv_q4_0_b4:
     add rdi,KSLOT_GEMV_Q4_0_B4_FAST
     mov ecx,64
     mov r8d,32
-    jmp kfd_enqueue
+    KFD_ENQ_TAIL
 .q4_slow:
     shl edx,5
     add rdi,KSLOT_GEMV_Q4_0_B4
@@ -563,7 +565,7 @@ run_gemv_q4_0_b4:
 %endif
     mov ecx,32
     xor r8d,r8d
-    jmp kfd_enqueue
+    KFD_ENQ_TAIL
 
 ; Helper: call DP4A Q4_0 x Q8_1 (rdi=y, rsi=W_q4_0, rdx=x_q8_1, ecx=M, r8d=K, r9d=barrier)
 run_gemv_q4_0:
@@ -582,7 +584,7 @@ run_gemv_q4_0:
     mov ecx,32
     xor r8d,r8d
     mov r9d,r10d
-    jmp kfd_enqueue
+    KFD_ENQ_TAIL
 
 ; Helper: call Deduplicated B=4 MoE Down-Reduce by quant type in eax
 ; rsi = kernarg_va, edx = grid_x, r9d = barrier
@@ -610,7 +612,7 @@ run_moe_dn_by_type:
 .go:
     mov ecx,32
     xor r8d,r8d
-    jmp kfd_enqueue
+    KFD_ENQ_TAIL
 
 ; Helper: call Fused MoE Gate+Up+SwiGLU by quant type in eax
 ; rsi = kernarg_va, edx = grid_x, r9d = barrier
@@ -647,7 +649,7 @@ run_moe_gu_by_type:
 .go:
     mov ecx,32
     xor r8d,r8d
-    jmp kfd_enqueue
+    KFD_ENQ_TAIL
 
 ; Helper: call MoE expert GEMV by quant type in eax
 ; rsi = kernarg_va, edx = grid_x, r9d = barrier
@@ -677,7 +679,7 @@ run_moe_by_type:
 .go:
     mov ecx,32
     xor r8d,r8d
-    jmp kfd_enqueue
+    KFD_ENQ_TAIL
 
 ; Helper: run_hc_mix(rdi = norm_w, rsi = down_w, rdx = up_w, ecx = down_M (260 or 256))
 ; Reads ACT_RES_HC -> writes ACT_CUR (2048) & ACT_HC_LO_INJ (260 or 256)
