@@ -198,3 +198,7 @@ build if a kernel outgrows its slot.
 
 Debug (0057): `-DPLASM_GMOE_STAGE=n` stops `pf_moe_grouped` after stage n (1 bin, 2 gate/up, 3 quantise, 4 down, 5 everything = default) to find
 which kernel hangs; stages below 5 produce wrong output and are for bisecting only.
+
+Debug (0059): `-DPLASM_GMOE_MASK=<bits>` (with `-DPLASM_GROUPED_MOE`) runs layer l through the grouped MoE iff bit l is set and through the old per-group
+path otherwise (mask 0 = all old, must reproduce the layer-major result exactly).  First hardware result of P4g: coherent output, top-1 identical at
+every length, prefill 290-298 tok/s vs 240-247 (+22%), but row-0 logit differences vs layer-major of 1-3, far above reassociation noise -> bisect by layer range.

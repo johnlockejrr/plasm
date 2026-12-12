@@ -3241,7 +3241,9 @@ qwen4_forward_prefill16:
     mov r10d,2560
     call run_gemm_q4_0_nt
 
-%ifdef PLASM_GROUPED_MOE
+%ifdef PLASM_GMOE_MASK
+    PF_FOR_GROUPS SEG_FFN_B             ; debug: the old path needs the dedup too
+%elifdef PLASM_GROUPED_MOE
     PF_FOR_GROUPS SEG_FFN_B_CORE
 %else
     PF_FOR_GROUPS SEG_FFN_B
@@ -3258,7 +3260,19 @@ qwen4_forward_prefill16:
     mov r10d,640
     call run_gemm_q4_0_nt
 
-%ifdef PLASM_GROUPED_MOE
+%ifdef PLASM_GMOE_MASK
+    ; debug: layer l uses the grouped MoE iff bit l of PLASM_GMOE_MASK is set, else the per-group path
+    mov rax,PLASM_GMOE_MASK
+    bt rax,r14
+    jnc .pf_old_moe
+    mov rbx,[g_pf_state]
+    call pf_moe_grouped
+    jmp .pf_moe_done
+.pf_old_moe:
+    PF_FOR_GROUPS SEG_FFN_C_MOE
+.pf_moe_done:
+    PF_FOR_GROUPS SEG_FFN_C_TAIL
+%elifdef PLASM_GROUPED_MOE
     mov rbx,[g_pf_state]
     call pf_moe_grouped
     PF_FOR_GROUPS SEG_FFN_C_TAIL
