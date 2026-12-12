@@ -32,7 +32,20 @@
 %define Q4_N_HEAD_KV            2
 %define Q4_HEAD_DIM             256
 %define Q4_ROPE_DIM             64
-%define Q4_MAX_SEQ              2048
+; Context length: a power of two, set with -DQ4_MAX_SEQ_LOG2=n (default 15 -> 32768 tokens).
+; The attention KV cache (fp32, 2 KV heads x 256, 11 attention layers incl. the MTP block)
+; costs 44 KiB per token position for K+V together: 32768 tokens = 1.4 GiB, 131072 = 5.5 GiB.
+; The cache lives in its own buffers (g_kv_k / g_kv_v), not inside the state BO.
+%ifndef Q4_MAX_SEQ_LOG2
+%define Q4_MAX_SEQ_LOG2         15
+%endif
+%define Q4_MAX_SEQ              (1 << Q4_MAX_SEQ_LOG2)
+%ifdef KV_F16
+%define KV_LAYER_SHIFT          (Q4_MAX_SEQ_LOG2 + 10)      ; bytes per layer = max_seq * 2 heads * 256 * 2 (half)
+%else
+%define KV_LAYER_SHIFT          (Q4_MAX_SEQ_LOG2 + 11)      ; bytes per layer = max_seq * 2 heads * 256 * 4 (float)
+%endif
+%define KV_TOTAL_BYTES          (11 << KV_LAYER_SHIFT)      ; per buffer (K or V)
 %define Q4_SSM_D_CONV           4
 %define Q4_SSM_D_STATE          128
 %define Q4_SSM_N_K_HEADS        16
@@ -107,8 +120,8 @@ endstruc
 %define ST_GDN_STATE        0x00000000  ; +0x0000000: 30 * 32 * 128 * 128 * 4 = 60 MiB
 %define ST_GDN_CONV         0x03C00000  ; +0x3C00000: 30 * 3 * 8192 * 4       = 2.88 MiB
 %define ST_PLE_CONV         0x03F00000  ; +0x3F00000: 9 * 8192 * 4            = 288 KiB
-%define ST_KV_K             0x1C000000  ; 11 * 2048 * 2 * 256 * 4 = 44 MiB (10 trunk + 1 MTP)
-%define ST_KV_V             0x1EC00000  ; 11 * 2048 * 2 * 256 * 4 = 44 MiB
+%define ST_KV_K             0x1C000000  ; UNUSED since the KV cache moved to g_kv_k (see Q4_MAX_SEQ_LOG2)
+%define ST_KV_V             0x1EC00000  ; UNUSED since the KV cache moved to g_kv_v
 
 ; Activation scratch buffers (starting at +0x22000000, sized for up to B=6 batch!)
 %define ACT_RES_HC          0x22000000  ; float[6 * 8192]   (192 KiB)
@@ -163,6 +176,11 @@ endstruc
 %define ACT_ARGMAX_VAL      0x22A00000  ; float[6 * 2048] (48 KiB: holds 4x1940 R=128 LM head partials!)
 %define ACT_ARGMAX_IDX      0x22A10000  ; u32[6 * 2048]   (48 KiB)
 %define ACT_ARGMAX_OUT      0x22A20000  ; u32[6]
+; GPU top-K candidate scratch (serve/sampling mode): per row 256 lists x 64 entries
+; Stage-1 top-K scratch is addressed per row at row * 0x40000 (enq_topk_rows), so each array spans 5 * 0x40000 + 64 KiB
+; (~1.31 MiB) for B_VERIFY = 6: the two arrays are 1.5 MiB apart so rows 4 and 5 of VAL do not run into IDX.
+%define ACT_TOPK_VAL        0x22B00000  ; float[256 * 64] per row, row stride 0x40000
+%define ACT_TOPK_IDX        0x22C80000  ; u32[256 * 64] per row, row stride 0x40000
 %define ST_TOTAL_SIZE       0x28000000  ; 640 MiB
 
 ; --- Executable Kernel & Kernarg GTT Arena (256 KiB = 0x40000) ---
@@ -214,6 +232,7 @@ endstruc
 %define KSLOT_HOST_EMB      0x30000     ; float[6 * 2048] (48 KiB) written by CPU
 %define KSLOT_HOST_PLE      0x3C000     ; float[6 * 2048] (48 KiB) written by CPU
 %define KSLOT_HOST_ARGMAX   0x48000     ; u32[6] read by CPU
+%define KSLOT_HOST_TOPK     0x20000     ; per row 0x400: f32 val[64] @+0, u32 idx[64] @+0x100 (arena, read by CPU)
 %define KSLOT_HC_UP_MIX_B4      0x49000     ; 4 KiB
 %define KSLOT_RTR_DEDUP_B4      0x4A000     ; 4 KiB
 %define KSLOT_MOE_GU_Q4K_B128   0x4C000     ; 4 KiB (B1: R=1 b128 Q4_K GU, 1.75x faster!)
@@ -231,8 +250,30 @@ endstruc
 %define KSLOT_GQA_GATE_FAST     0x58000     ; 4 KiB (VGPR-resident b128 GQA + sigmoid gate, 0 B LDS, 36 VGPRs)
 %define KSLOT_GEMV_Q8_B4_K256   0x59000     ; 4 KiB (4-row/Wave32 b128 Q8_0 B=4, K=256 hc_up, 0 B LDS)
 %define KSLOT_GEMV_Q8_B4_K8192  0x5A000     ; 4 KiB (8-wave b128 zero-K-loop Q8_0 B=4, K=8192 hc_dn, 128 B LDS)
+%define KSLOT_TOPK_S1           0x5B000     ; 4 KiB (serve: per-WG top-K, K <= 64)
+%define KSLOT_TOPK_S2           0x5C000     ; 4 KiB (serve: 256-way top-K merge)
+%define KSLOT_GQA_SPLIT         0x5D000     ; 4 KiB (split-KV GQA stage 1: per-128-position partial softmax, F16 KV only)
+%define KSLOT_GQA_COMBINE       0x5E000     ; 4 KiB (split-KV GQA stage 2: merge partials + sigmoid(gate))
+%define KSLOT_GEMM_Q4_0_NT      0x5F000     ; 4 KiB (prefill: 16-token WMMA Q4_0 GEMM, PLASM_LAYER_MAJOR)
 %define KSLOT_CODE_SIZE         0x60000     ; 384 KiB code arena
 %define KSLOT_KERNARG           0x4B000
 %define KSLOT_KERNARG_BASE  0x50000     ; 5632 * 128B = 704 KiB kernarg ring for B=6 async AQL
 %define KSLOT_KERNARG_STRIDE 128
 %define KSLOT_ARENA_SIZE    0x100000    ; 1 MiB
+
+; Split-KV ("flash-decoding") attention: used with the F16 KV cache unless -DPLASM_NO_SPLIT_ATTN.
+%ifdef KV_F16
+%ifndef PLASM_NO_SPLIT_ATTN
+%define SPLIT_ATTN 1
+%endif
+%endif
+%define ATTN_NCH_MAX            (1 << (Q4_MAX_SEQ_LOG2 - 7))                ; chunks of 128 positions
+%define ATTN_PART_O_BYTES       (64 * ATTN_NCH_MAX * 1024)                  ; 64 (token,head) ids x nch x 256 f32
+%define ATTN_PART_BYTES         (ATTN_PART_O_BYTES + 64 * ATTN_NCH_MAX * 8) ; + (m, l) pairs
+
+; Serve protocol / prefix cache
+%define REQ_HDR                 16
+%define REQ_EXT_MAX             64          ; extended request header: u32 n_snap (<= 8), u32 pos[n_snap]
+%define REQ_F_SNAP              2           ; request flags bit 1: extended header present
+%define SNAP_N                  6           ; prefix-cache snapshots (64 MiB each)
+%define SNAP_TOKSTRIDE          (Q4_MAX_SEQ*4)

@@ -1,0 +1,4 @@
+numpy
+regex
+jinja2
+aiohttp

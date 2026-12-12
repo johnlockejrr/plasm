@@ -1,0 +1,175 @@
+# Large-batch prefill for qwen4 (Qwen4-35B-A3B Q4_K_M, Strix Halo gfx1151)
+
+Status: design. Baseline measured on hardware, 1035-token prompt: ~185 tok/s (4 tokens per pass, KV-only MTP rows).
+Target reference (Halogen, same model class): ~3,400 - 5,800 tok/s.
+
+## What the profile says (docs/PROFILING.md)
+
+| share of prefill wall | what |
+|---|---|
+| 42.5% | dense linears: Q4_0 B4 GEMV (attn/GDN projections, shared experts, LM head), BF16/F32 routers, PLE |
+| 35.7% | MoE experts (gate/up B128, down B128, router, dedup) |
+| 10.0% | hyper-connection kernels |
+| 4.8% / 4.4% | GDN conv+delta / attention |
+
+* Prefill at 6 tokens per pass (`MTP_K=5`) is only 8% faster than at 4 (200 vs 185 tok/s): the cost per pass grows with
+  the number of tokens, so nothing is amortised yet.
+* The B4 dense kernel assigns one workgroup to one output row and re-reads every token's Q8_1 activations for it
+  (~9 KB of activations against ~1.1 KB of weights per row at 4 tokens). It is cache-bound, not DRAM-bound, and gets
+  worse linearly with more tokens.
+
+## Why MoE sets the batch size
+
+With top-8 of 256 experts per token and N tokens per pass, the expected number of distinct experts per layer is
+`256 * (1 - (1 - 8/256)^N)`:
+
+| tokens per pass N | distinct experts / layer | expert bytes read per token | expert-only ceiling @215 GB/s |
+|---|---|---|---|
+| 4 | 31 | ~601 MB | ~360 tok/s |
+| 16 | 102 | ~502 MB | ~430 tok/s |
+| 64 | 222 | ~274 MB | ~790 tok/s |
+| 128 | 252 | ~155 MB | ~1,400 tok/s |
+| 256 | 256 | ~79 MB | ~2,700 tok/s |
+| 512 | 256 | ~39 MB | ~5,500 tok/s |
+
+Check against the hardware profile: at N=4 the expert-only ceiling is ~360 tok/s and the measured MoE category took 3,056 ms
+for 1,035 tokens = ~340 tok/s, so the MoE kernels already run at the memory limit; only a larger N can speed them up.
+
+(The ~20 GB total of all experts is derived from the measured Q4_K_M tensor sizes: 2,403 MB at 30.5 distinct experts.)
+
+Reading all experts once per pass costs ~94 ms at 215 GB/s, so the expert part alone allows ~1,400 tok/s at N=128,
+~2,700 at N=256 and ~5,400 at N=512. **Halogen-level prefill needs N >= 256 per pass and expert-grouped kernels**: the
+batch must be large enough that every expert's weights are read once and reused by all tokens routed to it.
+Dense weights are amortised much earlier (N around 32 - 64).
+
+## Architecture
+
+A second forward path, `qwen4_forward_prefill(tokens, n)`, N up to 256 (chunked), layer-major:
+
+1. Own activation arena sized for N tokens (the current activation block is sized for 6 tokens).
+2. Per layer, all N tokens move through each stage together:
+   * HC norm / mix / combine, conv4+SiLU: element-wise per token, grid scaled by N (kernels need N-parametric strides).
+   * GDN delta rule: the recurrence is sequential in tokens, parallel over heads (state is read and written once per pass,
+     so it amortises). Chunked (parallel scan) form is a later optimisation.
+   * Attention: `k_gqa_split` / `k_gqa_combine` already take `ntok` and a causal offset; reuse.
+   * Dense projections: **tiled GEMM** (R rows x N tokens per workgroup, K streamed through LDS, DP4A on Q4_0 x Q8_1).
+   * MoE: router for N tokens -> **bin tokens by expert** (histogram + scatter kernel, builds per-expert token lists)
+     -> **grouped GEMM per expert** (gate/up fused, then down) for Q4_K / Q5_K / Q6_K / IQ4_XS expert weights, one weight
+     pass per expert for all its tokens -> weighted scatter-add back.
+3. Only the last prompt token needs logits; MTP KV rows use the existing KV-only mode (batched over N later).
+4. The existing B=4 verify path is untouched (decode, prefix-cache tail, short prompts).
+
+**Decision for P1: WMMA.** Whether the GEMMs use DP4A or WMMA: gfx1151 has `v_dot4_i32_iu8` and the INT8 WMMA bridge (2 `v_permlanex16` + 4
+`v_cndmask` per WMMA, see kernels/gfx1151/README.md). Compute at N=256 is ~0.8 TMAC per pass of dense+expert work,
+well inside DP4A reach; P1 reuses the existing hardware-verified WMMA Q4_0 kernel (16 tokens x 64 rows, X tile in LDS, exact int32 dots) and only adds the
+token-tile loop, which is the lowest-risk way to get a GEMM when kernels can only be tested on the user's GPU.
+Known limits of this first version: grid = M/64 workgroups only (small M under-fills the GPU), a workgroup re-reads its
+weights from L2 once per 16-token tile; tiling over tokens x rows in 2D and 32-token tiles are tuning steps after the first numbers.
+
+## How P2 reuses the existing 4-token code (decided after reading `forward_batch4`)
+
+`forward_batch4` is ~1,000 lines. Most of its stage kernels already take the token count from the grid
+(`k_hc_norm` groups, `k_hc_combine`, `k_hc_comb_norm`) or run per token (`%rep B_VERIFY`); only the MoE kernels
+(<= 8 tokens: per-expert token mask and slot nibbles are 4-bit packed in a u32) and the GDN conv/delta kernels (<= 6
+tokens, per-token state pointers in the kernarg) are really capped. So the prefill driver does not need new element-wise
+kernels. Instead:
+
+* The prefill arena is **group-major**: 4 consecutive copies of the normal activation block, one per 4-token group.
+  Running an existing stage for group g is then the existing code with `rbx` = arena + g * ACT_SPAN.
+* The layer body is split at the dense GEMM points; each chunk runs for groups 0..3 in order (GDN and PLE conv state is
+  sequential across groups, so the order is preserved), then one `k_gemm_q4_0_nt` call covers all 16 tokens.
+* The GEMM reads / writes tokens as `base + (t >> 2) * gstride + (t & 3) * stride` (kernarg `x_gstride`, `y_gstride`), so
+  group-major activations feed it without copies (this patch).
+* MoE stays per 4-token group until P4/P5, so P2 alone is capped by the MoE ceiling (~340 tok/s at 4 tokens per pass).
+  Its value is the dispatch-count and dense-layer savings plus a driver that P4/P5 plug into.
+
+## Milestones (each is a patch with a hardware-checkable result)
+
+| # | milestone | check |
+|---|---|---|
+| P0 | this document + kernel inventory of everything that depends on `B_VERIFY` | review |
+| P1 | `k_gemm_q4_0_nt`: the hardware-verified 16-token WMMA Q4_0 kernel with a token-tile loop inside each workgroup (N = 16 x n_tiles), standalone test `make test-gemm` | `verify_gemm.py --check` PASS on two shapes; ms, TMAC/s and W-stream GB/s at N=256 vs N=16 |
+| P2a | GEMM group strides (`x_gstride`, `y_gstride`) so group-major activations feed the GEMM; `make test-gemm` case C | PASS incl. untouched padding |
+| P2 (0043) | build flag `-DPLASM_LAYER_MAJOR`: `qwen4_forward_prefill16` (16 tokens = 4 groups, group-major arena at g_state + g * 4 MiB), per-group SEG_* stages + `k_gemm_q4_0_nt` for the 8 dense projections per layer (QKVZ/ssm_out or Q/K/V/attn_out, shared-expert gate/up/down) |
+| P2 (plan) | prefill arena + layer-major driver using P1 for the dense projections only (MoE/GDN/attention still per 4 tokens inside the driver) | logits match the current path (batchcheck); tok/s up |
+| P3 | N-parametric element-wise kernels (HC, conv, router, norm) | same, plus fewer dispatches per token |
+| P4 | MoE binning kernel + grouped GEMM for the Q4_K gate/up experts (the largest expert tensor) | standalone test, then end-to-end |
+| P5 | grouped GEMM for Q5_K / Q6_K / IQ4_XS and the down projections | end-to-end prefill at N=256 |
+| P6 | chunked GDN, batched MTP KV rows, tuning (tile sizes, LDS, WMMA where compute-bound) | profile-driven |
+
+Expected end state: roughly 6 - 9x today's prefill (1,000 - 1,500 tok/s) after P5, more after P6; each milestone is
+measured with `plasm_serve.batchcheck` (logits vs the current path, ttft) and the `PLASM_PROFILE` build.
+
+## Risks
+
+* All kernels are hand-assembled RDNA and verified on hardware only; every milestone needs a standalone test first
+  (pattern: `test_gqa.asm` + `verify_gqa_split.py`).
+* GDN delta-rule numerics: batching must keep the exact sequential recurrence; the chunked form is not bit-identical.
+* LDS/VGPR budgets decide tile sizes; expect iteration on hardware.
+
+## Layer-major prefill driver (patch 0043)
+
+Build: `make clean && make NASM_EXTRA=-DPLASM_LAYER_MAJOR` (MTP_K=3 only). The default build is byte-identical to before.
+The prompt loop tries a 16-token pass first (needs > 16 tokens left and no snapshot position inside the chunk), then the
+4-token pass, then single tokens. Differences from `forward_batch4`: embeddings and the layer-1 PLE staging are done per group
+(the host staging buffers hold 4 tokens, with a SYS-acquire no-op dispatch after the CPU writes), the kernarg ring is
+restarted after a `kfd_sync` at every layer, the HC-mix helpers keep the caller's rbx instead of reloading g_state.
+
+## Expert-grouped MoE (P4a / P4b)
+
+Expert quantisation of the target model (`python3 -m plasm_serve.experttypes`): gate/up Q4_K in layers 8-31,
+IQ4_XS in layers 0-7, Q5_K in 32-40; down Q5_K in 0-31 and 40, Q6_K in 32-39 (layer 40 = MTP layer).
+
+* **P4a `k_moe_bin`** (patch 0045, hardware PASS): one workgroup, thread e owns expert e and scans the pair ids in
+  LDS in order -> stable, deterministic lists, no atomics.  Output: counts, 16-padded offsets, tile->expert table,
+  padded pair-index lists (`0xFFFFFFFF` = padding).  Layout is documented in the kernel header.
+* **P4b `k_moe_gu_q4k_grp`**: one workgroup = (16-token tile, 64 intermediate rows); gate and up of the same rows
+  share the X tile, the result is `H[row][i] = silu(gate) * up` (f32, padded-row order) so the down kernel can read
+  contiguous 16-row tiles.  Q4_K sub-blocks (32 elements) line up with Q8_1 blocks:
+  `y += d*sc*dx*dot - dmin*m*sx`, dot = exact int32 from two `v_wmma_i32_16x16x16_iu8` (A = tokens from LDS,
+  B = this lane's 16 contiguous qs bytes; the k order inside a slab is permuted identically on both operands, and
+  the permutation is applied while storing X into LDS).  First version: all loads of a super-block are issued, then
+  waited for; double-buffering the weight stream is a tuning step once correctness is proven.
+* Next: quantise H to Q8_1 (N-parametric), grouped down kernels (Q5_K first, then Q6_K) with weighted scatter-add,
+  then Q5_K and IQ4_XS gate/up variants.
+
+Measured (patch 0048, gfx1151): `k_moe_gu_q4k_grp` streams unique Q4_K weights at 189 GB/s (N=256, 256 experts, 259 tiles,
+1.59 ms per layer) and 164 GB/s at N=512; the loads alone take as long as the full kernel, math-only is 1.0 ms.
+
+* **P4c `k_moe_dn_q5k_grp`**: same skeleton for the down projection (Q5_K, K=512, 2048 output rows, 64 rows per WG).
+  X = `k_quant_q8_1` over the padded H rows (flat K = rows*512 works as-is: row r, block b at (16r+b)*40), so no
+  gather is needed; output `O[row][2048]` in padded-row order.  The router-weighted combine over the 8 slots of a token
+  is a separate gather kernel (needs a pair->row map from `k_moe_bin`), deterministic (no atomics).
+
+Measured (patch 0049, gfx1151): `k_moe_dn_q5k_grp` streams unique Q5_K weights at 154 GB/s (N=256, 1.20 ms/layer)
+and 128 GB/s at N=512.  Gate/up + down together are about 2.8 ms per layer at N=256.
+
+* **P4c-2 `k_moe_combine`**: `k_moe_bin` also writes `rowmap[pair]` (padded row of each token/slot pair, +0xA000).
+  One workgroup per token gathers its 8 rows of `O` through the map and sums `w[slot] * O[row]` in fixed slot order
+  into `out[tok][2048]` (the layout `ACT_MOE_OUT` expects).  No atomics, so the result is bit-reproducible.
+
+Measured (patch 0050, gfx1151): `k_moe_combine` takes 61 us per layer at N=256 and 172 us at N=512 (bit-exact slot order);
+the new pair->row map in `k_moe_bin` is checked by `make test-bin`.
+
+* **P4d `k_moe_gu_q5k_grp`**: the gate/up kernel for the Q5_K layers (32-40): same skeleton, 176 B super-blocks,
+  16 B of `qh` per lane per matrix, bit s of qh folded into sub-block s (shared unpack with the Q5_K down kernel).
+  Uses 136 VGPRs (qh of the up matrix lives in v128..131).
+
+Measured (patch 0051, gfx1151): `k_moe_gu_q5k_grp` streams unique Q5_K weights at 201 GB/s (N=256, 1.84 ms/layer) and
+185 GB/s at N=512; the loads alone take 1.81 ms.  (The first PASS/FAIL run of `test-gu5` failed only because the
+harness's `IN_BYTES` was 64 KB short; the generators now check it against the .asm.)
+
+* **P4e `k_moe_dn_q6k_grp`**: grouped down GEMM for the Q6_K layers (32-39).  Q6_K has 16-element groups with signed
+  int8 scales and no min, so every 16-element group is one WMMA step (k = 16) with its own scale; X slabs are stored in
+  natural element order (slab is = elements 16*is..16*is+15 of the Q8_1 block).  The 6-bit values are rebuilt per byte
+  as ((nibble | hi2 << 4) + 0x60) ^ 0x80 = q6 - 32 (signed WMMA operand).  Super-blocks are 210 B, so the loads are
+  unaligned b64/b128.
+
+Measured (patch 0052, gfx1151): `k_moe_gu_q5k_grp` PASS (6e-07 of max), 199 GB/s at N=256; `k_moe_dn_q6k_grp` PASS (2.5e-07 of
+max), 135 GB/s at N=256 and 158 GB/s at N=512.
+
+* **P4f `k_moe_gu_iq4xs_grp`**: gate/up for the IQ4_XS layers (0-7).  136 B super-blocks, 6-bit scale per 32 elements, no min
+  term; the 4-bit codes index the non-linear `kvalues_iq4nl` table, looked up four at a time with two `v_perm_b32`
+  (entries 0..7 and 8..15, selector = nibble & 7) blended by bit 3 with `v_bfi_b32`.  Each sub-block is two chained WMMA
+  steps (low nibbles = elements 0..15, high nibbles = 16..31, X slabs in natural order).  ALU-heavier than the K-quants
+  (about 2x the instructions per sub-block), so this kernel is expected to be compute-bound.

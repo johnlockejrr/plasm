@@ -77,8 +77,17 @@
 %define PM4_EVENT_WRITE_CS_FLUSH    0xC0004600
 %define PM4_CS_PARTIAL_FLUSH_OFFLD  0x80000407
 %define PM4_ACQUIRE_MEM_HDR         0xC0065800
+; Experiments (nasm -DPLASM_GCR_BAR=0x... / -DPLASM_GCR_SYS=0x...) override the cache-control word
+%ifdef PLASM_GCR_BAR
+%define PM4_GCR_BAR_GFX12           PLASM_GCR_BAR
+%else
 %define PM4_GCR_BAR_GFX12           0x000101C0  ; SEQ_FORWARD|GLV_INV|GLK_INV|LOWER_WB
+%endif
+%ifdef PLASM_GCR_SYS
+%define PM4_GCR_SYS_GFX12           PLASM_GCR_SYS
+%else
 %define PM4_GCR_SYS_GFX12           0x0001C1C1  ; +GL2_WB|GL2_INV|GLI_INV
+%endif
 %define PM4_RELEASE_MEM_HDR         0xC0064900
 %define PM4_RELEASE_MEM_DW1         0x06600514  ; EOP_TS + GL2_WB|GL2_INV
 %define PM4_RELEASE_MEM_DW2         0x40000000  ; 64-bit immediate write to mem

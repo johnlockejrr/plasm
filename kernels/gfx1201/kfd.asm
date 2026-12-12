@@ -888,8 +888,10 @@ kfd_enqueue:
     je .emit_sys_acq
     cmp r9d,2
     je .emit_sys_bar_acq
+%ifndef PLASM_BAR_ALL                ; experiment: -DPLASM_BAR_ALL serialises every dispatch
     test r9d,r9d
     jz .no_bar
+%endif
 
     ; barrier_flag == 1: CS_PARTIAL_FLUSH + ACQUIRE_MEM(BAR)
     mov dword [rbx + rbp*4 + 0], PM4_EVENT_WRITE_CS_FLUSH

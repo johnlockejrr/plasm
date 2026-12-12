@@ -1,0 +1,49 @@
+# Profiling the qwen4 engine
+
+## Prefill (per-kernel table)
+
+Build the engine with the profiler and run any prompt through `--serve` (or the CLI):
+
+    cd kernels/gfx1151/qwen4
+    make clean && make NASM_EXTRA=-DPLASM_PROFILE
+
+The engine log then holds one `PROFBEGIN ... PROFEND` block per request (prefill only). Turn it into a table:
+
+    cd serve
+    python3 -m plasm_serve.profreport /tmp/engine.log          # the request that prefilled the most tokens
+
+Every dispatch in a profile build is followed by a `kfd_sync` and timed with `CLOCK_MONOTONIC`, so the build is
+slower than normal (prefill takes longer; only the ratios matter) and each row is enqueue + GPU time + sync latency.
+The report estimates the fixed per-dispatch cost from the cheapest frequently-called kernel and shows a "GPU est."
+column with it removed; "host/other" is wall time outside every dispatch.
+
+Combine with `-DPLASM_NO_BATCH_PREFILL` to profile the single-token prefill path.
+
+## Decode
+
+The same build also profiles the decode loop (one `PROFBEGIN decode` block per request). Report it with
+
+    python3 -m plasm_serve.profreport /tmp/engine.log --kind decode
+
+It prints tokens per engine step, wall ms per step, dispatches per step and the time per step outside any dispatch
+(host work plus the round trip to the Python frontend in serve mode).
+
+## Findings (Strix Halo, Qwen4-35B-A3B Q4_K_M, 1035-token prompt, 4-token batches, profile build)
+
+Wall 8.56 s in the profile build (about 6.1 s in the normal build, ~170 tok/s); 337k dispatches (325 per prompt token).
+
+| share of wall | category |
+|---|---|
+| 42.5% | linear layers (GEMV: Q4_0 B4 fast, BF16, Q5_K, Q8, F32; LM head) |
+| 35.7% | MoE experts and router (GU/DN B128 kernels dominate) |
+| 10.0% | hyper-connections |
+| 4.8% | GDN conv/delta |
+| 4.4% | attention (split-KV) |
+| 2.2% | copies and other |
+
+* Weight-reading kernels are ~78% of prefill: with 4 tokens per pass every pass re-reads the weights. Large-batch
+  prefill (more tokens per weight read, WMMA GEMM-style kernels, expert-grouped MoE) is the main lever.
+* The single-token MTP step that fills the blk.40 KV rows (one per prompt token) ran the whole layer (attention, FFN,
+  MoE) although only K and V are needed. Prompt positions now use `do_lm_head = 2` (KV only); build with
+  `-DPLASM_NO_MTP_KV_ONLY` for the old behaviour.
+* Each dispatch costs a few microseconds of fixed overhead; fewer, fatter dispatches help too.
