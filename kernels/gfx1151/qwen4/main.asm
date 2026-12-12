@@ -3258,9 +3258,28 @@ run_gemm_q4_0_nt:
     mov [r11+0x28],edx                  ; 16-token tiles
     mov dword [r11+0x2C],PF_GRP_SPAN    ; x_gstride
     mov dword [r11+0x30],PF_GRP_SPAN    ; y_gstride
-    mov dword [r11+0x34],0
+    ; Split the token tiles over S = 2^k workgroups per 64-row block (k <= 4, S <= tiles) until the grid has >= 256 WGs:
+    ; with M/64 WGs only (8..128 for the dense projections) most CUs idle and the rest run with too few waves to hide latency.
     mov edx,ecx
-    shr edx,6                           ; M / 64 workgroups
+    shr edx,6                           ; M / 64 workgroups, doubled per split step
+    mov eax,[g_pf_groups]
+    shr eax,2                           ; tiles
+    xor r9d,r9d                         ; k
+    mov r10d,1                          ; S
+.gsp_lp:
+    cmp edx,256
+    jae .gsp_done
+    cmp r9d,4
+    jae .gsp_done
+    lea r8d,[r10+r10]
+    cmp r8d,eax                         ; 2S > tiles: stop
+    ja .gsp_done
+    mov r10d,r8d
+    add edx,edx
+    inc r9d
+    jmp .gsp_lp
+.gsp_done:
+    mov [r11+0x34],r9d                  ; split_shift
     shl edx,7                           ; x 128 threads
     mov rdi,[g_code_vram]
     add rdi,KSLOT_GEMM_Q4_0_NT

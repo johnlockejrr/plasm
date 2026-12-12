@@ -387,3 +387,13 @@ The binning kernel is one workgroup that scans every pair three times; with one 
 cost ~1 ms per layer at 8192 pairs.  The count and scatter scans now issue 8 LDS reads per wait (unrolled; requires
 `n_pairs % 8 == 0`, always true: 8 pairs per token), and the scatter stores sit behind an `s_cbranch_vccz`: only the wave
 owning the expert of a pair stores (about 1 in 8 elements per wave).  Results are bit-identical (`make test-bin`).
+
+## 0085: dense GEMM token-tile split
+
+`k_gemm_q4_0_nt` launched only M/64 workgroups (8..128 for the dense projections), each walking all token tiles of the
+pass: on a 40-CU GPU most CUs idled and the others ran with 1-3 waves per SIMD, too few to hide latency (dense GEMMs were
+209 ms of a 948 ms 985-token prefill).  Kernarg +0x34 is now `split_shift`: S = 2^shift workgroups share one 64-row block
+and each walks ceil(n_tiles/S) consecutive token tiles (workgroup w -> row block w >> shift, split w & (S-1); empty splits
+exit).  The driver doubles S (up to 16, and never beyond the tile count) until the grid has >= 256 workgroups.  Weights are
+re-read S times, but neighbouring splits run concurrently and hit in L2/MALL.  Arithmetic per tile is unchanged (bit-identical).
+`test_gemm` covers shifts 1, 2 (with empty splits), 1 and 3.

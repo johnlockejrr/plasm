@@ -19,11 +19,12 @@
 ;   +0x28: u32 n_tiles      (N / 16, >= 1)
 ;   +0x2C: u32 x_gstride    (bytes between 4-token X groups; 4 * x_stride = contiguous)
 ;   +0x30: u32 y_gstride    (bytes between 4-token Y groups; 4 * y_stride = contiguous)
-;   +0x34: u32 pad
+;   +0x34: u32 split_shift  (S = 2^split_shift workgroups share one 64-row block, each doing ceil(n_tiles/S) consecutive token tiles;
+;                        0 = one workgroup walks all tiles).  Workgroup w -> row block w >> shift, split w & (S-1).
 ;   Token t of the whole batch sits at base + (t >> 2) * gstride + (t & 3) * stride, so activations
 ;   kept as consecutive 4-token groups (the B=4 engine layout) can be fed without copying.
 ;
-; Launch: block_x = 128 (4 Wave32s = 64 output rows / WG), grid_x = (M / 64) * 128, lds_bytes = 2560
+; Launch: block_x = 128 (4 Wave32s = 64 output rows / WG), grid_x = (M / 64) * S * 128, lds_bytes = 2560
 ; ============================================================================
 bits 64
 %define R35_WMMA 1
@@ -176,6 +177,34 @@ times (256 - 64) db 0
     R4_S_LOAD_B64        22, 0, 40                  ; s22=n_tiles, s23=x_gstride
     R4_S_LOAD_B64        36, 0, 48                  ; s36=y_gstride (s37 = pad)
     R4_S_WAIT_KMCNT      0
+
+    ; --- Token-tile split: s2 = row block, s45 = first tile of this WG, s22 = number of tiles of this WG ---
+    R4_S_LSHL_B32        46, R_IMM(1), 37           ; S = 1 << shift
+    R4_S_SUB_CO_U32      47, 46, R_IMM(1)           ; S - 1
+    R4_S_AND_B32         48, 2, 47                  ; split index
+    R4_S_LSHR_B32        2, 2, 37                   ; row block
+    R4_S_ADD_CO_U32      49, 22, 47
+    R4_S_LSHR_B32        49, 49, 37                 ; tiles per split = ceil(n_tiles / S)
+    R4_S_MUL_I32         45, 48, 49                 ; first tile
+    R4_S_CMP_LT_U32      45, 22
+    R4_S_CBRANCH_SCC1    .has_tiles
+    R4_S_ENDPGM
+.has_tiles:
+    R4_S_SUB_CO_U32      50, 22, 45                 ; tiles left
+    R4_S_CMP_LT_U32      50, 49
+    R4_S_CBRANCH_SCC0    .full_split
+    R4_S_MOV_B32         49, 50
+.full_split:
+    R4_S_MUL_I32         51, 45, 23                 ; first tile x x_gstride ...
+    R4_S_LSHL_B32        51, 51, R_IMM(2)           ; ... x 4 groups per tile = X byte offset of the first tile
+    R4_S_ADD_CO_U32      8, 8, 51
+    R4_S_ADD_CO_CI_U32   9, 9, R_IMM(0)
+    R4_S_MUL_I32         52, 45, 36
+    R4_S_LSHL_B32        52, 52, R_IMM(2)           ; Y byte offset of the first tile
+    R4_S_ADD_CO_U32      4, 4, 52
+    R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
+    R4_S_MOV_B32         22, 49                     ; tiles of this WG
+
     R4_S_MUL_I32         35, 12, R_IMM(3)           ; s35 = 3 * y_stride
     R4_S_SUB_CO_U32      35, 36, 35                 ; s35 = y_gstride - 3 * y_stride (step across a group border)
 

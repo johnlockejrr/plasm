@@ -31,6 +31,7 @@ section .bss
 ts:   resq 2
 gx:   resd 1
 gy:   resd 1
+gsp:  resd 1                 ; split_shift of the next dispatch
 
 section .text
 global _start
@@ -77,13 +78,16 @@ set_args:
     shl r11d,4                  ; 4 * y_stride = 16 * M
 .gy_set:
     mov [rax+0x30],r11d
-    mov dword [rax+0x34],0
+    mov r11d,[gsp]
+    mov [rax+0x34],r11d
     ret
 
 ; run_gemm: ecx=M (kernarg already set) -> dispatch
 run_gemm:
     mov edx,ecx
     shr edx,6                   ; M/64 workgroups
+    mov ecx,[gsp]
+    shl edx,cl                  ; * S splits
     shl edx,7                   ; * 128 threads
     lea rdi,[rbx+0x0000]
     lea rsi,[rbx+0x8000]
@@ -141,6 +145,7 @@ _start:
     mov ecx,512
     mov r8d,2048
     mov r9d,4
+    mov dword [gsp],1
     call set_args
     mov ecx,512
     call run_gemm
@@ -152,6 +157,7 @@ _start:
     mov ecx,128
     mov r8d,4096
     mov r9d,2
+    mov dword [gsp],2            ; 4 splits for 2 tiles: two workgroups per row block exit at once
     call set_args
     mov ecx,128
     call run_gemm
@@ -165,6 +171,7 @@ _start:
     mov ecx,128
     mov r8d,2048
     mov r9d,2
+    mov dword [gsp],1
     call set_args
     mov ecx,128
     call run_gemm
@@ -178,6 +185,7 @@ _start:
     mov ecx,8192
     mov r8d,2048
     mov r9d,16
+    mov dword [gsp],3
     call set_args
     mov ecx,8192
     call run_gemm               ; warm-up
@@ -200,6 +208,7 @@ _start:
     mov ecx,8192
     mov r8d,2048
     mov r9d,1
+    mov dword [gsp],0
     call set_args
     mov ecx,8192
     call run_gemm
