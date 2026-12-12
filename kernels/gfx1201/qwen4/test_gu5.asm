@@ -11,7 +11,7 @@ default rel
 
 extern kfd_init, kfd_alloc, kfd_dispatch, kfd_fini
 
-%define IN_BYTES   19267584
+%define IN_BYTES   19333120
 %define OFF_BIN    0x1300000
 %define OFF_H      0x1400000
 %define NITER      10

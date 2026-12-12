@@ -154,3 +154,13 @@ the new pair->row map in `k_moe_bin` is checked by `make test-bin`.
 * **P4d `k_moe_gu_q5k_grp`**: the gate/up kernel for the Q5_K layers (32-40): same skeleton, 176 B super-blocks,
   16 B of `qh` per lane per matrix, bit s of qh folded into sub-block s (shared unpack with the Q5_K down kernel).
   Uses 136 VGPRs (qh of the up matrix lives in v128..131).
+
+Measured (patch 0051, gfx1151): `k_moe_gu_q5k_grp` streams unique Q5_K weights at 201 GB/s (N=256, 1.84 ms/layer) and
+185 GB/s at N=512; the loads alone take 1.81 ms.  (The first PASS/FAIL run of `test-gu5` failed only because the
+harness's `IN_BYTES` was 64 KB short; the generators now check it against the .asm.)
+
+* **P4e `k_moe_dn_q6k_grp`**: grouped down GEMM for the Q6_K layers (32-39).  Q6_K has 16-element groups with signed
+  int8 scales and no min, so every 16-element group is one WMMA step (k = 16) with its own scale; X slabs are stored in
+  natural element order (slab is = elements 16*is..16*is+15 of the Q8_1 block).  The 6-bit values are rebuilt per byte
+  as ((nibble | hi2 << 4) + 0x60) ^ 0x80 = q6 - 32 (signed WMMA operand).  Super-blocks are 210 B, so the loads are
+  unaligned b64/b128.

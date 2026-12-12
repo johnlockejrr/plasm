@@ -97,7 +97,8 @@ WMMA_CALL_RE = re.compile(r"^([ \t]*)R4_V_WMMA_I32_16X16X16_I8([ \t]+)(\d+),[ \t
 WMMA_BASE_REGS = {"k_head_screen": (3, 45), "k_gemv_q4_0": (2, 55), "k_gemm_q4_0": (2, 55),
                   "k_moe_gu_q4k_grp": (2, 55),
                   "k_moe_dn_q5k_grp": (2, 55),
-                  "k_moe_gu_q5k_grp": (2, 55)}
+                  "k_moe_gu_q5k_grp": (2, 55),
+                  "k_moe_dn_q6k_grp": (2, 55)}
 WMMA_BASE_DEFAULT = (5, 1)       # exl3 kernels: v5 = A base, v1 = lane id
 
 
@@ -128,7 +129,7 @@ def port_wmma(s: str, name: str) -> str:
     base, lane = WMMA_BASE_REGS[fam] if fam else WMMA_BASE_DEFAULT
     cm = re.search(r"\(lane & (\d+)\) \* 16", s)
     mask = int(cm.group(1)) if cm else 15
-    if fam in ("k_gemv_q4_0", "k_gemm_q4_0", "k_moe_gu_q4k_grp", "k_moe_dn_q5k_grp", "k_moe_gu_q5k_grp"):
+    if fam in ("k_gemv_q4_0", "k_gemm_q4_0", "k_moe_gu_q4k_grp", "k_moe_dn_q5k_grp", "k_moe_gu_q5k_grp", "k_moe_dn_q6k_grp"):
         mask = 15
     if mask not in (7, 15):
         raise SystemExit(f"{name}: unexpected A row mask {mask}")

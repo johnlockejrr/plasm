@@ -6,6 +6,7 @@ Same cases as verify_gu.py (A: N=40 / 12 experts, K=2048, I=512; B/C: N=256 / 51
 Q5_K gate/up weights (176 B / super-block, 5th bit of sub-block s = bit s of qh[l]).
 """
 import argparse
+import re
 import struct
 import sys
 from pathlib import Path
@@ -63,6 +64,8 @@ def gen():
     rng = np.random.default_rng(20261215)
     Path("build").mkdir(exist_ok=True)
     blob = bytearray(FILE_BYTES)
+    want = int(re.search(r"%define\s+IN_BYTES\s+(\d+)", Path("test_gu5.asm").read_text()).group(1))
+    assert want == len(blob), "IN_BYTES in test_gu5.asm (%d) != generated file size (%d)" % (want, len(blob))
     hdr = struct.pack("<12I", CASE_A["N"] * 8, CASE_A["N"], CASE_A["E"], g.n_wg(**CASE_A),
                       CASE_B["N"] * 8, CASE_B["N"], CASE_B["E"], g.n_wg(**CASE_B),
                       CASE_C["N"] * 8, CASE_C["N"], CASE_C["E"], g.n_wg(**CASE_C))
