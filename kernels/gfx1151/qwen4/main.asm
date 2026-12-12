@@ -1963,75 +1963,12 @@ hc_b4_body:
 ;   - Saves post-L39 ACT_RES_HC[0..3] -> ACT_H_TRUNK[0..3]!
 ;   - Writes 4 predicted next tokens into [g_arena + KSLOT_HOST_ARGMAX] (u32[4])!
 ; ============================================================================
-qwen4_forward_batch4:
-    push rbx
-    push r12
-    push r13
-    push r14
-    push r15
-
-    mov r12,rdi                 ; &toks[4]
-    mov r13d,esi                ; base_pos
-    mov rbx,[g_state]
-
-    ; Reset per-batch kernarg cursor
-    mov rax,[g_arena]
-    add rax,KSLOT_KERNARG_BASE
-    mov [g_ka_ptr],rax
-
-    ; 1. Host-side embeddings & PLE lookups for all B_VERIFY tokens
-    xor r14d,r14d               ; t = 0..B_VERIFY-1
-.b4_emb:
-    mov edi,[r12+r14*4]
-    mov rsi,r14
-    shl rsi,13                  ; t * 8192
-    add rsi,[g_arena]
-    add rsi,KSLOT_HOST_EMB
-    call qwen4_embed_token
-
-    lea rdi,[tok_hist]
-    lea esi,[r13d+r14d]
-    mov rdx,r14
-    shl rdx,13
-    add rdx,[g_arena]
-    add rdx,KSLOT_HOST_PLE
-    call qwen4_ple_lookup
-
-    inc r14d
-    cmp r14d,B_VERIFY
-    jb .b4_emb
-
-    ; 2. Compute B_VERIFY target slot bases (cur_slot + 1..B_VERIFY) % ST_N_SLOTS + k_init_hc!
-    mov ecx,[g_cur_slot]
-    xor r8d,r8d
-.init_slots:
-    inc ecx
-    cmp ecx,ST_N_SLOTS
-    jb .sl_ok
-    xor ecx,ecx
-.sl_ok:
-    mov [g_b4_slots+r8*4],ecx
-    mov rax,rcx
-    shl rax,26                  ; slot * 64 MiB (0x04000000)
-    add rax,rbx
-    mov [g_b4_bases+r8*8],rax
-    inc r8d
-    cmp r8d,B_VERIFY
-    jb .init_slots
-
-    mov rax,[g_arena]
-    ALLOC_KA r9
-    lea rdx,[rbx+ACT_RES_HC]
-    mov [r9+0x00],rdx
-    lea rdx,[rax+KSLOT_HOST_EMB]
-    mov [r9+0x08],rdx
-    ENQ KSLOT_INIT_HC, (B_VERIFY*Q4_N_EMBD), 256, 0, 2
-
-    ; 3. Loop over all 40 transformer layers
-    xor r14d,r14d
-    lea r15,[g_layers]
-
-.b4_layer_lp:
+; ============================================================================
+; forward_batch4 stage macros (pure refactor: expanded in the original order inside qwen4_forward_batch4).
+; Each works on ONE 4-token group whose activations are at rbx + ACT_*; r14d = layer, r15 = layer record.
+; The dense Q4_0 projections between them stay in the caller (GEMV here, GEMM in the prefill driver).
+; ============================================================================
+%macro SEG_PLE 0   ; Layer-1 PLE / Engram for the 4-token group whose activations live at rbx+ACT_*
     ; --- Layer 1 PLE / Engram (B_VERIFY tokens) ---
     cmp r14d,1
     jne .b4_skip_ple
@@ -2167,6 +2104,9 @@ qwen4_forward_batch4:
 %endrep
 
 .b4_skip_ple:
+%endmacro
+
+%macro SEG_PRE 0   ; pre-attention HC mix -> ACT_CUR_Q8 of the group
     ; --- Pre-Attention Batched HC Mix (layers >= 2 skip k_hc_norm via fused k_hc_comb_norm!) ---
     mov rdi,[r15+Q4Layer.hc_attn_norm]
     mov rsi,[r15+Q4Layer.hc_attn_down_inject]
@@ -2179,21 +2119,9 @@ qwen4_forward_batch4:
 .b4_pre_attn_fused:
     call run_hc_mix_b4_after_norm
 .b4_pre_attn_done:
+%endmacro
 
-    cmp dword [r15+Q4Layer.is_full_attn],0
-    jne .b4_full_attn
-
-    ; === Gated DeltaNet (B = 4) ===
-    ; ONE batched QKVZ (Q4_0: 12288 x 2048) + ONE batched BA (Q8_0: 64 x 2048) in parallel!
-    lea rdi,[rbx+ACT_QKVZ]
-    mov rsi,[r15+Q4Layer.attn_q]
-    lea rdx,[rbx+ACT_CUR_Q8]
-    mov ecx,12288
-    mov r8d,Q4_N_EMBD
-    mov r9d,1
-    mov eax,49152
-    mov r10d,2560
-    call run_gemv_q4_0_b4
+%macro SEG_GDN_B 0   ; GDN: BA gemv, conv4+SiLU, delta rule + norm/gate -> ACT_MIX_Q8 of the group
 
     lea rdi,[rbx+ACT_BA]
     mov rsi,[r15+Q4Layer.attn_k]
@@ -2270,51 +2198,9 @@ qwen4_forward_batch4:
     mov dword [r9+0x70],B_VERIFY
     ENQ KSLOT_DELTA128_B6, (32*128), 128, 2048, 1
 %endif
+%endmacro
 
-    ; ONE batched ssm_out (Q4_0: 2048 x 4096) -> ACT_BLOCK_OUT[0..3]!
-    lea rdi,[rbx+ACT_BLOCK_OUT]
-    mov rsi,[r15+Q4Layer.attn_out]
-    lea rdx,[rbx+ACT_MIX_Q8]
-    mov ecx,Q4_N_EMBD
-    mov r8d,Q4_SSM_VAL_DIM
-    mov r9d,1
-    mov eax,8192
-    mov r10d,5120
-    call run_gemv_q4_0_b4
-    jmp .b4_after_mixer
-
-.b4_full_attn:
-    ; === Full Attention (B = 4, Q4_0!) ===
-    ; Q, K, V batched IN PARALLEL!
-    lea rdi,[rbx+ACT_ATTN_QFULL]
-    mov rsi,[r15+Q4Layer.attn_q]
-    lea rdx,[rbx+ACT_CUR_Q8]
-    mov ecx,8192
-    mov r8d,Q4_N_EMBD
-    mov r9d,1
-    mov eax,32768
-    mov r10d,2560
-    call run_gemv_q4_0_b4
-
-    lea rdi,[rbx+ACT_ATTN_K]
-    mov rsi,[r15+Q4Layer.attn_k]
-    lea rdx,[rbx+ACT_CUR_Q8]
-    mov ecx,512
-    mov r8d,Q4_N_EMBD
-    xor r9d,r9d
-    mov eax,2048
-    mov r10d,2560
-    call run_gemv_q4_0_b4
-
-    lea rdi,[rbx+ACT_ATTN_V]
-    mov rsi,[r15+Q4Layer.attn_v]
-    lea rdx,[rbx+ACT_CUR_Q8]
-    mov ecx,512
-    mov r8d,Q4_N_EMBD
-    xor r9d,r9d
-    mov eax,2048
-    mov r10d,2560
-    call run_gemv_q4_0_b4
+%macro SEG_ATTN_B 0   ; full attention: QK norm + RoPE + KV store, GQA, quantise -> ACT_MIX_Q8 of the group
 
     ; ONE batched QK RMSNorm + partial RoPE + KV cache store across ALL B_VERIFY tokens!
     mov eax,[r15+Q4Layer.state_idx]
@@ -2380,19 +2266,9 @@ qwen4_forward_batch4:
     mov edx,(B_VERIFY*4096)
     mov r9d,1
     call run_quant_q8_1
+%endmacro
 
-    ; ONE batched attn_out (Q4_0: 2048 x 4096) -> ACT_BLOCK_OUT[0..B-1]!
-    lea rdi,[rbx+ACT_BLOCK_OUT]
-    mov rsi,[r15+Q4Layer.attn_out]
-    lea rdx,[rbx+ACT_MIX_Q8]
-    mov ecx,Q4_N_EMBD
-    mov r8d,4096
-    mov r9d,1
-    mov eax,8192
-    mov r10d,5120
-    call run_gemv_q4_0_b4
-
-.b4_after_mixer:
+%macro SEG_FFN_A 0   ; post-mixer HC combine + FFN norm, FFN HC mix -> ACT_CUR_Q8 of the group
     ; --- Fused Post-Attention HC Combine + Pre-FFN HC Norm + Q8_1 (eliminates 40 barriers!) ---
     ALLOC_KA r9
     lea rdx,[rbx+ACT_RES_HC]
@@ -2416,28 +2292,9 @@ qwen4_forward_batch4:
     mov rdx,[r15+Q4Layer.hc_ffn_up]
     mov ecx,260
     call run_hc_mix_b4_after_norm
+%endmacro
 
-    ; --- Batched Shared Expert Gate/Up (Q4_0 B=4!) + Router BF16 + Shexp Gate Inp IN PARALLEL! ---
-    lea rdi,[rbx+ACT_SHEXP_G]
-    mov rsi,[r15+Q4Layer.ffn_gate_shexp]
-    lea rdx,[rbx+ACT_CUR_Q8]
-    mov ecx,Q4_N_FF_SHEXP
-    mov r8d,Q4_N_EMBD
-    mov r9d,1
-    mov eax,2048
-    mov r10d,2560
-    call run_gemv_q4_0_b4
-
-    lea rdi,[rbx+ACT_SHEXP_U]
-    mov rsi,[r15+Q4Layer.ffn_up_shexp]
-    lea rdx,[rbx+ACT_CUR_Q8]
-    mov ecx,Q4_N_FF_SHEXP
-    mov r8d,Q4_N_EMBD
-    xor r9d,r9d
-    mov eax,2048
-    mov r10d,2560
-    call run_gemv_q4_0_b4
-
+%macro SEG_FFN_B 0   ; router, shared-expert SwiGLU, expert dedup (group)
     ; ONE batched Router GEMV BF16 (42 MB total!) + ONE batched Shexp Gate Inp F32!
     lea rdi,[rbx+ACT_ROUTER_LOGITS]
     mov rsi,[r15+Q4Layer.ffn_gate_inp]
@@ -2492,17 +2349,9 @@ qwen4_forward_batch4:
     mov [r9+0x18],rdx
     mov dword [r9+0x20],(B_VERIFY * Q4_N_EXPERT_USED)
     ENQ KSLOT_MOE_DEDUP_B6, 32, 32, 1024, 1
+%endmacro
 
-    lea rdi,[rbx+ACT_SHEXP_OUT]
-    mov rsi,[r15+Q4Layer.ffn_down_shexp]
-    lea rdx,[rbx+ACT_SHEXP_G_Q8]
-    mov ecx,Q4_N_EMBD
-    mov r8d,Q4_N_FF_SHEXP
-    xor r9d,r9d
-    mov eax,8192
-    mov r10d,640
-    call run_gemv_q4_0_b4
-
+%macro SEG_FFN_C 0   ; expert gate/up, quantise, expert down, post-FFN HC combine (ends at .b4_layer_next)
     ; ONE Deduplicated Fused MoE Gate+Up+SwiGLU
     ALLOC_KA r9
     lea rdx,[rbx+ACT_EXP_GATE]
@@ -2603,6 +2452,190 @@ qwen4_forward_batch4:
     ENQ KSLOT_HC_COMB_NORM, (B_VERIFY*4*256), 256, 1024, 1
 
 .b4_layer_next:
+%endmacro
+
+qwen4_forward_batch4:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+
+    mov r12,rdi                 ; &toks[4]
+    mov r13d,esi                ; base_pos
+    mov rbx,[g_state]
+
+    ; Reset per-batch kernarg cursor
+    mov rax,[g_arena]
+    add rax,KSLOT_KERNARG_BASE
+    mov [g_ka_ptr],rax
+
+    ; 1. Host-side embeddings & PLE lookups for all B_VERIFY tokens
+    xor r14d,r14d               ; t = 0..B_VERIFY-1
+.b4_emb:
+    mov edi,[r12+r14*4]
+    mov rsi,r14
+    shl rsi,13                  ; t * 8192
+    add rsi,[g_arena]
+    add rsi,KSLOT_HOST_EMB
+    call qwen4_embed_token
+
+    lea rdi,[tok_hist]
+    lea esi,[r13d+r14d]
+    mov rdx,r14
+    shl rdx,13
+    add rdx,[g_arena]
+    add rdx,KSLOT_HOST_PLE
+    call qwen4_ple_lookup
+
+    inc r14d
+    cmp r14d,B_VERIFY
+    jb .b4_emb
+
+    ; 2. Compute B_VERIFY target slot bases (cur_slot + 1..B_VERIFY) % ST_N_SLOTS + k_init_hc!
+    mov ecx,[g_cur_slot]
+    xor r8d,r8d
+.init_slots:
+    inc ecx
+    cmp ecx,ST_N_SLOTS
+    jb .sl_ok
+    xor ecx,ecx
+.sl_ok:
+    mov [g_b4_slots+r8*4],ecx
+    mov rax,rcx
+    shl rax,26                  ; slot * 64 MiB (0x04000000)
+    add rax,rbx
+    mov [g_b4_bases+r8*8],rax
+    inc r8d
+    cmp r8d,B_VERIFY
+    jb .init_slots
+
+    mov rax,[g_arena]
+    ALLOC_KA r9
+    lea rdx,[rbx+ACT_RES_HC]
+    mov [r9+0x00],rdx
+    lea rdx,[rax+KSLOT_HOST_EMB]
+    mov [r9+0x08],rdx
+    ENQ KSLOT_INIT_HC, (B_VERIFY*Q4_N_EMBD), 256, 0, 2
+
+    ; 3. Loop over all 40 transformer layers
+    xor r14d,r14d
+    lea r15,[g_layers]
+
+.b4_layer_lp:
+    SEG_PLE
+    SEG_PRE
+
+    cmp dword [r15+Q4Layer.is_full_attn],0
+    jne .b4_full_attn
+
+    ; === Gated DeltaNet (B = 4) ===
+    ; ONE batched QKVZ (Q4_0: 12288 x 2048) + ONE batched BA (Q8_0: 64 x 2048) in parallel!
+    lea rdi,[rbx+ACT_QKVZ]
+    mov rsi,[r15+Q4Layer.attn_q]
+    lea rdx,[rbx+ACT_CUR_Q8]
+    mov ecx,12288
+    mov r8d,Q4_N_EMBD
+    mov r9d,1
+    mov eax,49152
+    mov r10d,2560
+    call run_gemv_q4_0_b4
+    SEG_GDN_B
+
+    ; ONE batched ssm_out (Q4_0: 2048 x 4096) -> ACT_BLOCK_OUT[0..3]!
+    lea rdi,[rbx+ACT_BLOCK_OUT]
+    mov rsi,[r15+Q4Layer.attn_out]
+    lea rdx,[rbx+ACT_MIX_Q8]
+    mov ecx,Q4_N_EMBD
+    mov r8d,Q4_SSM_VAL_DIM
+    mov r9d,1
+    mov eax,8192
+    mov r10d,5120
+    call run_gemv_q4_0_b4
+    jmp .b4_after_mixer
+
+.b4_full_attn:
+    ; === Full Attention (B = 4, Q4_0!) ===
+    ; Q, K, V batched IN PARALLEL!
+    lea rdi,[rbx+ACT_ATTN_QFULL]
+    mov rsi,[r15+Q4Layer.attn_q]
+    lea rdx,[rbx+ACT_CUR_Q8]
+    mov ecx,8192
+    mov r8d,Q4_N_EMBD
+    mov r9d,1
+    mov eax,32768
+    mov r10d,2560
+    call run_gemv_q4_0_b4
+
+    lea rdi,[rbx+ACT_ATTN_K]
+    mov rsi,[r15+Q4Layer.attn_k]
+    lea rdx,[rbx+ACT_CUR_Q8]
+    mov ecx,512
+    mov r8d,Q4_N_EMBD
+    xor r9d,r9d
+    mov eax,2048
+    mov r10d,2560
+    call run_gemv_q4_0_b4
+
+    lea rdi,[rbx+ACT_ATTN_V]
+    mov rsi,[r15+Q4Layer.attn_v]
+    lea rdx,[rbx+ACT_CUR_Q8]
+    mov ecx,512
+    mov r8d,Q4_N_EMBD
+    xor r9d,r9d
+    mov eax,2048
+    mov r10d,2560
+    call run_gemv_q4_0_b4
+    SEG_ATTN_B
+
+    ; ONE batched attn_out (Q4_0: 2048 x 4096) -> ACT_BLOCK_OUT[0..B-1]!
+    lea rdi,[rbx+ACT_BLOCK_OUT]
+    mov rsi,[r15+Q4Layer.attn_out]
+    lea rdx,[rbx+ACT_MIX_Q8]
+    mov ecx,Q4_N_EMBD
+    mov r8d,4096
+    mov r9d,1
+    mov eax,8192
+    mov r10d,5120
+    call run_gemv_q4_0_b4
+
+.b4_after_mixer:
+    SEG_FFN_A
+
+    ; --- Batched Shared Expert Gate/Up (Q4_0 B=4!) + Router BF16 + Shexp Gate Inp IN PARALLEL! ---
+    lea rdi,[rbx+ACT_SHEXP_G]
+    mov rsi,[r15+Q4Layer.ffn_gate_shexp]
+    lea rdx,[rbx+ACT_CUR_Q8]
+    mov ecx,Q4_N_FF_SHEXP
+    mov r8d,Q4_N_EMBD
+    mov r9d,1
+    mov eax,2048
+    mov r10d,2560
+    call run_gemv_q4_0_b4
+
+    lea rdi,[rbx+ACT_SHEXP_U]
+    mov rsi,[r15+Q4Layer.ffn_up_shexp]
+    lea rdx,[rbx+ACT_CUR_Q8]
+    mov ecx,Q4_N_FF_SHEXP
+    mov r8d,Q4_N_EMBD
+    xor r9d,r9d
+    mov eax,2048
+    mov r10d,2560
+    call run_gemv_q4_0_b4
+
+    SEG_FFN_B
+
+    lea rdi,[rbx+ACT_SHEXP_OUT]
+    mov rsi,[r15+Q4Layer.ffn_down_shexp]
+    lea rdx,[rbx+ACT_SHEXP_G_Q8]
+    mov ecx,Q4_N_EMBD
+    mov r8d,Q4_N_FF_SHEXP
+    xor r9d,r9d
+    mov eax,8192
+    mov r10d,640
+    call run_gemv_q4_0_b4
+
+    SEG_FFN_C
     add r15,Q4Layer_size
     inc r14d
     cmp r14d,Q4_N_LAYER
