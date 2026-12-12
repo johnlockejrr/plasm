@@ -14,8 +14,8 @@ build() {   # name flags
   ( cd "$ROOT/kernels/gfx1151/qwen4" && make clean >/dev/null 2>&1 && make NASM_EXTRA="$2" build/qwen4_kfd >/tmp/attn_build_$1.log 2>&1 \
     && cp build/qwen4_kfd "$BINS/$1" ) || { echo "build of $1 failed (see /tmp/attn_build_$1.log)"; exit 1; }
 }
-build qwen4_attn_base "$BASE"
-build qwen4_attn_wmma "$BASE -DPLASM_ATTN_WMMA"
+build qwen4_attn_base "$BASE -DPLASM_NO_ATTN_WMMA"
+build qwen4_attn_wmma "$BASE"
 ( cd "$ROOT/kernels/gfx1151/qwen4" && make clean >/dev/null 2>&1 && make >/dev/null 2>&1; true )
 cd "$ROOT/serve"
 echo "== baseline (k_gqa_split8 + k_gqa_combine)"

@@ -1,7 +1,7 @@
 # Prefill attention on WMMA (gfx1151) - `k_attn_pf_wmma`
 
 Status: kernel hardware-verified standalone (0096: 10/10 cases; 5-7 TMAC/s warm, ~5x the old kernel).  Step 3 (0097): wired into the
-layer-major prefill behind `-DPLASM_ATTN_WMMA` (off by default); `tools/attn_wmma_check.sh` measures accuracy (max |dlogit|, top-1) and
+layer-major prefill (on by default in layer-major builds since 0099; `-DPLASM_NO_ATTN_WMMA` selects the old VALU attention); `tools/attn_wmma_check.sh` measures accuracy (max |dlogit|, top-1) and
 time-to-first-token against the split-KV attention.
 
 ## Why
@@ -54,3 +54,10 @@ The files live in `toolchain/gfx1151_patches/qwen4/` (the generated tree `kernel
   partials exceed `ATTN_KM_CAP`).  Decode, MTP and the serial fallback keep the old kernels.
 * Code slot `KSLOT_ATTN_PF_WMMA` (12 KiB), 54528 B LDS.  Build: `make NASM_EXTRA="... -DPLASM_ATTN_WMMA" build/qwen4_kfd`
   (the Makefile then also builds `k_attn_pf_wmma`).  gfx1151 only: the kernel has no gfx1201 twin.
+
+## Accuracy verdict (0099)
+
+Row-0 logit comparison on 85..7385-token prompts: WMMA vs the split-KV baseline differs by 0.8-1.9 (one top-1 flip at 7385 tokens);
+the plain token-major build vs the same baseline differs by 1.5-1.9 (no top-1 flips).  Changing PF_GROUPS (128 vs 256) gives
+bit-identical logits, so it is not a noise floor.  WMMA is therefore at the pipeline's own noise level (requantisation and router top-k
+amplify any summation-order change) and is the default in layer-major builds.  Prefill ttft at 7385 tokens: 7033 ms -> 5495 ms.
