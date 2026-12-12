@@ -40,6 +40,56 @@ def shards(path):
     return found or [path]
 
 
+TYPE_NAMES = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 8: "Q8_0", 10: "Q2_K", 11: "Q3_K", 12: "Q4_K",
+              13: "Q5_K", 14: "Q6_K", 15: "Q8_K", 16: "IQ2_XXS", 17: "IQ2_XS", 18: "IQ3_XXS", 19: "IQ1_S", 20: "IQ4_NL",
+              21: "IQ3_S", 22: "IQ2_S", 23: "IQ4_XS", 24: "I8", 25: "I16", 26: "I32", 27: "I64", 28: "F64", 29: "IQ1_M", 30: "BF16"}
+Q4_BYTES_PER_ELEM = 18 / 32.0   # Q4_0 (Q4_K is 144/256 = the same 0.5625)
+
+
+def breakdown(tensors, n_trunk=40, mtp_layer=40, n_used=8):
+    """Bytes read per token for every tensor group (layer index removed) and ggml type: {(scope, group, type): [bytes, elements, count]}.
+    Experts are scaled to the n_used experts a single token reads."""
+    g = {}
+    for name, dims, t in tensors:
+        m = re.match(r"blk\.(\d+)\.(.*)", name)
+        if name == "output.weight":
+            scope, grp = "head", "output.weight"
+        elif m and int(m.group(1)) == mtp_layer:
+            scope, grp = "mtp", m.group(2)
+        elif m and int(m.group(1)) < n_trunk:
+            scope, grp = "trunk", m.group(2)
+        else:
+            continue
+        n = 1
+        for d in dims:
+            n *= d
+        b = tensor_bytes(dims, t)
+        if "_exps" in grp:
+            f = n_used / float(dims[-1])
+            b, n = b * f, n * f
+        e = g.setdefault((scope, grp, TYPE_NAMES.get(t, str(t))), [0.0, 0.0, 0])
+        e[0] += b
+        e[1] += n
+        e[2] += 1
+    return g
+
+
+def print_breakdown(g, out=sys.stdout, top=22):
+    w = out.write
+    rows = sorted(g.items(), key=lambda kv: -kv[1][0])
+    tot = sum(v[0] for v in g.values())
+    w("\nbytes read per token by tensor group (experts: the 8 a token uses); trunk + MTP layer + LM head\n")
+    w("%-6s %-30s %-8s %5s %9s %6s %12s\n" % ("scope", "tensor", "type", "n", "MB/token", "%", "MB if 4.5bit"))
+    for (scope, grp, ty), (b, n, c) in rows[:top]:
+        w("%-6s %-30s %-8s %5d %9.1f %5.1f%% %12.1f\n" % (scope, grp, ty, c, b / 1e6, 100 * b / tot, min(b, n * Q4_BYTES_PER_ELEM) / 1e6))
+    dense = sum(v[0] for k, v in g.items() if "_exps" not in k[1])
+    dense_q4 = sum(min(v[0], v[1] * Q4_BYTES_PER_ELEM) for k, v in g.items() if "_exps" not in k[1])
+    exps = sum(v[0] for k, v in g.items() if "_exps" in k[1])
+    w("\ntotal per token: %.0f MB  (dense %.0f MB, experts %.0f MB)\n" % (tot / 1e6, dense / 1e6, exps / 1e6))
+    w("if every dense tensor above 4.5 bit were Q4_0/Q4_K-sized: dense %.0f MB (saves %.0f MB per token, %.0f%% of all bytes)\n" % (
+        dense_q4 / 1e6, (dense - dense_q4) / 1e6, 100 * (dense - dense_q4) / tot))
+
+
 def analyse(tensors, n_trunk=40, n_used=8, mtp_layer=40, draft_head_mb=75.5):
     """tensors: list of (name, dims, type).  Returns dict of byte counts."""
     a = {"trunk_dense": 0, "trunk_exp": 0, "n_expert": 0, "lm_head": 0, "mtp_dense": 0, "mtp_exp": 0, "skipped": 0}
@@ -91,6 +141,7 @@ def main(argv=None):
     ap.add_argument("--drafts", type=int, default=3)
     ap.add_argument("--mtp-layer", type=int, default=40)
     ap.add_argument("--n-used", type=int, default=8)
+    ap.add_argument("--breakdown", action="store_true", help="also list the bytes per tensor group and type")
     a = ap.parse_args(argv)
     tensors = []
     for p in shards(a.gguf):
@@ -111,6 +162,8 @@ def main(argv=None):
     w("%-16s %12s %12s\n" % ("tokens/step", "roofline", "at measured"))
     for tps in [float(x) for x in a.tokens_per_step.split(",")]:
         w("%-16.2f %9.0f t/s %9.0f t/s\n" % (tps, tps * 1e3 / ideal, tps * 1e3 / a.step_ms))
+    if a.breakdown:
+        print_breakdown(breakdown(tensors, a.mtp_layer, a.mtp_layer, a.n_used))
 
 
 if __name__ == "__main__":

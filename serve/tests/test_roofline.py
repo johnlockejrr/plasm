@@ -43,3 +43,21 @@ def test_roofline_bytes():
 if __name__ == "__main__":
     test_roofline_bytes()
     print("roofline OK")
+
+
+def test_breakdown():
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "m.gguf")
+        write_gguf(p, [("blk.0.attn_q.weight", [2048, 4096], 8),
+                       ("blk.1.attn_q.weight", [2048, 4096], 8),
+                       ("blk.0.ffn_gate_exps.weight", [2048, 512, 256], 12),
+                       ("output.weight", [2048, 1000], 14)])
+        g = roofline.breakdown(read_tensor_infos(p))
+        b, n, c = g[("trunk", "attn_q.weight", "Q8_0")]
+        assert c == 2 and b == 2 * 2048 * 4096 // 32 * 34
+        eb, _, _ = g[("trunk", "ffn_gate_exps.weight", "Q4_K")]
+        assert abs(eb - 2048 * 512 * 256 // 256 * 144 * 8 / 256.0) < 1
+        import io
+        out = io.StringIO()
+        roofline.print_breakdown(g, out)
+        assert "if every dense tensor" in out.getvalue()
