@@ -231,3 +231,9 @@ Note 0063: attention joins the kernel-major replay.  With PLASM_KMAJOR the split
 regions of a pass do not fit (very long context x many groups) that layer falls back to group-major attention.  Decode
 and the 4-token path keep the single shared region (strides 0).  QK-norm/RoPE/KV-store of all groups is issued before
 any GQA; GQA masks by each token's own position, so later groups' KV entries are never read early.
+
+Note 0064: pass size is chosen per pass.  Every layer-major pass streams the whole dense + expert weight set (~20 GB,
+about 100 ms at the APU's bandwidth), so prefill time ~ passes x sweep + tokens x compute; a 435-token prompt took 6 passes
+with the power-of-two cascade.  Now G = the largest multiple of 4 groups <= PF_GROUPS with 4G < tokens left and no snapshot
+position inside (e.g. 435 tokens -> one 432-token pass with PF_GROUPS=128).  PF_GROUPS=128 (512 tokens/pass) needs
+ST_TOTAL_SIZE 1280 MiB (qwen4_consts.inc).

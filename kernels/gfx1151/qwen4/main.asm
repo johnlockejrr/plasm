@@ -3796,21 +3796,31 @@ _start:
     ; produces the logits / candidates and the hidden state for the first draft.
 %ifdef PLASM_LAYER_MAJOR
 .pfb_lp:
-    ; layer-major pass of 4*groups tokens, biggest first (PF_GROUPS, /4, ... down to 4 groups = 16 tokens); it needs more than that
-    ; many tokens left (the last prompt token always takes the single-token path) and no snapshot position inside it
-    mov dword [g_pf_groups],PF_GROUPS
-.pfb_try:
-    mov eax,[g_pf_groups]
-    shl eax,2
-    lea rax,[r14 + rax]
-    cmp rax,r13
-    jae .pfb_smaller
-    call snap_next_pos
-    mov ecx,[g_pf_groups]
-    shl ecx,2
-    add ecx,r14d
-    cmp ecx,eax
-    ja .pfb_smaller
+    ; layer-major pass of 4*G tokens: G = the largest multiple of 4 (<= PF_GROUPS) such that more than 4*G tokens are left (the last
+    ; prompt token always takes the single-token path) and no snapshot position lies inside the pass; fewer than 4 groups -> 4-token path
+    mov rax,r13
+    sub rax,r14
+    jbe .pfb_lp4
+    dec eax
+    shr eax,2
+    and eax,~3
+    cmp eax,PF_GROUPS
+    jbe .pfb_g1
+    mov eax,PF_GROUPS
+.pfb_g1:
+    cmp eax,4
+    jb .pfb_lp4
+    mov [g_pf_groups],eax
+    call snap_next_pos          ; eax = next requested snapshot position above r14d
+    sub eax,r14d
+    shr eax,2
+    and eax,~3                  ; groups that fit below it
+    cmp eax,[g_pf_groups]
+    jae .pfb_run
+    cmp eax,4
+    jb .pfb_lp4
+    mov [g_pf_groups],eax
+.pfb_run:
     mov byte [g_skip_head],1
     mov byte [g_cand_now],0
     lea rdi,[tok_hist+r14*4]
@@ -3854,13 +3864,6 @@ _start:
     add r14d,eax
     call snap_check
     jmp .pfb_lp
-.pfb_smaller:
-    mov eax,[g_pf_groups]
-    shr eax,2
-    cmp eax,4
-    jb .pfb_lp4
-    mov [g_pf_groups],eax
-    jmp .pfb_try
 .pfb_lp4:
 %else
 .pfb_lp:

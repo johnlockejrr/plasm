@@ -182,7 +182,11 @@ endstruc
 %define ACT_TOPK_VAL        0x22B00000  ; float[256 * 64] per row, row stride 0x40000
 %define ACT_TOPK_IDX        0x22C80000  ; u32[256 * 64] per row, row stride 0x40000
 %ifdef PF_GROUPS
+%if PF_GROUPS > 64
+%define ST_TOTAL_SIZE       0x50000000  ; 1280 MiB: 128 groups x 4 MiB arenas + grouped-MoE scratch
+%else
 %define ST_TOTAL_SIZE       0x38000000  ; 896 MiB: room for 64 groups x 4 MiB arenas + grouped-MoE scratch
+%endif
 %else
 %define ST_TOTAL_SIZE       0x28000000  ; 640 MiB
 %endif
