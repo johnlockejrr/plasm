@@ -464,6 +464,7 @@ run_gemv_f32:
     mov qword [r11+0x20],0      ; y_stride=0 => B=1 mode
     mov edx,ecx
     shl edx,5
+    mov qword [r11+0x30],0      ; no group dimension
     mov rdi,[g_code_vram]
     add rdi,KSLOT_GEMV_F32
     mov rsi,r11
@@ -486,6 +487,7 @@ run_gemv_f32_b4:
     mov dword [r11+0x28],B_VERIFY
     mov edx,ecx
     shl edx,5
+    mov qword [r11+0x30],0      ; no group dimension
     mov rdi,[g_code_vram]
     add rdi,KSLOT_GEMV_F32
     mov rsi,r11
@@ -574,6 +576,7 @@ run_gemv_bf16:
     mov qword [r11+0x20],0      ; y_stride=0 => B=1 mode
     mov edx,ecx
     shl edx,5
+    mov qword [r11+0x30],0      ; no group dimension
     mov rdi,[g_code_vram]
     add rdi,KSLOT_GEMV_BF16
     mov rsi,r11
@@ -595,6 +598,7 @@ run_gemv_bf16_b4:
     mov dword [r11+0x28],B_VERIFY
     mov edx,ecx
     shl edx,5
+    mov qword [r11+0x30],0      ; no group dimension
     mov rdi,[g_code_vram]
     add rdi,KSLOT_GEMV_BF16
     mov rsi,r11
@@ -2362,6 +2366,11 @@ hc_b4_body:
 %endmacro
 
 %macro SEG_FFN_B_CORE 0   ; router, shared-expert SwiGLU (group)
+    SEG_FFN_B_GEMV
+    SEG_FFN_B_REST
+%endmacro
+
+%macro SEG_FFN_B_GEMV 0   ; router GEMV BF16 + shared-expert gate GEMV F32 (group)
     ; ONE batched Router GEMV BF16 (42 MB total!) + ONE batched Shexp Gate Inp F32!
     lea rdi,[rbx+ACT_ROUTER_LOGITS]
     mov rsi,[r15+Q4Layer.ffn_gate_inp]
@@ -2382,7 +2391,9 @@ hc_b4_body:
     mov eax,16
     mov r10d,8192
     call run_gemv_f32_b4
+%endmacro
 
+%macro SEG_FFN_B_REST 0   ; router top-8 softmax + shared-expert SwiGLU (group)
     ; ONE batched Router Top-8 Softmax (B_VERIFY parallel WGs!) + Shexp SwiGLU->Q8_1 IN PARALLEL!
     ALLOC_KA r9
     lea rdx,[rbx+ACT_TOPK_IDS]
@@ -3037,6 +3048,37 @@ pf_km_replay:
     pop rbx
     ret
 
+;
+; One dispatch for the router / shared-gate GEMV of ALL groups of the pass (the kernels take a group dimension:
+; wg = group << log2(M) | row; y and x are offset by group * PF_GRP_SPAN).  Same register contract as run_gemv_bf16_b4:
+; rdi = y (group 0), rsi = W, rdx = x (group 0), ecx = M (power of two), r8d = K, r9d = barrier, eax = y_stride, r10d = x_stride.
+%macro PF_GEMV_GRP 2                    ; name, kslot
+%1:
+    ALLOC_KA r11
+    mov [r11+0x00],rdi
+    mov [r11+0x08],rsi
+    mov [r11+0x10],rdx
+    mov [r11+0x18],ecx
+    mov [r11+0x1C],r8d
+    mov [r11+0x20],eax
+    mov [r11+0x24],r10d
+    mov dword [r11+0x28],B_VERIFY
+    mov dword [r11+0x30],PF_GRP_SPAN
+    bsf eax,ecx
+    mov [r11+0x34],eax
+    mov edx,ecx
+    shl edx,5
+    imul edx,[g_pf_groups]
+    mov rdi,[g_code_vram]
+    add rdi,%2
+    mov rsi,r11
+    mov ecx,32
+    xor r8d,r8d
+    KFD_ENQ_TAIL
+%endmacro
+PF_GEMV_GRP pf_gemv_bf16_grp, KSLOT_GEMV_BF16
+PF_GEMV_GRP pf_gemv_f32_grp, KSLOT_GEMV_F32
+
 %macro PF_FOR_GROUPS_KM 1               ; PF_FOR_GROUPS, issued kernel-major
     mov dword [g_rec_n],0
     mov dword [g_rec_on],1
@@ -3464,6 +3506,28 @@ qwen4_forward_prefill16:
 
 %ifdef PLASM_GMOE_MASK
     PF_FOR_GROUPS SEG_FFN_B             ; debug: the old path needs the dedup too
+%elifdef PLASM_KMAJOR
+    ; router + shared-expert gate GEMVs for every group in one dispatch each, then the per-group top-8 / SwiGLU kernel-major
+    mov rbx,[g_pf_state]
+    lea rdi,[rbx+ACT_ROUTER_LOGITS]
+    mov rsi,[r15+Q4Layer.ffn_gate_inp]
+    lea rdx,[rbx+ACT_CUR]
+    mov ecx,Q4_N_EXPERT
+    mov r8d,Q4_N_EMBD
+    xor r9d,r9d
+    mov eax,1024
+    mov r10d,8192
+    call pf_gemv_bf16_grp
+    lea rdi,[rbx+ACT_SHEXP_GATE]
+    mov rsi,[r15+Q4Layer.ffn_gate_inp_shexp]
+    lea rdx,[rbx+ACT_CUR]
+    mov ecx,1
+    mov r8d,Q4_N_EMBD
+    xor r9d,r9d
+    mov eax,16
+    mov r10d,8192
+    call pf_gemv_f32_grp
+    PF_FOR_GROUPS_KM SEG_FFN_B_REST
 %elifdef PLASM_GROUPED_MOE
     PF_FOR_GROUPS_KM SEG_FFN_B_CORE
 %else

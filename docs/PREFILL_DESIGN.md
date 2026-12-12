@@ -251,3 +251,10 @@ D2 (0066): k_hc_comb_norm issued its 8 res/moe/shexp loads one at a time, each f
 norm weights one at a time in pass 2 (~16 serial DRAM latencies in a 16-workgroup kernel, ~29 us per call, 79 calls per
 decode step).  All loads (res, moe/block out, shexp out, norm weights) are now issued before a single wait; arithmetic and
 its order are unchanged, so the output is bit-identical.  VGPRs 40 -> 56.
+
+P3a (0067): router + shared-gate GEMVs for all groups in one dispatch.  The fresh 432-token profile (single pass): grouped
+MoE ~110 ms (~2.75 ms/layer, at the expert-read floor), GEMM_Q4_0_NT 119 ms (~8 TFLOPS, far below the int8 WMMA peak),
+and ~600 ms isolated GPU time in per-group kernels, of which the router GEMV BF16 alone is 165 ms.  k_gemv_bf16 and
+k_gemv_f32 get a group dimension (kernarg +0x30 group stride, +0x34 log2 M; wg = group << log2 M | row), so the prefill
+issues ONE dispatch per layer for every group (grid = M*32*G).  All other callers write 0 to +0x30 (no group dimension).
+Not kernel-major replay: the dispatch is issued once, not per group.
