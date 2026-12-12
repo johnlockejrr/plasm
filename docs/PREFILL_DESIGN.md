@@ -459,3 +459,11 @@ pre-norm output of its own group, so in the layer-major prefill it now runs once
 `k_gdn_norm_gate_q8_g` (`-DGROUPED` build of `k_gdn_norm_gate_q8`; workgroup = group*128 + t*32 + hv; out_q8 / qkv_conv / z are
 offset by group * kernarg[+0x70] = PF_GRP_SPAN). The decode / MTP path (`SEG_GDN_B` outside the group loop) is unchanged.
 Numerics are unchanged (same per-element math), so the batchcheck must be bit-identical to the 0089 reference.
+
+## 0091 - prefill delta kernel stores only the last checkpoint
+
+`k_delta128_b4_fast` writes a 2 MB state checkpoint per token (S_out[0..3]) because the MTP verify path rolls back to any
+of them. In the layer-major prefill only S_out[3] is read (it is the next group's S_in and, for the last group, the
+pass-end state), so `k_delta128_b4_pf` (`-DPF_LAST` build of the same source) branches per token: tokens 0..2 run pass B
+without the 16 b128 stores. Pass B is now a macro (`PASS_B_REPS store`); the decode build is byte-identical to before.
+Numerics unchanged (same math, only dead stores removed), so batchcheck must still match `ref_g256e.json` exactly.

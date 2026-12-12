@@ -128,6 +128,7 @@ INCBIN_K bk_gemv_q4_0,   "build/k_gemv_q4_0.bin"
 INCBIN_K bk_hc_comb_norm,"build/k_hc_comb_norm.bin"
 INCBIN_K bk_gemm_q8_0_nt,"build/k_gemm_q8_0_nt.bin"
 INCBIN_K bk_gdn_norm_gate_q8_g, "build/k_gdn_norm_gate_q8_g.bin"
+INCBIN_K bk_delta128_b4_pf, "build/k_delta128_b4_pf.bin"
 INCBIN_K bk_gemm_q5k_nt,"build/k_gemm_q5k_nt.bin"
 INCBIN_K bk_scale_silu_g, "build/k_scale_silu_g.bin"
 INCBIN_K bk_hc_pre_mix_g, "build/k_hc_pre_mix_g.bin"
@@ -2596,7 +2597,7 @@ hc_b4_body:
 %endrep
 %if B_VERIFY == 4
 %ifdef GDN_NORM_DEFER
-    ENQ KSLOT_DELTA128_B4_FAST, (256*32), 32, 0, 1      ; layer-major prefill: norm/gate of all groups runs once after the group loop (SEG_GDN_NORM_ALL)
+    ENQ KSLOT_DELTA128_B4_PF, (256*32), 32, 0, 1        ; layer-major prefill: stores only S_out[3]; norm/gate of all groups runs once after the group loop
 %else
     push r9
     ENQ KSLOT_DELTA128_B4_FAST, (256*32), 32, 0, 1
@@ -4449,6 +4450,7 @@ _start:
     LOAD_K KSLOT_GEMM_Q8_0_NT,     bk_gemm_q8_0_nt
     LOAD_K KSLOT_GEMM_Q5K_NT,      bk_gemm_q5k_nt
     LOAD_K KSLOT_GDN_NORM_GATE_Q8_G, bk_gdn_norm_gate_q8_g
+    LOAD_K KSLOT_DELTA128_B4_PF,   bk_delta128_b4_pf
     LOAD_K KSLOT_SCALE_SILU_G,     bk_scale_silu_g
     LOAD_K KSLOT_HC_PRE_MIX_G,     bk_hc_pre_mix_g
     LOAD_K KSLOT_HC_COMB_NORM_G,   bk_hc_comb_norm_g

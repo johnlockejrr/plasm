@@ -80,6 +80,67 @@ bits 64
     R4_V_ADD_F32_E32     (%1+3), R_VSRC(%1+3), 31
 %endmacro
 
+%macro PASS_B_REPS 1                      ; %1 = 1: store S_out[t]; 0: skip the store
+%assign _r 0
+%rep 16
+    %assign _cur_k ((_r & 1) == 0 ? 8 : 10)
+    %assign _nxt_k ((_r & 1) == 0 ? 10 : 8)
+    %if _r < 15
+        %assign _nql ((_r + 1) >> 2)
+        %assign _nqp ((_nql == 0) ? 0x0000 : ((_nql == 1) ? 0x0055 : ((_nql == 2) ? 0x00AA : 0x00FF)))
+        %assign _nkreg (16 + ((_r + 1) & 3))
+        R4_V_MOV_B32_DPP _nxt_k, _nkreg, _nqp
+    %endif
+    R4_V_DUAL_FMAC_F32   24, R_VSRC(_cur_k), (32+_r*4+0), 25, R_VSRC(_cur_k), (32+_r*4+1)
+    R4_V_DUAL_FMAC_F32   26, R_VSRC(_cur_k), (32+_r*4+2), 27, R_VSRC(_cur_k), (32+_r*4+3)
+%assign _r (_r + 1)
+%endrep
+
+    ; Reduce kv_mem[0..3] across 8 lane_k values (ZERO LDS!)
+    REDUCE_8K_4V         24
+
+    ; delta[0..3] = (v[0..3] - kv_mem[0..3]) * b -> v20..v23
+    R4_V_SUB_F32_E32     20, R_VSRC(20), 24
+    R4_V_SUB_F32_E32     21, R_VSRC(21), 25
+    R4_V_SUB_F32_E32     22, R_VSRC(22), 26
+    R4_V_SUB_F32_E32     23, R_VSRC(23), 27
+    R4_V_DUAL_MUL_F32    20, R_VSRC(6), 20, 21, R_VSRC(6), 21
+    R4_V_DUAL_MUL_F32    22, R_VSRC(6), 22, 23, R_VSRC(6), 23
+
+    ; 4. Pass B: S[r] += k_norm[i] * delta; store S_out[t] (b128); out += S[r] * q_norm[i]
+    ; Ping-pong k_i (v8/v10) and q_i (v9/v11) to hide DPP-to-VOPD latency!
+    R4_V_MOV_B32_E32     24, R_IMM(0)
+    R4_V_MOV_B32_E32     25, R_IMM(0)
+    R4_V_MOV_B32_E32     26, R_IMM(0)
+    R4_V_MOV_B32_E32     27, R_IMM(0)
+    R4_V_MOV_B32_DPP     8, 16, 0x0000              ; prefetch k[0]
+    R4_V_MOV_B32_DPP     9, 12, 0x0000              ; prefetch q[0]
+%assign _r 0
+%rep 16
+    %assign _cur_k ((_r & 1) == 0 ? 8 : 10)
+    %assign _cur_q ((_r & 1) == 0 ? 9 : 11)
+    %assign _nxt_k ((_r & 1) == 0 ? 10 : 8)
+    %assign _nxt_q ((_r & 1) == 0 ? 11 : 9)
+    R4_V_DUAL_FMAC_F32   (32+_r*4+0), R_VSRC(_cur_k), 20, (32+_r*4+1), R_VSRC(_cur_k), 21
+    R4_V_DUAL_FMAC_F32   (32+_r*4+2), R_VSRC(_cur_k), 22, (32+_r*4+3), R_VSRC(_cur_k), 23
+    %if _r < 15
+        %assign _nql ((_r + 1) >> 2)
+        %assign _nqp ((_nql == 0) ? 0x0000 : ((_nql == 1) ? 0x0055 : ((_nql == 2) ? 0x00AA : 0x00FF)))
+        %assign _nkreg (16 + ((_r + 1) & 3))
+        %assign _nqreg (12 + ((_r + 1) & 3))
+        R4_V_MOV_B32_DPP _nxt_k, _nkreg, _nqp
+        R4_V_MOV_B32_DPP _nxt_q, _nqreg, _nqp
+    %endif
+    %if %1
+    R4_GLOBAL_STORE_B128 1, (32+_r*4), 44, (_r * 512)
+    %endif
+    R4_V_DUAL_FMAC_F32   24, R_VSRC(_cur_q), (32+_r*4+0), 25, R_VSRC(_cur_q), (32+_r*4+1)
+    R4_V_DUAL_FMAC_F32   26, R_VSRC(_cur_q), (32+_r*4+2), 27, R_VSRC(_cur_q), (32+_r*4+3)
+%assign _r (_r + 1)
+%endrep
+
+%endmacro
+
 RDNA4_KERNEL_DESC 256, 96, 0, 96, 0, 0x80
 times (256 - 64) db 0
 
@@ -239,61 +300,18 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32     26, R_IMM(0)
     R4_V_MOV_B32_E32     27, R_IMM(0)
     R4_V_MOV_B32_DPP     8, 16, 0x0000              ; prefetch k[0] into v8
-%assign _r 0
-%rep 16
-    %assign _cur_k ((_r & 1) == 0 ? 8 : 10)
-    %assign _nxt_k ((_r & 1) == 0 ? 10 : 8)
-    %if _r < 15
-        %assign _nql ((_r + 1) >> 2)
-        %assign _nqp ((_nql == 0) ? 0x0000 : ((_nql == 1) ? 0x0055 : ((_nql == 2) ? 0x00AA : 0x00FF)))
-        %assign _nkreg (16 + ((_r + 1) & 3))
-        R4_V_MOV_B32_DPP _nxt_k, _nkreg, _nqp
-    %endif
-    R4_V_DUAL_FMAC_F32   24, R_VSRC(_cur_k), (32+_r*4+0), 25, R_VSRC(_cur_k), (32+_r*4+1)
-    R4_V_DUAL_FMAC_F32   26, R_VSRC(_cur_k), (32+_r*4+2), 27, R_VSRC(_cur_k), (32+_r*4+3)
-%assign _r (_r + 1)
-%endrep
-
-    ; Reduce kv_mem[0..3] across 8 lane_k values (ZERO LDS!)
-    REDUCE_8K_4V         24
-
-    ; delta[0..3] = (v[0..3] - kv_mem[0..3]) * b -> v20..v23
-    R4_V_SUB_F32_E32     20, R_VSRC(20), 24
-    R4_V_SUB_F32_E32     21, R_VSRC(21), 25
-    R4_V_SUB_F32_E32     22, R_VSRC(22), 26
-    R4_V_SUB_F32_E32     23, R_VSRC(23), 27
-    R4_V_DUAL_MUL_F32    20, R_VSRC(6), 20, 21, R_VSRC(6), 21
-    R4_V_DUAL_MUL_F32    22, R_VSRC(6), 22, 23, R_VSRC(6), 23
-
-    ; 4. Pass B: S[r] += k_norm[i] * delta; store S_out[t] (b128); out += S[r] * q_norm[i]
-    ; Ping-pong k_i (v8/v10) and q_i (v9/v11) to hide DPP-to-VOPD latency!
-    R4_V_MOV_B32_E32     24, R_IMM(0)
-    R4_V_MOV_B32_E32     25, R_IMM(0)
-    R4_V_MOV_B32_E32     26, R_IMM(0)
-    R4_V_MOV_B32_E32     27, R_IMM(0)
-    R4_V_MOV_B32_DPP     8, 16, 0x0000              ; prefetch k[0]
-    R4_V_MOV_B32_DPP     9, 12, 0x0000              ; prefetch q[0]
-%assign _r 0
-%rep 16
-    %assign _cur_k ((_r & 1) == 0 ? 8 : 10)
-    %assign _cur_q ((_r & 1) == 0 ? 9 : 11)
-    %assign _nxt_k ((_r & 1) == 0 ? 10 : 8)
-    %assign _nxt_q ((_r & 1) == 0 ? 11 : 9)
-    R4_V_DUAL_FMAC_F32   (32+_r*4+0), R_VSRC(_cur_k), 20, (32+_r*4+1), R_VSRC(_cur_k), 21
-    R4_V_DUAL_FMAC_F32   (32+_r*4+2), R_VSRC(_cur_k), 22, (32+_r*4+3), R_VSRC(_cur_k), 23
-    %if _r < 15
-        %assign _nql ((_r + 1) >> 2)
-        %assign _nqp ((_nql == 0) ? 0x0000 : ((_nql == 1) ? 0x0055 : ((_nql == 2) ? 0x00AA : 0x00FF)))
-        %assign _nkreg (16 + ((_r + 1) & 3))
-        %assign _nqreg (12 + ((_r + 1) & 3))
-        R4_V_MOV_B32_DPP _nxt_k, _nkreg, _nqp
-        R4_V_MOV_B32_DPP _nxt_q, _nqreg, _nqp
-    %endif
-    R4_GLOBAL_STORE_B128 1, (32+_r*4), 44, (_r * 512)
-    R4_V_DUAL_FMAC_F32   24, R_VSRC(_cur_q), (32+_r*4+0), 25, R_VSRC(_cur_q), (32+_r*4+1)
-    R4_V_DUAL_FMAC_F32   26, R_VSRC(_cur_q), (32+_r*4+2), 27, R_VSRC(_cur_q), (32+_r*4+3)
-%assign _r (_r + 1)
-%endrep
+%ifdef PF_LAST
+    ; prefill variant (k_delta128_b4_pf): only S_out[3] (the next group's S_in / the pass-end state) is ever read, so tokens 0..2 skip their 2 MB checkpoint store
+    R4_S_CMP_EQ_U32      47, R_IMM(3)
+    R4_S_CBRANCH_SCC1    .pb_store
+    PASS_B_REPS 0
+    R4_S_BRANCH          .pb_done
+.pb_store:
+    PASS_B_REPS 1
+.pb_done:
+%else
+    PASS_B_REPS 1
+%endif
 
     ; Reduce out[0..3] across 8 lane_k values (ZERO LDS!)
     REDUCE_8K_4V         24
