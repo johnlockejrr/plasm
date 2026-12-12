@@ -258,3 +258,11 @@ and ~600 ms isolated GPU time in per-group kernels, of which the router GEMV BF1
 k_gemv_f32 get a group dimension (kernarg +0x30 group stride, +0x34 log2 M; wg = group << log2 M | row), so the prefill
 issues ONE dispatch per layer for every group (grid = M*32*G).  All other callers write 0 to +0x30 (no group dimension).
 Not kernel-major replay: the dispatch is issued once, not per group.
+
+### Fix: kernarg arena overflow on 512-token passes (0068)
+
+The kernarg ring (reset once per layer after `kfd_sync`) held 5632 slots in a 1 MiB arena. A layer-major pass needs
+about G x 45-50 slots between syncs (every group of every segment keeps its kernarg alive until the layer sync), so
+G = 108 (432 tokens) just fitted and G = 128 (512 tokens) ran past the end of the arena: SIGBUS on the host write, or a
+GPU wave fault (`sq_intr`, rc=-7) once the stale slots were read. Builds with `PF_GROUPS > 64` now use a 2 MiB arena,
+and `rec_enqueue` fails cleanly with fatal 0xE0A2 if a kernarg pointer reaches the last 64 KiB of the arena.

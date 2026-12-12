@@ -274,7 +274,16 @@ endstruc
 %define KSLOT_KERNARG           0x4B000
 %define KSLOT_KERNARG_BASE  0x50000     ; 5632 * 128B = 704 KiB kernarg ring for B=6 async AQL
 %define KSLOT_KERNARG_STRIDE 128
+%ifdef PF_GROUPS
+%if PF_GROUPS > 64
+%define KSLOT_ARENA_SIZE    0x200000    ; 2 MiB: a 128-group layer-major pass needs ~G x 50 kernarg slots between syncs
+%else
 %define KSLOT_ARENA_SIZE    0x100000    ; 1 MiB
+%endif
+%else
+%define KSLOT_ARENA_SIZE    0x100000    ; 1 MiB
+%endif
+%define KSLOT_KA_SLACK      0x10000     ; the last 64 KiB of the arena is never handed out (overflow guard in rec_enqueue)
 
 ; Split-KV ("flash-decoding") attention: used with the F16 KV cache unless -DPLASM_NO_SPLIT_ATTN.
 %ifdef KV_F16

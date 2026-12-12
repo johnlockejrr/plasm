@@ -2975,6 +2975,10 @@ run_gemm_q4_0_nt:
 ; running one after another with a flush between each.
 ; ----------------------------------------------------------------------------
 rec_enqueue:                    ; same arguments and register contract as kfd_enqueue
+    mov rax,[g_arena]
+    add rax,(KSLOT_ARENA_SIZE - KSLOT_KA_SLACK)
+    cmp rsi,rax                 ; kernarg ring overflow: fail cleanly instead of faulting on the host or the GPU
+    jae .ka_ovf
     cmp dword [g_rec_on],0
     je REAL_ENQ
     mov eax,[g_rec_n]
@@ -2993,6 +2997,9 @@ rec_enqueue:                    ; same arguments and register contract as kfd_en
     ret
 .ovf:
     mov rdi,0xE0A0
+    jmp fatal
+.ka_ovf:
+    mov rdi,0xE0A2
     jmp fatal
 
 pf_km_replay:
