@@ -365,3 +365,18 @@ the four batched PLE calls cost ~600 ms.  Total x bytes read are the same howeve
 matrix) and x lived in the host-coherent arena, which the GPU evidently does not serve from L2 (133 GB/s ~ DRAM rate; larger tiles only spread the reads over
 more pages).  0081: the staged rows are copied (SEG_PLE_STAGE, kernel-major COPY_F32, 32 KiB per group) into each group's VRAM block `ACT_PLE_EMB` and the
 GEMVs read x from there (x group stride PF_GRP_SPAN); default PLE_TILE_LOG2 = 0 (bench script sweeps 0..3).
+
+## 0082: 1024-token layer-major passes (`PF_GROUPS=256`)
+
+The grouped MoE streams the experts' weights once per pass (~20 GB), so its cost is per pass, not per token; a 1024-token
+pass halves that traffic against 512-token passes.  Limits lifted:
+
+- `k_moe_bin`: 8192 pairs (LDS 0x8400: ids[8192] + padded counts at +0x8000), tile table 64 entries per expert thread,
+  output layout `tile_expert[768]` at +0x900, `list[12032]` at +0x2000, `rowmap[8192]` moved to +0xE000
+  (`k_moe_combine` / `verify_bin.py` / the standalone tests follow; `verify_bin.py` gains a 1024-token case).
+- `REC_MAX` 16384 recorded dispatches per stage; `KSLOT_RING_END` 0x300000 and `ST_TOTAL_SIZE` 0x70000000 for `PF_GROUPS > 128`.
+- `PF_N` assertion is now `<= 1024`.  Attention partials (`ATTN_KM_CAP`, 1.5 GiB) keep 256-group passes kernel-major up to
+  ~8K of context; beyond that attention falls back to the serial path.
+
+Build: `make clean && make NASM_EXTRA="-DPLASM_LAYER_MAJOR -DPLASM_GROUPED_MOE -DPLASM_KMAJOR -DPF_GROUPS=256" build/qwen4_kfd`.
+The default stays `PF_GROUPS=128` until the 256 build is measured.

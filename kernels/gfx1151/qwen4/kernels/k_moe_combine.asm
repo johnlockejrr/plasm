@@ -4,7 +4,7 @@
 ;   out[t][c] = sum over slot 0..7 (in this order) of w[t*8+slot] * O[rowmap[t*8+slot]][c]
 ;
 ; O is the output of the expert-grouped down GEMM (f32 [padded rows][2048]); rowmap is the pair -> padded row
-; map written by k_moe_bin (+0xA000); w is ACT_TOPK_W-style f32 [tok*8].  One workgroup per token, 256 threads,
+; map written by k_moe_bin (+0xE000); w is ACT_TOPK_W-style f32 [tok*8].  One workgroup per token, 256 threads,
 ; each thread owns 8 contiguous columns.  No atomics, fixed summation order -> bit-reproducible.
 ;
 ; Kernarg (40 B): { u64 out (f32 [tok][2048]), u64 O, u64 rowmap, u64 w, u32 wextra, u32 oextra }

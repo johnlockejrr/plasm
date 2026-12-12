@@ -8,28 +8,28 @@
 ; order, so the lists are stable (ascending pair index within an expert) and
 ; the result is deterministic.
 ;
-; LDS (0x4400 B): ids[4096] at +0, padded counts[256] at +0x4000.
-; Kernarg (24 B): { u64 topk_ids, u64 out, u32 n_pairs, u32 gextra }   n_pairs <= 4096
+; LDS (0x8400 B): ids[8192] at +0, padded counts[256] at +0x8000.
+; Kernarg (24 B): { u64 topk_ids, u64 out, u32 n_pairs, u32 gextra }   n_pairs <= 8192
 ;   pair p is read from topk_ids + ((p >> 5) << (7 + gextra)) + (p & 31) * 4 bytes, i.e. 32 pairs
 ;   (4 tokens x 8 slots) per group, groups 2^(7+gextra) bytes apart.  gextra = 0 is the dense layout
 ;   (pair p at byte 4p); the layer-major prefill driver passes gextra = 15 (PF_GRP_SPAN = 2^22).
 ;   topk_ids must be readable up to roundup(n_pairs, 256) entries (the tail is
 ;   never used).
-; Launch: grid_x = block_x = 256, lds = 0x4400.
-; Out (u32 offsets, all relative to `out`; ~0xE000 B incl. dummy slot, the kernel also
+; Launch: grid_x = block_x = 256, lds = 0x8400.
+; Out (u32 offsets, all relative to `out`; ~0x16000 B incl. rowmap, the kernel also
 ; writes a dummy word at +0x22000):
 ;   +0x0000 n_tiles          total padded rows / 16
 ;   +0x0004 total_rows       sum of padded counts
 ;   +0x0100 count[256]       real entries per expert
 ;   +0x0500 off[256]         first padded row of each expert (multiple of 16)
-;   +0x0900 tile_expert[496] expert of tile t (rows 16t..16t+15)
-;   +0x2000 list[7936]       pair index per padded row, 0xFFFFFFFF for padding
-;   +0xA000 rowmap[4096]     padded row of pair i (inverse of list; entries >= n_pairs untouched)
+;   +0x0900 tile_expert[768] expert of tile t (rows 16t..16t+15)
+;   +0x2000 list[12032]      pair index per padded row, 0xFFFFFFFF for padding
+;   +0xE000 rowmap[8192]     padded row of pair i (inverse of list; entries >= n_pairs untouched)
 ; ============================================================================
 bits 64
 %include "../../../../toolchain/rdna4_gfx12.inc"
 
-RDNA4_KERNEL_DESC 256, 24, 0x4400, 32, 0, 0x80
+RDNA4_KERNEL_DESC 256, 24, 0x8400, 32, 0, 0x80
 times (256 - 64) db 0
 
     R4_S_LOAD_B128       4, 0, 0                    ; s[4:5] = topk_ids, s[6:7] = out
@@ -41,7 +41,7 @@ times (256 - 64) db 0
     R4_V_LSHLREV_B32_E32 1, R_IMM(2), 0             ; v1 = tid * 4
     R4_V_MOV_B32_E32     7, R_IMM(1)                ; v7 = 1
     R4_V_MOV_B32_LIT     18, 0x20000                ; v18 = dummy store offset
-    R4_V_MOV_B32_LIT     25, 0x18000                ; v25 = dummy offset for the rowmap store (0xA000 + 0x18000 = 0x22000)
+    R4_V_MOV_B32_LIT     25, 0x14000                ; v25 = dummy offset for the rowmap store (0xE000 + 0x14000 = 0x22000)
 
     ; ---- phase 1: ids -> LDS
     R4_S_LSHL_B32        15, R_IMM(1), R_IMM(8)     ; s15 = 256
@@ -80,7 +80,7 @@ times (256 - 64) db 0
 
     R4_V_ADD_NC_U32_E32  4, R_IMM(15), 3
     R4_V_AND_B32_E32     4, R_NEG(16), 4            ; v4 = pc = (cnt + 15) & ~15
-    R4_DS_STORE_B32      1, 4, 0x4000
+    R4_DS_STORE_B32      1, 4, 0x8000
     R4_GLOBAL_STORE_B32  1, 3, 6, 0x100             ; count[e]
     R4_S_WAIT_DSCNT      0
     R4_S_BARRIER
@@ -92,7 +92,7 @@ times (256 - 64) db 0
 .pre_lp:
     R4_S_LSHL_B32        13, 12, R_IMM(2)
     R4_V_MOV_B32_E32     9, 13
-    R4_DS_LOAD_B32       10, 9, 0x4000
+    R4_DS_LOAD_B32       10, 9, 0x8000
     R4_V_MOV_B32_E32     11, 12
     R4_S_WAIT_DSCNT      0
     R4_V_CMP_GT_U32_E32  R_VSRC(0), 11              ; vcc = tid > j
@@ -129,7 +129,7 @@ times (256 - 64) db 0
     R4_GLOBAL_STORE_B32  19, 20, 6, 0x2000
     R4_V_MOV_B32_E32     29, 13                     ; v29 = i*4
     R4_V_CNDMASK_B32_E32 30, R_VSRC(25), 29         ; match ? i*4 : dummy
-    R4_GLOBAL_STORE_B32  30, 17, 6, 0xA000          ; rowmap[i] = off + rank
+    R4_GLOBAL_STORE_B32  30, 17, 6, 0xE000          ; rowmap[i] = off + rank
     R4_V_CNDMASK_B32_E32 6, R_IMM(0), 7
     R4_V_ADD_NC_U32_E32  15, R_VSRC(6), 15
     R4_S_ADD_CO_U32      12, 12, R_IMM(1)
@@ -151,7 +151,7 @@ times (256 - 64) db 0
     R4_S_CMP_LT_U32      12, R_IMM(16)
     R4_S_CBRANCH_SCC1    .pad_lp
 
-    ; ---- tile table: k = 0..31, valid while 16*k < pc
+    ; ---- tile table: k = 0..63, valid while 16*k < pc
     R4_V_LSHRREV_B32_E32 26, R_IMM(4), 13           ; v26 = off / 16
     R4_S_MOV_B32         12, R_IMM(0)
 .tile_lp:
@@ -164,7 +164,7 @@ times (256 - 64) db 0
     R4_V_CNDMASK_B32_E32 23, R_VSRC(18), 22
     R4_GLOBAL_STORE_B32  23, 0, 6, 0x900            ; value = tid (expert)
     R4_S_ADD_CO_U32      12, 12, R_IMM(1)
-    R4_S_LSHL_B32        13, R_IMM(1), R_IMM(5)     ; 32
+    R4_S_LSHL_B32        13, R_IMM(1), R_IMM(6)     ; 64
     R4_S_CMP_LT_U32      12, 13
     R4_S_CBRANCH_SCC1    .tile_lp
     R4_S_WAIT_STORECNT   0

@@ -57,7 +57,7 @@ run_bin:
     lea rsi,[rbx+0x8000]
     mov edx,256
     mov ecx,256
-    mov r8d,0x4400
+    mov r8d,0x8400
     jmp kfd_dispatch
 
 ; set_gu: rdi = Wg, rsi = Wu

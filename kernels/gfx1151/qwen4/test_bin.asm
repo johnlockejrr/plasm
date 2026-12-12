@@ -1,7 +1,7 @@
 ; ============================================================================
 ; test_bin.asm - standalone KFD test for k_moe_bin (expert token binning).
-; Reads build/bin_in.bin = 4 x u32 n_pairs, pad to 64 B, then 4 id arrays of 4096 u32 (see verify_bin.py),
-; runs the kernel once per case, writes build/bin_out.bin = 4 x 0xE000 bytes (first 0xE000 bytes of each out area).
+; Reads build/bin_in.bin = 5 x u32 n_pairs, pad to 64 B, then 5 id arrays of 8192 u32 (see verify_bin.py),
+; runs the kernel once per case, writes build/bin_out.bin = 5 x 0x16000 bytes (first 0x16000 bytes of each out area).
 ; Run: python3 verify_bin.py --gen ; ./build/test_bin ; python3 verify_bin.py --check
 ; ============================================================================
 bits 64
@@ -10,9 +10,9 @@ default rel
 
 extern kfd_init, kfd_alloc, kfd_dispatch, kfd_fini
 
-%define NCASE      4
-%define IN_BYTES   (64 + NCASE*16384)
-%define OUT_CASE   0xE000
+%define NCASE      5
+%define IN_BYTES   (64 + NCASE*32768)
+%define OUT_CASE   0x16000
 
 section .rodata
 p_in:  db 'build/bin_in.bin',0
@@ -42,7 +42,7 @@ _start:
 
     lea rdi,[rbx+0x100000]
     xor eax,eax
-    mov ecx,0x100000 / 8
+    mov ecx,0x140000 / 8
     rep stosq
 
     mov edi,AT_FDCWD
@@ -73,7 +73,7 @@ _start:
     shl rax,6
     lea r15,[rbx+rax+0x8000]        ; kernarg
     mov rax,r13
-    shl rax,14
+    shl rax,15
     lea rax,[rbx+rax+0x10040]       ; ids
     mov [r15+0x00],rax
     mov rax,r13
@@ -88,7 +88,7 @@ _start:
     mov rsi,r15
     mov edx,256
     mov ecx,256
-    mov r8d,0x4400
+    mov r8d,0x8400
     call kfd_dispatch
     inc r13d
     cmp r13d,NCASE

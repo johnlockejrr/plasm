@@ -182,7 +182,9 @@ endstruc
 %define ACT_TOPK_VAL        0x22B00000  ; float[256 * 64] per row, row stride 0x40000
 %define ACT_TOPK_IDX        0x22C80000  ; u32[256 * 64] per row, row stride 0x40000
 %ifdef PF_GROUPS
-%if PF_GROUPS > 64
+%if PF_GROUPS > 128
+%define ST_TOTAL_SIZE       0x70000000  ; 1792 MiB: 256 groups x 4 MiB arenas + grouped-MoE scratch (1024-token passes)
+%elif PF_GROUPS > 64
 %define ST_TOTAL_SIZE       0x50000000  ; 1280 MiB: 128 groups x 4 MiB arenas + grouped-MoE scratch
 %else
 %define ST_TOTAL_SIZE       0x38000000  ; 896 MiB: room for 64 groups x 4 MiB arenas + grouped-MoE scratch
@@ -276,7 +278,9 @@ endstruc
 %define KSLOT_KERNARG_BASE  0x50000     ; 5632 * 128B = 704 KiB kernarg ring for B=6 async AQL
 %define KSLOT_KERNARG_STRIDE 128
 %ifdef PF_GROUPS
-%if PF_GROUPS > 64
+%if PF_GROUPS > 128
+%define KSLOT_RING_END      0x300000    ; 256-group pass: ~12.8K kernarg slots between syncs
+%elif PF_GROUPS > 64
 %define KSLOT_RING_END      0x200000    ; kernarg ring limit: a 128-group layer-major pass needs ~G x 50 kernarg slots between syncs
 %else
 %define KSLOT_RING_END      0x100000

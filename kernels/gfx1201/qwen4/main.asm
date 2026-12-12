@@ -240,7 +240,7 @@ g_pf_pos:       resd 1          ; position of the chunk's first token
 g_pf_cur0:      resd 1          ; g_cur_slot at chunk start
 g_pf_groups:    resd 1          ; 4-token groups of the pass being run (runtime, <= PF_GROUPS)
 %define ATTN_KM_CAP 0x60000000    ; split-KV partials with one region per group (kernel-major attention); 1.5 GiB keeps G=128 passes kernel-major up to ~16K context
-%define REC_MAX 8192            ; recorded dispatches per replayed stage (groups x dispatches per group)
+%define REC_MAX 16384           ; recorded dispatches per replayed stage (groups x dispatches per group)
 %ifdef PLASM_KMAJOR
 g_rec_on:       resd 1          ; 1 = rec_enqueue records dispatches instead of issuing them
 g_rec_n:        resd 1          ; records so far
@@ -3523,8 +3523,8 @@ pf_gemv_bf16_ple:
 %if (PF_GROUPS & (PF_GROUPS - 1)) != 0 || PF_GROUPS < 4
 %error "PF_GROUPS must be a power of two >= 4"
 %endif
-%if PF_N > 512
-%error "PF_N must be <= 512 (k_moe_bin handles at most 4096 pairs)"
+%if PF_N > 1024
+%error "PF_N must be <= 1024 (k_moe_bin handles at most 8192 pairs)"
 %endif
 %ifndef PLASM_GMOE_STAGE
 %define PLASM_GMOE_STAGE 5           ; debug: 1 = bin only, 2 = + gate/up, 3 = + quantise, 4 = + down, 5 = all (stages < 5 give wrong output)
@@ -3548,7 +3548,7 @@ pf_moe_grouped:
     shl eax,5                               ; n_pairs = 32 * groups
     mov [r9+0x10],eax
     mov dword [r9+0x14],15                  ; groups PF_GRP_SPAN (2^22) apart: shift 7 + 15
-    ENQ KSLOT_MOE_BIN_GRP, 256, 256, 0x4400, 1
+    ENQ KSLOT_MOE_BIN_GRP, 256, 256, 0x8400, 1
 %if PLASM_GMOE_STAGE < 2
     ret
 %endif
@@ -3659,7 +3659,7 @@ pf_moe_grouped:
     mov [r9+0x00],rdx
     lea rdx,[rbx+PF_SCR_O]
     mov [r9+0x08],rdx
-    lea rdx,[rbx+PF_SCR_BIN+0xA000]
+    lea rdx,[rbx+PF_SCR_BIN+0xE000]
     mov [r9+0x10],rdx
     lea rdx,[rbx+ACT_TOPK_W]
     mov [r9+0x18],rdx

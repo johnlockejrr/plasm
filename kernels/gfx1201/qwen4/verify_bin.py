@@ -7,7 +7,7 @@
   python3 verify_bin.py --selftest  # oracle sanity only (no GPU)
 
 Cases (token count N, 8 distinct experts per token like a real top-8):
-  0: N=6    1: N=64    2: N=256    3: N=512 skewed (experts 0..3 chosen by every token -> 512 entries each)
+  0: N=6    1: N=64    2: N=256    3: N=512, 4: N=1024 skewed (experts 0..3 chosen by every token -> N entries each)
 Expected output (see k_moe_bin.asm): n_tiles, total_rows, count[256], off[256], tile_expert[], list[] with
 ascending pair index per expert, 0xFFFFFFFF padding to a multiple of 16, and zeros everywhere else.
 """
@@ -19,17 +19,17 @@ from pathlib import Path
 
 import numpy as np
 
-CASES = [6, 64, 256, 512]
-OUT_CASE = 0xE000
-ROWMAP_OFF = 0xA000
+CASES = [6, 64, 256, 512, 1024]
+OUT_CASE = 0x16000
+ROWMAP_OFF = 0xE000
 LIST_OFF, TILE_OFF, OFF_OFF, CNT_OFF = 0x2000, 0x900, 0x500, 0x100
-LIST_MAX = 7936
+LIST_MAX = 12032
 
 
 def make_ids(n_tok, case, rng):
-    ids = np.zeros(4096, dtype=np.uint32)
+    ids = np.zeros(8192, dtype=np.uint32)
     for t in range(n_tok):
-        if case == 3:
+        if case >= 3:
             rest = rng.sample(range(4, 256), 4)
             sel = [0, 1, 2, 3] + rest
             rng.shuffle(sel)
@@ -70,7 +70,7 @@ def oracle(n_pairs, ids):
 def gen():
     rng = random.Random(7)
     Path("build").mkdir(exist_ok=True)
-    blob = bytearray(struct.pack("<4I", *[n * 8 for n in CASES]).ljust(64, b"\0"))
+    blob = bytearray(struct.pack("<%dI" % len(CASES), *[n * 8 for n in CASES]).ljust(64, b"\0"))
     for c, n in enumerate(CASES):
         blob += make_ids(n, c, rng).tobytes()
     Path("build/bin_in.bin").write_bytes(bytes(blob))
@@ -79,10 +79,10 @@ def gen():
 
 def exp_all():
     data = Path("build/bin_in.bin").read_bytes()
-    n_pairs = struct.unpack_from("<4I", data, 0)
+    n_pairs = struct.unpack_from("<%dI" % len(CASES), data, 0)
     res = []
-    for c in range(4):
-        ids = np.frombuffer(data, dtype=np.uint32, count=4096, offset=64 + c * 16384)
+    for c in range(len(CASES)):
+        ids = np.frombuffer(data, dtype=np.uint32, count=8192, offset=64 + c * 32768)
         res.append(oracle(n_pairs[c], ids))
     return res
 

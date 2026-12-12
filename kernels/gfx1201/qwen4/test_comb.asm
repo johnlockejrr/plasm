@@ -58,7 +58,7 @@ run_bin:
     lea rsi,[rbx+0x8000]
     mov edx,256
     mov ecx,256
-    mov r8d,0x4400
+    mov r8d,0x8400
     jmp kfd_dispatch
 
 ; set_cb: rdi = O, rsi = w
@@ -67,7 +67,7 @@ set_cb:
     lea rdx,[rbx+OFF_OUT]
     mov [rax+0x00],rdx
     mov [rax+0x08],rdi
-    lea rdx,[rbx+OFF_BIN+0xA000]
+    lea rdx,[rbx+OFF_BIN+0xE000]
     mov [rax+0x10],rdx
     mov [rax+0x18],rsi
     mov dword [rax+0x20],0      ; wextra
