@@ -1,0 +1,45 @@
+import os
+import struct
+import tempfile
+
+from plasm_serve import roofline
+from plasm_serve.gguf import read_tensor_infos
+
+
+def _s(x):
+    b = x.encode()
+    return struct.pack("<Q", len(b)) + b
+
+
+def write_gguf(path, tensors):
+    out = b"GGUF" + struct.pack("<I", 3) + struct.pack("<QQ", len(tensors), 1)
+    out += _s("general.architecture") + struct.pack("<I", 8) + _s("qwen")
+    off = 0
+    for name, dims, t in tensors:
+        out += _s(name) + struct.pack("<I", len(dims)) + b"".join(struct.pack("<Q", d) for d in dims) + struct.pack("<IQ", t, off)
+    open(path, "wb").write(out)
+
+
+def test_roofline_bytes():
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "m.gguf")
+        write_gguf(p, [("blk.0.attn_q.weight", [2048, 4096], 2),            # Q4_0: 2048*4096/32*18
+                       ("blk.0.ffn_gate_exps.weight", [2048, 512, 256], 12),  # Q4_K experts
+                       ("blk.40.ffn_gate_exps.weight", [2048, 512, 256], 13),
+                       ("blk.40.nextn.eh_proj.weight", [4096, 2048], 13),
+                       ("output.weight", [2048, 1000], 2),
+                       ("token_embd.weight", [2048, 1000], 2)])
+        t = read_tensor_infos(p)
+        assert [x[0] for x in t][:2] == ["blk.0.attn_q.weight", "blk.0.ffn_gate_exps.weight"] and t[1][1] == [2048, 512, 256]
+        a = roofline.analyse(t, draft_head_mb=0)
+        assert a["trunk_dense"] == 2048 * 4096 // 32 * 18
+        assert a["trunk_exp"] == 2048 * 512 * 256 // 256 * 144 and a["n_expert"] == 256
+        assert a["mtp_exp"] == 2048 * 512 * 256 // 256 * 176 and a["mtp_dense"] == 4096 * 2048 // 256 * 176
+        assert a["lm_head"] == 2048 * 1000 // 32 * 18 and a["skipped"] == 2048 * 1000 // 32 * 18
+        parts = roofline.step_bytes(a)
+        assert abs(roofline.distinct(256, 8, 4) - 30.53) < 0.05 and len(parts) == 3
+
+
+if __name__ == "__main__":
+    test_roofline_bytes()
+    print("roofline OK")

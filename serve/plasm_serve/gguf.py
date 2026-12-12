@@ -1,4 +1,4 @@
-"""Minimal GGUF metadata reader (header + key/values only; tensors are skipped)."""
+"""Minimal GGUF reader: metadata key/values and the tensor table (names, shapes, types); tensor data is never read."""
 import struct
 
 _SCALAR = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
@@ -56,3 +56,28 @@ def read_metadata(path):
             t = r.unpack("<I")
             md[k] = r.value(t)
         return md
+
+
+def read_tensor_infos(path):
+    """Return a list of (name, dims, ggml_type) from the tensor table of one GGUF file."""
+    with open(path, "rb") as f:
+        r = _R(f)
+        if f.read(4) != b"GGUF":
+            raise ValueError("not a GGUF file: %s" % path)
+        version = r.unpack("<I")
+        if version < 2:
+            raise ValueError("GGUF v%d unsupported" % version)
+        n_tensors = r.unpack("<Q")
+        n_kv = r.unpack("<Q")
+        for _ in range(n_kv):
+            r.string()
+            r.value(r.unpack("<I"))
+        out = []
+        for _ in range(n_tensors):
+            name = r.string()
+            nd = r.unpack("<I")
+            dims = [r.unpack("<Q") for _ in range(nd)]
+            t = r.unpack("<I")
+            r.unpack("<Q")  # data offset
+            out.append((name, dims, t))
+        return out
