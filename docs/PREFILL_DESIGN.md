@@ -147,3 +147,10 @@ and 128 GB/s at N=512.  Gate/up + down together are about 2.8 ms per layer at N=
 * **P4c-2 `k_moe_combine`**: `k_moe_bin` also writes `rowmap[pair]` (padded row of each token/slot pair, +0xA000).
   One workgroup per token gathers its 8 rows of `O` through the map and sums `w[slot] * O[row]` in fixed slot order
   into `out[tok][2048]` (the layout `ACT_MOE_OUT` expects).  No atomics, so the result is bit-reproducible.
+
+Measured (patch 0050, gfx1151): `k_moe_combine` takes 61 us per layer at N=256 and 172 us at N=512 (bit-exact slot order);
+the new pair->row map in `k_moe_bin` is checked by `make test-bin`.
+
+* **P4d `k_moe_gu_q5k_grp`**: the gate/up kernel for the Q5_K layers (32-40): same skeleton, 176 B super-blocks,
+  16 B of `qh` per lane per matrix, bit s of qh folded into sub-block s (shared unpack with the Q5_K down kernel).
+  Uses 136 VGPRs (qh of the up matrix lives in v128..131).

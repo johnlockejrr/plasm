@@ -1,6 +1,6 @@
 ; ============================================================================
 ; test_gu.asm - standalone KFD test + benchmark: k_moe_bin -> k_moe_gu_q4k_grp (see verify_gu.py).
-; Case A (N=40, 12 experts) -> build/gu_out.bin = bin output (0xA000 B) | H (0x200000 B)
+; Case A (N=40, 12 experts) -> build/gu_out.bin = bin output (0xE000 B) | H (0x200000 B)
 ; Case B (N=256, 256 experts, zero weights): 10 timed dispatches of the grouped kernel per mode -> build/gu_time.bin
 ;   = u64 ns (full) | u64 iterations | u64 workgroups | u64 ns (no math) | u64 ns (no W loads)
 ; Run: python3 verify_gu.py --gen ; ./build/test_gu ; python3 verify_gu.py --check
@@ -152,7 +152,7 @@ _start:
     mov edi,[rbx+0x1000C]
     call run_gu
 
-    ; write gu_out.bin = bin output (0xA000) | H (0x200000)
+    ; write gu_out.bin = bin output (0xE000) | H (0x200000)
     mov edi,AT_FDCWD
     lea rsi,[p_out]
     mov edx,(1 | 0o100 | 0o1000)
@@ -162,7 +162,7 @@ _start:
     mov r12,rax
     mov edi,r12d
     lea rsi,[rbx+OFF_BIN]
-    mov edx,0xA000
+    mov edx,0xE000
     mov eax,SYS_write
     syscall
     mov edi,r12d
