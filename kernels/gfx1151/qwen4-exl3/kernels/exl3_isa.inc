@@ -40,9 +40,6 @@
 %endmacro
 
 ; VOP1: v_cvt_f16_f32_e32 vdst, src0 (op=0x0A)
-%macro R4_V_CVT_F16_F32_E32 2
-    dd (0x7E001400 | (((%1) & 0xFF) << 17) | ((%2) & 0x1FF))
-%endmacro
 
 ; VOP2: v_cvt_pk_rtz_f16_f32_e32 vdst, src0, vsrc1 (op=0x2F)
 %macro R4_V_CVT_PK_RTZ_F16_F32_E32 3
@@ -62,9 +59,6 @@
 %endmacro
 
 ; GLOBAL: global_store_b64 vaddr, vdata, saddr, offset
-%macro R4_GLOBAL_STORE_B64 4         ; vaddr, vdata(2 regs), saddr, offset
-    R35_FLAT_STORE 0x1B, %1, %2, %3, %4
-%endmacro
 
 ; GLOBAL: global_store_b128 vaddr, vdata, saddr, offset
 %macro R4_GLOBAL_STORE_B128 4        ; vaddr, vdata(4 regs), saddr, offset

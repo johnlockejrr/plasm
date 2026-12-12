@@ -68,6 +68,10 @@ MACRO_OVERRIDES = {
 %endmacro""",
 }
 
+# Macros that exl3_isa.inc redefines but that rdna35_gfx1151.inc defines too (since 0088) with the very same encoding:
+# nasm >= 2.16 rejects the second definition (-w+error=pp-macro-redef-multi), so the generated exl3_isa.inc omits them.
+INC_DUPLICATES = {"R4_V_CVT_F16_F32_E32", "R4_GLOBAL_STORE_B64"}
+
 MACRO_RE = re.compile(r"^%macro (R4_\w+|\w+) (\d+)[^\n]*\n.*?^%endmacro[ \t]*\n", re.S | re.M)
 
 
@@ -153,9 +157,11 @@ def port_wmma(s: str, name: str) -> str:
     return s
 
 
-def override_macros(s: str) -> str:
+def override_macros(s: str, base: str = "") -> str:
     def sub(m):
         name = m.group(1)
+        if base == "exl3_isa.inc" and name in INC_DUPLICATES:
+            return ""
         if name in MACRO_OVERRIDES:
             return MACRO_OVERRIDES[name] + "\n"
         return m.group(0)
@@ -383,7 +389,7 @@ def convert_file(src, dst):
         shutil.copy2(src, dst)
         return
     if ext in (".asm", ".inc"):
-        s = override_macros(s)
+        s = override_macros(s, base)
         s = fix_wgid_order(s)
         if ext == ".asm" and base.startswith("k_") and "WMMA_F32" not in s:
             s = port_wmma(s, base)
