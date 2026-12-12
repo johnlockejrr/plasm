@@ -18,3 +18,23 @@ The report estimates the fixed per-dispatch cost from the cheapest frequently-ca
 column with it removed; "host/other" is wall time outside every dispatch.
 
 Combine with `-DPLASM_NO_BATCH_PREFILL` to profile the single-token prefill path.
+
+## Findings (Strix Halo, Qwen4-35B-A3B Q4_K_M, 1035-token prompt, 4-token batches, profile build)
+
+Wall 8.56 s in the profile build (about 6.1 s in the normal build, ~170 tok/s); 337k dispatches (325 per prompt token).
+
+| share of wall | category |
+|---|---|
+| 42.5% | linear layers (GEMV: Q4_0 B4 fast, BF16, Q5_K, Q8, F32; LM head) |
+| 35.7% | MoE experts and router (GU/DN B128 kernels dominate) |
+| 10.0% | hyper-connections |
+| 4.8% | GDN conv/delta |
+| 4.4% | attention (split-KV) |
+| 2.2% | copies and other |
+
+* Weight-reading kernels are ~78% of prefill: with 4 tokens per pass every pass re-reads the weights. Large-batch
+  prefill (more tokens per weight read, WMMA GEMM-style kernels, expert-grouped MoE) is the main lever.
+* The single-token MTP step that fills the blk.40 KV rows (one per prompt token) ran the whole layer (attention, FFN,
+  MoE) although only K and V are needed. Prompt positions now use `do_lm_head = 2` (KV only); build with
+  `-DPLASM_NO_MTP_KV_ONLY` for the old behaviour.
+* Each dispatch costs a few microseconds of fixed overhead; fewer, fatter dispatches help too.

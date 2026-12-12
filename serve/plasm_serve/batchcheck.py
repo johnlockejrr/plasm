@@ -6,6 +6,7 @@ first decode steps; --ref prints max|dlogit| and whether the top-1 token agrees.
 To get a noise floor, also compare a -DPLASM_NO_BATCH_PREFILL build with KV_TYPE=f32 against one with KV_TYPE=f16."""
 import argparse
 import json
+import time
 
 from .engine import Engine
 from .sampler import SamplingParams
@@ -30,13 +31,19 @@ def main(argv=None):
     ref = json.load(open(a.ref)) if a.ref else None
     res = {}
 
+    ttft = []
+
     def run(ids):
         steps = []
+        del ttft[:]
 
         def trace(drafts, cands):
             steps.append({"drafts": list(drafts), "cands": [(list(i), list(l)) for i, l in cands]})
 
-        list(eng.generate(ids, p, 3, trace=trace, snap_positions=()))
+        t0 = time.time()
+        for _ in eng.generate(ids, p, 3, trace=trace, snap_positions=()):
+            if not ttft:
+                ttft.append(time.time() - t0)
         return steps
 
     def row0(x, y, top=16):
@@ -50,7 +57,19 @@ def main(argv=None):
         all_d = max([abs(mx[t] - my[t]) for t in mx if t in my] + [0.0])
         return top_d, all_d, xi[0] == yi[0]
 
-    print("%6s %6s | %s" % ("tokens", "n%4", "row0 top16 max|d|  row0 all max|d|  top1  drafts"))
+    def steps_diff(x, y):
+        """Max |dlogit| over all rows of the first 3 decode steps, counting only steps whose drafted tokens agree."""
+        worst, used = 0.0, 0
+        for a_, b_ in zip(x[:3], y[:3]):
+            if a_["drafts"] != b_["drafts"]:
+                break
+            used += 1
+            for (xi, xl), (yi, yl) in zip(a_["cands"], b_["cands"]):
+                m = dict(zip(xi, xl))
+                worst = max([worst] + [abs(m[t] - l) for t, l in zip(yi, yl) if t in m])
+        return worst, used
+
+    print("%6s %6s | %s" % ("tokens", "n%4", "row0 top16 max|d|  row0 all max|d|  top1  drafts  steps<=3 max|d| (n)  ttft ms   prefill tok/s"))
     for r in [int(x) for x in a.repeats.split(",")]:
         for e in [int(x) for x in a.extra.split(",")]:
             text = "The quick brown fox jumps over the lazy dog. " * r + "word " * e + "What is 17 * 23? Answer briefly."
@@ -61,9 +80,12 @@ def main(argv=None):
             if ref is not None and key in ref:
                 d1, d2, s1 = row0(steps, ref[key])
                 sd = steps and ref[key] and steps[0]["drafts"] == ref[key][0]["drafts"]
-                print("%6d %6d | %12.4f %16.4f  %s  %s" % (len(ids), len(ids) % 4, d1, d2, "same" if s1 else "DIFF", "same" if sd else "differ"))
+                sw, su = steps_diff(steps, ref[key])
+                print("%6d %6d | %12.4f %16.4f  %s  %s  %10.4f (%d)" % (len(ids), len(ids) % 4, d1, d2, "same" if s1 else "DIFF",
+                                                                     "same" if sd else "differ", sw, su), end="")
+                print("  %8.0f  %8.0f" % (ttft[0] * 1000, len(ids) / ttft[0]))
             else:
-                print("%6d %6d | recorded" % (len(ids), len(ids) % 4))
+                print("%6d %6d | recorded   ttft %.0f ms  (%.0f tok/s)" % (len(ids), len(ids) % 4, ttft[0] * 1000, len(ids) / ttft[0]))
     eng.close()
     if a.save:
         json.dump(res, open(a.save, "w"))

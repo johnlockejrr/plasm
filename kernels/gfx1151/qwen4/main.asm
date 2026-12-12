@@ -1492,6 +1492,26 @@ qwen4_mtp_step:
     mov ecx,260
     call run_hc_mix_q5k
 
+    ; KV-only mode (do_lm_head == 2, used for prompt positions): only K and V are needed for the MTP KV cache
+    cmp dword [rsp],2
+    jne .mtp_q_full
+    lea rdi,[rbx+ACT_ATTN_K]
+    mov rsi,[r15+Q4Layer.attn_k]
+    lea rdx,[rbx+ACT_CUR_Q8]
+    mov ecx,512
+    mov r8d,Q4_N_EMBD
+    mov r9d,1                   ; first of the group: waits for the HC mix
+    call run_gemv_q5k
+
+    lea rdi,[rbx+ACT_ATTN_V]
+    mov rsi,[r15+Q4Layer.attn_v]
+    lea rdx,[rbx+ACT_CUR_Q8]
+    mov ecx,512
+    mov r8d,Q4_N_EMBD
+    xor r9d,r9d
+    call run_gemv_q5k
+    jmp .mtp_qk
+.mtp_q_full:
     ; Q, K, V in parallel (Q5_K)
     lea rdi,[rbx+ACT_ATTN_QFULL]
     mov rsi,[r15+Q4Layer.attn_q]
@@ -1517,6 +1537,7 @@ qwen4_mtp_step:
     xor r9d,r9d
     call run_gemv_q5k
 
+.mtp_qk:
     ; QK RMSNorm + partial RoPE + KV cache store (slot 10 = +40 MiB!)
     mov eax,[r15+Q4Layer.state_idx]
     shl rax,KV_LAYER_SHIFT
@@ -1544,6 +1565,11 @@ qwen4_mtp_step:
     mov [r9+0x48],r13d          ; pos
     mov dword [r9+0x4C],Q4_ROPE_LOG2_THETA
     ENQ KSLOT_QK_NORM_ROPE, (18*256), 256, 1024, 1
+    cmp dword [rsp],2
+    jne .mtp_not_kv_only
+    pop rcx                     ; KV-only: the cache rows are written, nothing else is needed
+    jmp .mtp_sync
+.mtp_not_kv_only:
 
     ; GQA decode + sigmoid(gate) + fused inline Q8_1 -> ACT_MIX_Q8!
     mov eax,[r15+Q4Layer.state_idx]
@@ -2972,7 +2998,11 @@ _start:
     shl rdx,15                  ; i * 32768
     add rdx,[g_state]
     add rdx,ACT_H_TRUNK
-    xor ecx,ecx                 ; do_lm_head = 0 (KV only)
+%ifdef PLASM_NO_MTP_KV_ONLY
+    xor ecx,ecx                 ; do_lm_head = 0 (full layer, KV rows as a side effect)
+%else
+    mov ecx,2                   ; KV-only: K/V projections + cache store, skips attention, FFN and MoE of blk.40
+%endif
     call qwen4_mtp_step
     inc r15d
     cmp r15d,B_VERIFY
@@ -3007,7 +3037,11 @@ _start:
     mov esi,r14d                ; pos
     mov rdx,[g_state]
     add rdx,ACT_H_MTP
-    xor ecx,ecx                 ; do_lm_head = 0 (KV only!)
+%ifdef PLASM_NO_MTP_KV_ONLY
+    xor ecx,ecx                 ; do_lm_head = 0 (full layer, KV rows as a side effect)
+%else
+    mov ecx,2                   ; KV-only: K/V projections + cache store, skips attention, FFN and MoE of blk.40
+%endif
     call qwen4_mtp_step
 .pf_no_mtp:
     inc r14d
