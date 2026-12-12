@@ -3,7 +3,7 @@
 ;
 ; Reads build/gqa_job.bin (written by verify_gqa_split.py --gen), copies it into one GPU-visible buffer,
 ; applies the pointer relocations, runs the dispatch list and writes the requested byte range to
-; build/gqa_out.bin.   Kernel slot k lives at buffer + k*0x1000.
+; build/gqa_out.bin.   Kernel slot k lives at buffer + k*0x1000 (0 = k_gqa_split, 1 = k_gqa_combine, 2 = k_gqa_split8).
 ;
 ; job file:
 ;   +0x00 u32 ndisp   +0x04 u32 nreloc   +0x08 u64 file_bytes   +0x10 u64 out_off (image-relative)
@@ -32,6 +32,7 @@ align 64
 %endmacro
 KBIN bk_split,   "build/k_gqa_split.bin"
 KBIN bk_combine, "build/k_gqa_combine.bin"
+KBIN bk_split8,  "build/k_gqa_split8.bin"
 
 section .text
 global _start
@@ -66,6 +67,10 @@ _start:
     lea rdi,[rbx+0x1000]
     lea rsi,[bk_combine]
     mov ecx,bk_combine_SZ
+    rep movsb
+    lea rdi,[rbx+0x2000]
+    lea rsi,[bk_split8]
+    mov ecx,bk_split8_SZ
     rep movsb
 
     mov edi,AT_FDCWD

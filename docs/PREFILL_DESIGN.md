@@ -300,3 +300,13 @@ bit-identical to the previous kernel.
 0071 is exact but only gained ~5% standalone (6.85 -> 7.18 TMAC/s at N=256), so the exposed load latency was not the bound.
 `make KEXTRA=-DGEMM_NO_MATH` / `-DGEMM_NO_WLOAD` build the standalone kernel without the WMMA/dequant steps / without the
 weight loads (wrong results, timing only); `tools/gemm_bench.sh` runs the four combinations.
+
+## 0073: prefill attention, 8 query heads per wave (`k_gqa_split8`)
+
+Prefill fell from ~750 tok/s (2K tokens) to ~550 tok/s (7.6K) because `k_gqa_split` re-reads the full K/V rows once per
+(token, query head): Qwen4 has 16 query heads sharing 2 KV heads, so each K/V row was fetched 8x from L2.
+`k_gqa_split8` runs one wave per (token, KV head, 128-position chunk), keeps the 8 query heads' Q (64 VGPRs) and O (64 VGPRs)
+in registers, loads each K/V row once and prefetches row t+1 while row t is computed.  The partial layout is identical
+(head j of the wave is partial `b + (j << log2_nch)`), so `k_gqa_combine` is unchanged.  Used only while the layer-major
+prefill runs its attention stage (`g_attn8`); decode / MTP / single-token paths keep `k_gqa_split`.
+Test: `make clean && make KV_TYPE=f16 test-gqa8` (same float64 oracle and cases as `test-gqa`).

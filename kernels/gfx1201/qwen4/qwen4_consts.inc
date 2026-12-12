@@ -270,7 +270,8 @@ endstruc
 %define KSLOT_MOE_DN_Q5K_GRP    0x6A000     ; 8 KiB (~4.4 KiB)
 %define KSLOT_MOE_DN_Q6K_GRP    0x6C000     ; 8 KiB (~5 KiB)
 %define KSLOT_MOE_COMBINE_GRP   0x6E000     ; 4 KiB
-%define KSLOT_CODE_SIZE         0x70000     ; 448 KiB code arena
+%define KSLOT_GQA_SPLIT8        0x70000     ; 4 KiB (split-KV GQA stage 1 for prefill: 8 query heads per wave)
+%define KSLOT_CODE_SIZE         0x71000     ; 452 KiB code arena
 %define KSLOT_KERNARG           0x4B000
 %define KSLOT_KERNARG_BASE  0x50000     ; 5632 * 128B = 704 KiB kernarg ring for B=6 async AQL
 %define KSLOT_KERNARG_STRIDE 128

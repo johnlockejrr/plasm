@@ -19,6 +19,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 BUILD = os.path.join(HERE, "build")
 JOB = os.path.join(BUILD, "gqa_job.bin")
 OUT = os.path.join(BUILD, "gqa_out.bin")
+SPLIT8 = "--split8" in sys.argv        # test k_gqa_split8 (8 query heads per wave) instead of k_gqa_split
 
 MAX_SEQ = 4096                      # cache rows allocated in the test
 SCALE = np.float32(0.0625)
@@ -161,7 +162,10 @@ def gen():
             img[ka2 + o:ka2 + o + 8] = struct.pack("<Q", v)
             relocs.append(ka2 + o)
         img[ka2 + 0x20:ka2 + 0x24] = struct.pack("<I", nch)
-        disp.append((0, (nhid << log2) * 32, 32, 0, ka1))
+        if SPLIT8:
+            disp.append((2, ((ntok * 2) << log2) * 32, 32, 0, ka1))
+        else:
+            disp.append((0, (nhid << log2) * 32, 32, 0, ka1))
         disp.append((1, nhid * 32, 32, 0, ka2))
     # keep the inputs for --check (same generator order)
     ndisp, nreloc = len(disp), len(relocs)
@@ -196,5 +200,6 @@ if __name__ == "__main__":
     g.add_argument("--selftest", action="store_true")
     g.add_argument("--gen", action="store_true")
     g.add_argument("--check", action="store_true")
+    ap.add_argument("--split8", action="store_true", help="--gen: dispatch k_gqa_split8 (one wave per token and KV head) instead of k_gqa_split")
     a = ap.parse_args()
     sys.exit(selftest() if a.selftest else gen() if a.gen else check())

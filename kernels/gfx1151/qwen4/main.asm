@@ -159,6 +159,7 @@ INCBIN_K bk_topk_s1,"build/k_topk_s1.bin"
 INCBIN_K bk_topk_s2,"build/k_topk_s2.bin"
 INCBIN_K bk_gqa_split,"build/k_gqa_split.bin"
 INCBIN_K bk_gqa_combine,"build/k_gqa_combine.bin"
+INCBIN_K bk_gqa_split8,"build/k_gqa_split8.bin"
 %ifdef PLASM_LAYER_MAJOR
 INCBIN_K bk_gemm_q4_0_nt,"build/k_gemm_q4_0_nt.bin"
 %ifdef PLASM_GROUPED_MOE
@@ -209,6 +210,7 @@ g_kv_k:         resq 1          ; attention K cache (KV_TOTAL_BYTES)
 g_kv_v:         resq 1          ; attention V cache (KV_TOTAL_BYTES)
 g_attn_part:    resq 1          ; split-KV partials (ATTN_PART_BYTES)
 g_attn_gs_o:    resq 1          ; layer-major prefill (PLASM_KMAJOR): per-group stride of the O partials (0 = single shared region)
+g_attn8:        resd 1          ; 1 = run_gqa_attn uses k_gqa_split8 (8 query heads per wave; layer-major prefill only)
 g_attn_gs_ml:   resq 1          ;   per-group stride of the (m, l) partials
 g_attn_ml_off:  resq 1          ;   offset of group 0's (m, l) partials inside g_attn_part
 ; Prefix cache (serve mode): SNAP_N snapshots of the recurrent state (GDN + conv + PLE conv, one 64 MiB slot each).
@@ -388,6 +390,12 @@ run_gqa_attn:
     shl edx,5                   ; * 32 threads
     mov rdi,[g_code_vram]
     add rdi,KSLOT_GQA_SPLIT
+    cmp dword [g_attn8],0
+    je .a8_off
+    shr edx,3                   ; one wave per (token, kv head): ntok*2 << log2_nch waves
+    mov rdi,[g_code_vram]
+    add rdi,KSLOT_GQA_SPLIT8
+.a8_off:
     mov rsi,r9
     mov ecx,32
     xor r8d,r8d
@@ -3518,15 +3526,19 @@ qwen4_forward_prefill16:
     mov [g_attn_gs_o],rdx
     mov [g_attn_gs_ml],rax
     mov [g_attn_ml_off],r8
+    mov dword [g_attn8],1       ; prefill attention: all 8 query heads of a KV head share each K / V row
 %if (PLASM_PF_SKIP & 8) == 0
     PF_FOR_GROUPS_KM SEG_ATTN_B
 %endif
+    mov dword [g_attn8],0
     mov qword [g_attn_gs_o],0
     jmp .pf_attn_done
 .pf_attn_serial:
+    mov dword [g_attn8],1
 %if (PLASM_PF_SKIP & 8) == 0
     PF_FOR_GROUPS SEG_ATTN_B
 %endif
+    mov dword [g_attn8],0
 .pf_attn_done:
 %else
     PF_FOR_GROUPS SEG_ATTN_B
@@ -3825,6 +3837,7 @@ _start:
 %ifdef SPLIT_ATTN
     LOAD_K KSLOT_GQA_SPLIT,        bk_gqa_split
     LOAD_K KSLOT_GQA_COMBINE,      bk_gqa_combine
+    LOAD_K KSLOT_GQA_SPLIT8,       bk_gqa_split8
 %ifdef PLASM_LAYER_MAJOR
     LOAD_K KSLOT_GEMM_Q4_0_NT,     bk_gemm_q4_0_nt
 %ifdef PLASM_GROUPED_MOE
