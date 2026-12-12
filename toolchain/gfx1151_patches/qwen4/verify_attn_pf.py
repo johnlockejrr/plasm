@@ -196,12 +196,38 @@ def selftest():
 # ---------------------------------------------------------------------------------------------------------------------
 # Job file for test_attn / emu_attn_pf.py (generic dispatch player, same format as test_gqa)
 # ---------------------------------------------------------------------------------------------------------------------
-def kernarg(out, q, k, v, g, seq_len, ntok):
-    return struct.pack("<QQQQQIfII", out, q, k, v, g, seq_len, float(SCALE * LOG2E), ntok, 0)
+GSTRIDES = {5: 3 * 65536, 7: 65536 + 4096 * 3}   # cases whose token groups are NOT contiguous (like the layer-major prefill's group blocks)
+
+
+def gstride_of(ci):
+    return GSTRIDES.get(ci, 65536)
+
+
+def kernarg(out, q, k, v, g, seq_len, ntok, gstride):
+    return struct.pack("<QQQQQIfII", out, q, k, v, g, seq_len, float(SCALE * LOG2E), ntok, gstride)
+
+
+def scatter(arr, gstride):
+    """[ntok*16, 256] f32 -> bytes laid out as groups of 4 tokens spaced gstride bytes apart"""
+    ntok = arr.shape[0] // 16
+    ng = (ntok + 3) // 4
+    buf = np.zeros(ng * gstride, np.uint8)
+    for t in range(ntok):
+        o = (t >> 2) * gstride + (t & 3) * 16384
+        buf[o:o + 16384] = arr[t * 16:(t + 1) * 16].reshape(-1).view(np.uint8)
+    return buf
+
+
+def gather(raw, gstride, ntok):
+    out = np.zeros((ntok * 16, 256), np.float32)
+    for t in range(ntok):
+        o = (t >> 2) * gstride + (t & 3) * 16384
+        out[t * 16:(t + 1) * 16] = raw[o:o + 16384].view(np.float32).reshape(16, 256)
+    return out
 
 
 def out_stride_of(cases):
-    return max(OUT_STRIDE, max(nt for _, nt in cases) * 16 * 1024)
+    return max(OUT_STRIDE, max(((nt + 3) // 4) * (3 * 65536) for _, nt in cases))
 
 
 def gen(bench=False):
@@ -227,11 +253,13 @@ def gen(bench=False):
     put(v_off, V)
     for ci, (seq_len, ntok) in enumerate(cases):
         Q, G = case_inputs(rng, ntok)
-        q_off, g_off = alloc(Q.nbytes), alloc(G.nbytes)
-        put(q_off, Q)
-        put(g_off, G)
+        gs = gstride_of(ci) if not bench else 65536
+        qb, gb = scatter(Q, gs), scatter(G, gs)
+        q_off, g_off = alloc(len(qb)), alloc(len(gb))
+        img[q_off:q_off + len(qb)] = qb.tobytes()
+        img[g_off:g_off + len(gb)] = gb.tobytes()
         ka = alloc(128, 128)
-        img[ka:ka + 56] = kernarg(out_base + ci * stride, q_off, k_off, v_off, g_off, seq_len, ntok)[:56]
+        img[ka:ka + 56] = kernarg(out_base + ci * stride, q_off, k_off, v_off, g_off, seq_len, ntok, gs)[:56]
         for o in (0x00, 0x08, 0x10, 0x18, 0x20):
             relocs.append(ka + o)
         nwg = ((ntok + 15) // 16) * 4                 # (token tile) x (4 groups of 4 heads)
@@ -266,7 +294,7 @@ def check(only=None):
         Q, G = case_inputs(rng, ntok)                 # the rng stream must advance for every case
         if only is not None and ci not in only:
             continue
-        got = raw[ci * stride: ci * stride + ntok * 16 * 1024].view(np.float32).reshape(ntok * 16, 256)
+        got = gather(raw[ci * stride: (ci + 1) * stride], gstride_of(ci), ntok)
         ok &= tolerance_ok(got, reference(Q, G, K, V, seq_len, ntok), f"case {ci}: seq_len={seq_len:5d} ntok={ntok:3d}")
     print("RESULT:", "PASS" if ok else "FAIL")
     return 0 if ok else 1

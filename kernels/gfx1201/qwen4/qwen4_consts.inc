@@ -282,7 +282,8 @@ endstruc
 %define KSLOT_DELTA128_B4_PF    0x7A000     ; 8 KiB (prefill build of the delta kernel: stores only the last token's state)
 %define KSLOT_CONV4_SILU_PF     0x7C000     ; 4 KiB (group-batched prefill build of k_conv4_silu_b4)
 %define KSLOT_GEMM_Q4_0_NT2     0x7D000     ; 8 KiB (0093: two-tile Q4_0 GEMM; 4.1 KiB on gfx1151, outgrew the 4 KiB slot)
-%define KSLOT_CODE_SIZE         0x7F000     ; code arena
+%define KSLOT_ATTN_PF_WMMA      0x7F000     ; 12 KiB (PLASM_ATTN_WMMA, gfx1151 only: flash-style f16 WMMA prefill attention, ~11 KB)
+%define KSLOT_CODE_SIZE         0x82000     ; code arena
 %define KSLOT_KERNARG           0x4B000
 %define KSLOT_KERNARG_BASE  0x50000     ; 5632 * 128B = 704 KiB kernarg ring for B=6 async AQL
 %define KSLOT_KERNARG_STRIDE 128

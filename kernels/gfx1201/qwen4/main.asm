@@ -168,6 +168,9 @@ INCBIN_K bk_topk_s2,"build/k_topk_s2.bin"
 INCBIN_K bk_gqa_split,"build/k_gqa_split.bin"
 INCBIN_K bk_gqa_combine,"build/k_gqa_combine.bin"
 INCBIN_K bk_gqa_split8,"build/k_gqa_split8.bin"
+%ifdef PLASM_ATTN_WMMA
+INCBIN_K bk_attn_pf,"build/k_attn_pf_wmma.bin"
+%endif
 %ifdef PLASM_LAYER_MAJOR
 INCBIN_K bk_gemm_q4_0_nt,"build/k_gemm_q4_0_nt.bin"
 %ifdef PLASM_GROUPED_MOE
@@ -247,6 +250,8 @@ g_pf_state:     resq 1          ; g_state at chunk start (group 0 activation blo
 g_pf_pos:       resd 1          ; position of the chunk's first token
 g_pf_cur0:      resd 1          ; g_cur_slot at chunk start
 g_pf_groups:    resd 1          ; 4-token groups of the pass being run (runtime, <= PF_GROUPS)
+%define ATTN_SCALE_LOG2E_F32 0x3DB8AA3B   ; 0.0625 * log2(e), the scale k_attn_pf_wmma expects
+%define ATTN_PF_LDS 54528
 %define ATTN_KM_CAP 0x60000000    ; split-KV partials with one region per group (kernel-major attention); 1.5 GiB keeps G=128 passes kernel-major up to ~16K context
 %define REC_MAX 16384           ; recorded dispatches per replayed stage (groups x dispatches per group)
 %ifdef PLASM_KMAJOR
@@ -371,6 +376,44 @@ run_gqa_attn:
     push rcx                    ; [rsp+16] V
     push rdi                    ; [rsp+8]  ntok
     push rsi                    ; [rsp+0]  seq_len
+%ifdef PLASM_ATTN_WMMA
+    cmp dword [g_attn8],2
+    jne .no_wmma
+    ; flash-style WMMA prefill attention (gfx1151): ONE dispatch, no partials, no combine.  pf_km_replay merges the recorded
+    ; dispatches of all groups of the pass into one (ntok at +0x30 and the group stride at +0x34 are patched there).
+    ALLOC_KA r9
+    lea rdx,[rbx+ACT_ATTN_OUT]
+    mov [r9+0x00],rdx
+    lea rdx,[rbx+ACT_ATTN_Q]
+    mov [r9+0x08],rdx
+    mov rdx,[rsp+24]
+    mov [r9+0x10],rdx
+    mov rdx,[rsp+16]
+    mov [r9+0x18],rdx
+    lea rdx,[rbx+ACT_ATTN_GATE]
+    mov [r9+0x20],rdx
+    mov eax,[rsp+0]
+    mov [r9+0x28],eax
+    mov dword [r9+0x2C],ATTN_SCALE_LOG2E_F32
+    mov eax,[rsp+8]
+    mov [r9+0x30],eax
+    mov dword [r9+0x34],65536   ; contiguous tokens of one group
+    mov edx,eax
+    add edx,15
+    shr edx,4
+    shl edx,9                   ; tiles * 4 workgroups * 128 threads
+    mov rdi,[g_code_vram]
+    add rdi,KSLOT_ATTN_PF_WMMA
+    mov rsi,r9
+    mov ecx,128
+    mov r8d,ATTN_PF_LDS
+    mov r9d,1
+    KFD_ENQ
+    add rsp,32
+    pop rbp
+    ret
+.no_wmma:
+%endif
     lea eax,[rsi+rdi+126]
     shr eax,7
     mov ebp,4
@@ -3407,6 +3450,10 @@ pf_km_replay:
     cmp eax,KSLOT_GEMM_Q5K_NT
     je .gemm5
 %endif
+%ifdef PLASM_ATTN_WMMA
+    cmp eax,KSLOT_ATTN_PF_WMMA
+    je .attn_pf
+%endif
     cmp eax,KSLOT_GEMV_Q8_B4_FAST
     je .batch
     mov edx,KSLOT_SCALE_SILU_G          ; group-batched variants of the small per-group kernels (group stride at kernarg +0x70)
@@ -3576,6 +3623,26 @@ pf_km_replay:
     mov r9d,[r10+28]
     call REAL_ENQ
     jmp .i_next
+%ifdef PLASM_ATTN_WMMA
+.attn_pf:
+    ; WMMA prefill attention of ALL groups: group 0's record becomes one dispatch over 4 * groups tokens
+    ; (group g's tokens sit at group 0's Q / gate / out + g * PF_GRP_SPAN; token T sees seq_len(group 0) + T positions)
+    mov rsi,[r10+8]
+    mov eax,[g_pf_groups]
+    shl eax,2
+    mov [rsi+0x30],eax          ; ntok
+    mov dword [rsi+0x34],PF_GRP_SPAN
+    add eax,15
+    shr eax,4
+    shl eax,9                   ; tiles * 4 workgroups * 128 threads
+    mov edx,eax
+    mov rdi,[r10+0]
+    mov ecx,[r10+20]
+    mov r8d,[r10+24]
+    mov r9d,[r10+28]
+    call REAL_ENQ
+    jmp .i_next
+%endif
 .batch:
     mov rsi,[r10+8]             ; group 0's kernarg (the other groups' differ only by group * PF_GRP_SPAN in y / x)
     mov eax,[r10+16]
@@ -4149,6 +4216,15 @@ qwen4_forward_prefill16:
     call run_gemm_q4_0_nt
 
 %ifdef PLASM_KMAJOR
+%ifdef PLASM_ATTN_WMMA
+    ; WMMA flash attention needs no per-group partial regions: always kernel-major, one merged dispatch per layer
+    mov dword [g_attn8],2
+%if (PLASM_PF_SKIP & 8) == 0
+    PF_FOR_GROUPS_KM SEG_ATTN_B
+%endif
+    mov dword [g_attn8],0
+    jmp .pf_attn_done
+%endif
     ; per-group split-KV partial regions (stride from the pass's largest chunk count); if they do not fit, group-major
     mov eax,[g_pf_groups]
     dec eax
@@ -4490,6 +4566,9 @@ _start:
     LOAD_K KSLOT_GQA_SPLIT,        bk_gqa_split
     LOAD_K KSLOT_GQA_COMBINE,      bk_gqa_combine
     LOAD_K KSLOT_GQA_SPLIT8,       bk_gqa_split8
+%ifdef PLASM_ATTN_WMMA
+    LOAD_K KSLOT_ATTN_PF_WMMA,     bk_attn_pf
+%endif
     LOAD_K KSLOT_GEMM_Q8_0_NT,     bk_gemm_q8_0_nt
     LOAD_K KSLOT_GEMM_Q5K_NT,      bk_gemm_q5k_nt
     LOAD_K KSLOT_GDN_NORM_GATE_Q8_G, bk_gdn_norm_gate_q8_g

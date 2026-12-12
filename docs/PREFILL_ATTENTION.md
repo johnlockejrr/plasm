@@ -1,6 +1,8 @@
 # Prefill attention on WMMA (gfx1151) - `k_attn_pf_wmma`
 
-Status: **step 1 (standalone kernel + test) - not wired into the engine yet.**
+Status: kernel hardware-verified standalone (0096: 10/10 cases; 5-7 TMAC/s warm, ~5x the old kernel).  Step 3 (0097): wired into the
+layer-major prefill behind `-DPLASM_ATTN_WMMA` (off by default); `tools/attn_wmma_check.sh` measures accuracy (max |dlogit|, top-1) and
+time-to-first-token against the split-KV attention.
 
 ## Why
 
@@ -42,3 +44,13 @@ ones, unaligned or out-of-range LDS / global accesses.  It cannot see hardware h
 
 The files live in `toolchain/gfx1151_patches/qwen4/` (the generated tree `kernels/gfx1151` is rebuilt from there by
 `toolchain/port_gfx1201_to_gfx1151.py`; the kernel has no gfx1201 twin).
+
+## Engine integration (0097, `-DPLASM_ATTN_WMMA`)
+
+* `run_gqa_attn` with `g_attn8 = 2` records ONE dispatch (no partials, no combine) per group; `pf_km_replay` turns the recorded
+  dispatches of all groups into a single dispatch over `4 * groups` tokens: token T of the pass lives at group 0's Q / gate / out
+  + `(T >> 2) * PF_GRP_SPAN + (T & 3) * 16 KiB` (kernarg +0x30 ntok, +0x34 group stride) and sees `seq_len(group 0) + T` keys.
+* No per-group partial regions: the kernel-major path is always taken (the split-KV path falls back to group-major when its
+  partials exceed `ATTN_KM_CAP`).  Decode, MTP and the serial fallback keep the old kernels.
+* Code slot `KSLOT_ATTN_PF_WMMA` (12 KiB), 54528 B LDS.  Build: `make NASM_EXTRA="... -DPLASM_ATTN_WMMA" build/qwen4_kfd`
+  (the Makefile then also builds `k_attn_pf_wmma`).  gfx1151 only: the kernel has no gfx1201 twin.

@@ -276,6 +276,8 @@ class Emu:
             self.setv(w, a[0], V(w, a[1]) + V(w, a[2]))
         elif o == "v_sub_nc_u32":
             self.setv(w, a[0], V(w, a[1]) - V(w, a[2]))
+        elif o == "v_mul_lo_u32":
+            self.setv(w, a[0], (V(w, a[1]).astype(np.uint64) * V(w, a[2]).astype(np.uint64)) & M32)
         elif o == "v_mad_u32_u24":
             self.setv(w, a[0], (V(w, a[1]) & 0xFFFFFF).astype(np.uint64) * (V(w, a[2]) & 0xFFFFFF) + V(w, a[3]))
         elif o in ("v_mul_f32", "v_add_f32", "v_sub_f32", "v_max_f32"):

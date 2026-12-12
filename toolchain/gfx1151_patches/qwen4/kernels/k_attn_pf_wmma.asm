@@ -19,7 +19,9 @@
 ; Kernarg (56 B):
 ;   +0x00 u64 out (float[ntok*16, 256])   +0x08 u64 Q (float[ntok*16, 256])   +0x10 u64 K_cache (half[max_seq, 2, 256])
 ;   +0x18 u64 V_cache                     +0x20 u64 gate (float[ntok*16, 256])
-;   +0x28 u32 seq_len   +0x2C f32 scale*log2(e)   +0x30 u32 ntok
+;   +0x28 u32 seq_len   +0x2C f32 scale*log2(e)   +0x30 u32 ntok   +0x34 u32 gstride
+;   Token T of out / Q / gate lives at base + (T >> 2) * gstride + (T & 3) * 16384 (rows of 16 heads x 1 KiB): groups of 4 tokens
+;   spaced gstride bytes apart, as in the layer-major prefill (gstride = 65536 -> fully contiguous).
 ; Launch: block_x = 128, grid_x = ((ntok + 15) / 16) * 4 * 128, lds_bytes = 54528
 ; ============================================================================
 bits 64
@@ -174,7 +176,11 @@ times (256 - 64) db 0
 
     ; ---- Q (f32 global) -> f16 LDS.  Staging in v0..v47 (O is zeroed afterwards) ----
     ; global: Q + ((tokc * 16 + head) * 1024) + h * 512, LDS: Q row (r) + h * 256
-    R4_V_LSHLREV_B32_E32 V_T0, R_IMM(14), V_TOK
+    R4_V_LSHRREV_B32_E32 V_T0, R_IMM(2), V_TOK      ; token T -> group T >> 2 (stride s17), row T & 3 (16 KiB each)
+    R4_V_MUL_LO_U32      V_T0, 17, R_VSRC(V_T0)
+    R4_V_AND_B32_E32     V_T1, R_IMM(3), V_TOK
+    R4_V_LSHLREV_B32_E32 V_T1, R_IMM(14), V_T1
+    R4_V_ADD_NC_U32_E32  V_T0, R_VSRC(V_T0), V_T1
     R4_V_ADD_NC_U32_E32  V_T0, 34, V_T0
     R4_V_LSHRREV_B32_E32 V_T1, R_IMM(4), V_TID
     R4_V_AND_B32_E32     V_T1, R_IMM(1), V_T1
@@ -456,8 +462,12 @@ times (256 - 64) db 0
     R4_V_ADD_NC_U32_E32  V_T2, 22, V_R              ; tok (unclamped)
     R4_V_CMP_GT_U32_E32  16, V_T2                   ; vcc = ntok > tok
     R4_S_AND_SAVEEXEC_B32 32, S_VCC_LO              ; rows beyond ntok do not store
-    R4_V_LSHLREV_B32_E32 V_T1, R_IMM(14), V_T2
-    R4_V_ADD_NC_U32_E32  V_T1, 34, V_T1             ; (tok * 16 + head) * 1024
+    R4_V_LSHRREV_B32_E32 V_T1, R_IMM(2), V_T2       ; group = tok >> 2, row = tok & 3
+    R4_V_MUL_LO_U32      V_T1, 17, R_VSRC(V_T1)
+    R4_V_AND_B32_E32     V_T3, R_IMM(3), V_T2
+    R4_V_LSHLREV_B32_E32 V_T3, R_IMM(14), V_T3
+    R4_V_ADD_NC_U32_E32  V_T1, R_VSRC(V_T1), V_T3
+    R4_V_ADD_NC_U32_E32  V_T1, 34, V_T1             ; group * gstride + (tok & 3) * 16 KiB + head * 1024
     R4_V_LSHRREV_B32_E32 V_T2, R_IMM(4), V_TID
     R4_V_AND_B32_E32     V_T2, R_IMM(1), V_T2       ; h
     R4_V_LSHLREV_B32_E32 V_T2, R_IMM(2), V_T2
