@@ -148,6 +148,7 @@ bits 64
     R4_S_CBRANCH_SCC0    %%no_dxsx
     R4_GLOBAL_LOAD_B64   68, 7, 8, 0
 %%no_dxsx:
+%ifndef GEMM_NO_WLOAD                           ; timing experiments only (-DGEMM_NO_WLOAD / -DGEMM_NO_MATH): wrong results
     R4_GLOBAL_LOAD_U16   70, 4, 6, 0
     R4_GLOBAL_LOAD_B64   74, 5, 6, 0
     R4_GLOBAL_LOAD_U16   71, 4, 6, 18
@@ -156,6 +157,7 @@ bits 64
     R4_GLOBAL_LOAD_B64   78, 5, 6, 36
     R4_GLOBAL_LOAD_U16   73, 4, 6, 54
     R4_GLOBAL_LOAD_B64   80, 5, 6, 54
+%endif
     R4_S_ADD_CO_U32      6, 6, 19                   ; W_ptr += 72
     R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
     R4_S_ADD_CO_U32      8, 8, 20                   ; X_ptr += 160
@@ -340,10 +342,12 @@ times (256 - 64) db 0
 .no_pf:
 
     ; 3. Execute 4x Q4_0 WMMA steps (8x v_wmma_i32_16x16x16_iu8 per K=128!)
+%ifndef GEMM_NO_MATH
     WMMA_Q4_STEP         0, 20, 24, 6
     WMMA_Q4_STEP         1, 21, 26, 4
     WMMA_Q4_STEP         2, 22, 28, 2
     WMMA_Q4_STEP         3, 23, 30, 0
+%endif
 
     R4_S_BARRIER
 

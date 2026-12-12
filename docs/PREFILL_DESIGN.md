@@ -294,3 +294,9 @@ The loads of step i+1 (X tile -> v64..69, W blocks -> v70..81) are now issued ri
 and complete while step i computes; the per-block loadcnt waits inside the step are gone, 12 `v_mov` copy the W registers
 at the top of the step, and the descriptor asks for 96 VGPRs. Same instructions, same accumulation order: the output is
 bit-identical to the previous kernel.
+
+### G1 result and GEMM bound experiment (0072)
+
+0071 is exact but only gained ~5% standalone (6.85 -> 7.18 TMAC/s at N=256), so the exposed load latency was not the bound.
+`make KEXTRA=-DGEMM_NO_MATH` / `-DGEMM_NO_WLOAD` build the standalone kernel without the WMMA/dequant steps / without the
+weight loads (wrong results, timing only); `tools/gemm_bench.sh` runs the four combinations.

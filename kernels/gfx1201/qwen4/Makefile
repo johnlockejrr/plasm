@@ -2,6 +2,8 @@ BUILD := build
 MTP_K ?= 3
 # experiments for the host layer, e.g. make NASM_EXTRA='-DPLASM_BAR_ALL -DPLASM_GCR_BAR=0x103C0'
 NASM_EXTRA ?=
+# extra nasm flags for the standalone kernel binaries only, e.g. make KEXTRA=-DGEMM_NO_MATH test-gemm (timing experiments)
+KEXTRA ?=
 # KV cache element type: f16 (default: half the memory, split-KV attention) or f32 (old 4-byte cache).
 # Changing it needs a 'make clean'.   make KV_TYPE=f32
 KV_TYPE ?= f16
@@ -39,7 +41,7 @@ $(BUILD):
 	mkdir -p $@
 
 $(BUILD)/%.bin: kernels/%.asm ../../../toolchain/rdna4_gfx12.inc | $(BUILD)
-	nasm -Wall -Werror $(KVDEF) -I kernels -f bin $< -o $@
+	nasm -Wall -Werror $(KVDEF) $(KEXTRA) -I kernels -f bin $< -o $@
 
 $(BUILD)/kfd.o: ../kfd.asm ../kfd_consts.inc | $(BUILD)
 	nasm $(NASM_EXTRA) -Wall -Werror -w-reloc-rel -w-reloc-abs -I.. -f elf64 $< -o $@
