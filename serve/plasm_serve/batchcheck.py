@@ -89,6 +89,8 @@ def main(argv=None):
                 print("%6d %6d | recorded   ttft %.0f ms  (%.0f tok/s)" % (len(ids), len(ids) % 4, ttft[0] * 1000, len(ids) / ttft[0]))
     if a.decode:
         st = {}
+        text = "The quick brown fox jumps over the lazy dog. " * 100 + "Write a long, detailed story about a lighthouse keeper."
+        ids = tok.encode(render_chat(tok.chat_template, [{"role": "user", "content": text}], True, enable_thinking=True))
         t_first = [None]
         n = 0
         t0 = time.time()

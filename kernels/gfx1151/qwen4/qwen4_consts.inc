@@ -177,8 +177,10 @@ endstruc
 %define ACT_ARGMAX_IDX      0x22A10000  ; u32[6 * 2048]   (48 KiB)
 %define ACT_ARGMAX_OUT      0x22A20000  ; u32[6]
 ; GPU top-K candidate scratch (serve/sampling mode): per row 256 lists x 64 entries
-%define ACT_TOPK_VAL        0x22B00000  ; float[6 * 256 * 64] (1.5 MiB)
-%define ACT_TOPK_IDX        0x22C00000  ; u32[6 * 256 * 64]   (1.5 MiB)
+; Stage-1 top-K scratch is addressed per row at row * 0x40000 (enq_topk_rows), so each array spans 5 * 0x40000 + 64 KiB
+; (~1.31 MiB) for B_VERIFY = 6: the two arrays are 1.5 MiB apart so rows 4 and 5 of VAL do not run into IDX.
+%define ACT_TOPK_VAL        0x22B00000  ; float[256 * 64] per row, row stride 0x40000
+%define ACT_TOPK_IDX        0x22C80000  ; u32[256 * 64] per row, row stride 0x40000
 %define ST_TOTAL_SIZE       0x28000000  ; 640 MiB
 
 ; --- Executable Kernel & Kernarg GTT Arena (256 KiB = 0x40000) ---
