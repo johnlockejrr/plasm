@@ -68,8 +68,7 @@ bits 64
     R4_DS_LOAD_B64       40, 2, ((%1) * 256)
     R4_DS_LOAD_B64       42, 2, (1024 + (%1) * 256)
 
-    ; Wait only for this block's W loads (rest stay in flight!)
-    R4_S_WAIT_LOADCNT    %4
+    ; (W was copied to v20..31 at the top of the iteration; the next iteration's loads are in flight: no loadcnt wait)
 
     ; Unpack W nibbles -> B_lo (v[44:45]) & B_hi (v[46:47]) + cvt d_w -> fp32 (v52)
     R4_V_AND_B32_E32     44, 26, (%3)
@@ -141,8 +140,30 @@ bits 64
     R4_V_FMAC_F32_E32    15, R_VSRC(52), 53
 %endmacro
 
+; Issue the global loads of one K=128 iteration into the prefetch registers, then advance both pointers:
+;   X: q_x -> v[64:67] (all waves), (d_x, s_x) -> v[68:69] (waves 0..1); W: d_w -> v70..73, qs -> v[74:81]
+%macro GEMM_ISSUE_LOADS 0
+    R4_GLOBAL_LOAD_B128  64, 6, 8, 0
+    R4_S_CMP_LT_U32      14, R_IMM(2)
+    R4_S_CBRANCH_SCC0    %%no_dxsx
+    R4_GLOBAL_LOAD_B64   68, 7, 8, 0
+%%no_dxsx:
+    R4_GLOBAL_LOAD_U16   70, 4, 6, 0
+    R4_GLOBAL_LOAD_B64   74, 5, 6, 0
+    R4_GLOBAL_LOAD_U16   71, 4, 6, 18
+    R4_GLOBAL_LOAD_B64   76, 5, 6, 18
+    R4_GLOBAL_LOAD_U16   72, 4, 6, 36
+    R4_GLOBAL_LOAD_B64   78, 5, 6, 36
+    R4_GLOBAL_LOAD_U16   73, 4, 6, 54
+    R4_GLOBAL_LOAD_B64   80, 5, 6, 54
+    R4_S_ADD_CO_U32      6, 6, 19                   ; W_ptr += 72
+    R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
+    R4_S_ADD_CO_U32      8, 8, 20                   ; X_ptr += 160
+    R4_S_ADD_CO_CI_U32   9, 9, R_IMM(0)
+%endmacro
+
 ; 64-byte HSA Kernel Descriptor: entry=256, kernarg=48, lds=2560, vgprs=64, rsrc2=0x80
-RDNA4_KERNEL_DESC 256, 56, 2560, 64, 0, 0x80
+RDNA4_KERNEL_DESC 256, 56, 2560, 96, 0, 0x80
 times (256 - 64) db 0
 
     ; --- Load kernargs ---
@@ -290,35 +311,33 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32     15, R_IMM(0)
 
     ; =========================================================================
-    ; Main K-loop: 128 elements (4 Q4_0 blocks) per iteration
+    ; Main K-loop: 128 elements (4 Q4_0 blocks) per iteration, software-pipelined:
+    ; the loads of iteration i+1 (X tile -> v64..69, W blocks -> v70..81) are issued after iteration i's data is in LDS /
+    ; v20..31 and complete while iteration i computes.  Same arithmetic, same order as before.
     ; =========================================================================
+    GEMM_ISSUE_LOADS                                ; iteration 0 of this tile
 .k_loop:
-    ; 1. Issue X cooperative loads (all 4 waves load q_x; Wave 0..1 load d_x, s_x)
-    R4_GLOBAL_LOAD_B128  48, 6, 8, 0                ; v[48:51] = q_x (16B)
-    R4_S_CMP_LT_U32      14, R_IMM(2)               ; wave_id < 2? (uniform!)
-    R4_S_CBRANCH_SCC0    .no_dxsx_ld
-    R4_GLOBAL_LOAD_B64   52, 7, 8, 0                ; v[52:53] = (d_x, s_x) (8B)
-.no_dxsx_ld:
+    R4_S_WAIT_LOADCNT    0                          ; this iteration's X and W have landed
 
-    ; 2. Prefetch all 4 Q4_0 blocks of W_q4_0 for this wave's 16 rows (72B/row)
-    R4_GLOBAL_LOAD_U16   20, 4, 6, 0
-    R4_GLOBAL_LOAD_B64   24, 5, 6, 0
-    R4_GLOBAL_LOAD_U16   21, 4, 6, 18
-    R4_GLOBAL_LOAD_B64   26, 5, 6, 18
-    R4_GLOBAL_LOAD_U16   22, 4, 6, 36
-    R4_GLOBAL_LOAD_B64   28, 5, 6, 36
-    R4_GLOBAL_LOAD_U16   23, 4, 6, 54
-    R4_GLOBAL_LOAD_B64   30, 5, 6, 54
-
-    ; Wait ONLY for X loads (8 W loads stay in flight during ds_store + s_barrier!)
-    R4_S_WAIT_LOADCNT    8
-    R4_DS_STORE_B128     1, 48, 0
+    R4_DS_STORE_B128     1, 64, 0
     R4_S_CMP_LT_U32      14, R_IMM(2)
     R4_S_CBRANCH_SCC0    .no_dxsx_st
-    R4_DS_STORE_B64      16, 52, 0
+    R4_DS_STORE_B64      16, 68, 0
 .no_dxsx_st:
+%assign _i 0
+%rep 12
+    R4_V_MOV_B32_E32     (20 + _i), R_VSRC(70 + _i) ; W2 -> W (v20..31)
+%assign _i _i + 1
+%endrep
     R4_S_WAIT_DSCNT      0
     R4_S_BARRIER
+
+    ; prefetch iteration i + 1 (not past the last one)
+    R4_S_ADD_CO_U32      33, 18, R_IMM(1)
+    R4_S_CMP_LT_U32      33, 17
+    R4_S_CBRANCH_SCC0    .no_pf
+    GEMM_ISSUE_LOADS
+.no_pf:
 
     ; 3. Execute 4x Q4_0 WMMA steps (8x v_wmma_i32_16x16x16_iu8 per K=128!)
     WMMA_Q4_STEP         0, 20, 24, 6
@@ -327,12 +346,6 @@ times (256 - 64) db 0
     WMMA_Q4_STEP         3, 23, 30, 0
 
     R4_S_BARRIER
-
-    ; 4. Advance W_ptr += 72, X_ptr += 160
-    R4_S_ADD_CO_U32      6, 6, 19
-    R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
-    R4_S_ADD_CO_U32      8, 8, 20
-    R4_S_ADD_CO_CI_U32   9, 9, R_IMM(0)
 
     R4_S_ADD_CO_U32      18, 18, R_IMM(1)
     R4_S_CMP_LT_U32      18, 17

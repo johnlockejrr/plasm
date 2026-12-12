@@ -285,3 +285,12 @@ pointers (here y and x; weights are shared) by `group * gstride`.
 in place, WGs per group rounded up to a power of two). Converted so far: `k_gemv_q8_b4_k8192`, `k_gemv_q8_b4_k256`,
 `k_gemv_q8_b4_fast` (the hyper-connection down/up projections and the GDN beta/alpha GEMV): ~26K dispatches per pass.
 `run_gemv_q8_b4` writes `+0x30 = 0`, so decode and group-major callers are unchanged.
+
+### G1: software-pipelined dense GEMM (0071)
+
+`k_gemm_q4_0_nt` issued every global load at the top of a K=128 step and used it in the same step, so the full memory
+latency was exposed once per step (6.85 TMAC/s standalone, ~23% of the int8 WMMA peak, with weights read at only 15 GB/s).
+The loads of step i+1 (X tile -> v64..69, W blocks -> v70..81) are now issued right after step i's data is in LDS / v20..31
+and complete while step i computes; the per-block loadcnt waits inside the step are gone, 12 `v_mov` copy the W registers
+at the top of the step, and the descriptor asks for 96 VGPRs. Same instructions, same accumulation order: the output is
+bit-identical to the previous kernel.
