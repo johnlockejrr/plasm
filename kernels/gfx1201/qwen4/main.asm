@@ -3428,7 +3428,9 @@ PF_GEMV_GRP pf_gemv_f32_grp, KSLOT_GEMV_F32
 ; matrix is fetched T times less often than group-major, while a tile's x rows (T * 32 KiB) stay in L2.
 ; x of group g is at x + g * 32768 (host-written staging rows: 4 tokens x 8 KiB), y of group g at y + g * PF_GRP_SPAN.
 ; rdi = y (group 0), rsi = W, rdx = x (group 0), ecx = M (power of two), r8d = K, r9d = barrier, eax = y_stride, r10d = x_stride
-%define PLE_TILE_LOG2 3
+%ifndef PLE_TILE_LOG2
+%define PLE_TILE_LOG2 3          ; groups per tile = 2^k (0 = plain group-major); override with -DPLE_TILE_LOG2=k
+%endif
 pf_gemv_bf16_ple:
     ALLOC_KA r11
     mov [r11+0x00],rdi
