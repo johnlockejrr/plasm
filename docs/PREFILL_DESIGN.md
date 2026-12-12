@@ -273,3 +273,15 @@ and `rec_enqueue` fails cleanly with fatal 0xE0A2 if a kernarg pointer reaches t
 3 attention, 4 FFN_A, 5 router/top-k, 6 grouped MoE, 7 FFN_C tail). Outputs are garbage; the wall-time difference to the
 unskipped build is each stage's real cost under kernel-major overlap, which the per-dispatch-sync profile cannot show.
 `tools/pf_skip_bench.sh` builds and times all of them.
+
+### P3b: group-batched dispatches in the kernel-major replay (0070)
+
+Per-stage skip timings (0069) and the profile showed the per-group stages cost ~5 us per dispatch (92K dispatches per
+435-token pass), not arithmetic. Kernels may now take a group dimension through three kernarg words:
+`+0x30 gstride` (bytes, 0 = off), `+0x34 shift`, `+0x38 WGs per group`. A group-aware kernel computes
+`group = wg >> shift`, `row = wg & ((1 << shift) - 1)`, ends at once if `row >= WGs per group`, and offsets its per-group
+pointers (here y and x; weights are shared) by `group * gstride`.
+`pf_km_replay` folds the G recorded dispatches of such a kernel into ONE dispatch of group 0's record (kernarg patched
+in place, WGs per group rounded up to a power of two). Converted so far: `k_gemv_q8_b4_k8192`, `k_gemv_q8_b4_k256`,
+`k_gemv_q8_b4_fast` (the hyper-connection down/up projections and the GDN beta/alpha GEMV): ~26K dispatches per pass.
+`run_gemv_q8_b4` writes `+0x30 = 0`, so decode and group-major callers are unchanged.

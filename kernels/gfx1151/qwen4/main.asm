@@ -507,6 +507,7 @@ run_gemv_q8_b4:
     mov [r11+0x20],eax          ; y_stride_bytes
     mov [r11+0x24],r10d         ; x_stride_bytes
     mov dword [r11+0x28],B_VERIFY
+    mov dword [r11+0x30],0      ; no group dimension (pf_km_replay patches it for batched dispatches)
     mov edx,ecx
     mov rdi,[g_code_vram]
     mov rsi,r11
@@ -3028,6 +3029,19 @@ pf_km_replay:
     test r13d,r13d
     jz .done
 .i_lp:
+    ; group-aware kernels (gstride in kernarg +0x30): the dispatch of all groups becomes ONE dispatch of group 0's record
+    mov eax,ebp
+    shl rax,5
+    lea r10,[g_rec_buf]
+    add r10,rax
+    mov rax,[r10+0]
+    sub rax,[g_code_vram]
+    cmp eax,KSLOT_GEMV_Q8_B4_K8192
+    je .batch
+    cmp eax,KSLOT_GEMV_Q8_B4_K256
+    je .batch
+    cmp eax,KSLOT_GEMV_Q8_B4_FAST
+    je .batch
     xor r12d,r12d               ; g
 .g_lp:
     mov eax,r12d
@@ -3050,9 +3064,37 @@ pf_km_replay:
     inc r12d
     cmp r12d,[g_pf_groups]
     jb .g_lp
+.i_next:
     inc ebp
     cmp ebp,r13d
     jb .i_lp
+    jmp .done
+.batch:
+    mov rsi,[r10+8]             ; group 0's kernarg (the other groups' differ only by group * PF_GRP_SPAN in y / x)
+    mov eax,[r10+16]
+    mov ecx,[r10+20]
+    xor edx,edx
+    div ecx                     ; eax = WGs per group
+    mov [rsi+0x38],eax
+    lea r11d,[rax-1]
+    xor ecx,ecx
+    test r11d,r11d
+    jz .sh_done
+    bsr ecx,r11d
+    inc ecx                     ; shift = ceil(log2(WGs))
+.sh_done:
+    mov [rsi+0x34],ecx
+    mov dword [rsi+0x30],PF_GRP_SPAN
+    mov eax,[g_pf_groups]
+    shl eax,cl                  ; groups << shift WGs
+    mov ecx,[r10+20]
+    mov edx,eax
+    imul edx,ecx                ; grid threads
+    mov rdi,[r10+0]
+    mov r8d,[r10+24]
+    mov r9d,[r10+28]
+    call REAL_ENQ
+    jmp .i_next
 .done:
     mov dword [g_rec_n],0
     pop r13

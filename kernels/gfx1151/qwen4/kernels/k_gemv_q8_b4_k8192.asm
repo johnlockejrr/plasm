@@ -10,12 +10,13 @@
 ; Kernarg (48B, identical to k_gemv_q8_b4.asm):
 ;   +0x00: u64 y_base, +0x08: u64 W_q8_0, +0x10: u64 x_q8_1_base
 ;   +0x18: u32 M, +0x1C: u32 K (==8192), +0x20: u32 y_stride, +0x24: u32 x_stride
+; Group dimension (prefill): kernarg +0x30 u32 gstride (0 = off), +0x34 u32 shift, +0x38 u32 WGs per group (see the prologue).
 ; Launch: block_x = 256, num_wg = M (grid_x = M * 256), lds_bytes = 128
 ; ============================================================================
 bits 64
 %include "../../../../toolchain/rdna35_gfx1151.inc"
 
-RDNA4_KERNEL_DESC 256, 48, 128, 48, 0, 0x80
+RDNA4_KERNEL_DESC 256, 60, 128, 48, 0, 0x80
 times (256 - 64) db 0
 
 ; Single-pass 32-elem Q8_0 x Q8_1 dot for 1 token (no K-loop -> MUL directly):
@@ -38,7 +39,28 @@ times (256 - 64) db 0
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = row
     R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=y, s[6:7]=W, s[8:9]=x0, s10=M, s11=K
     R4_S_LOAD_B64        24, 0, 32                  ; s24=y_stride, s25=x_stride
+    R4_S_LOAD_B64        26, 0, 0x30                ; s26=gstride, s27=shift
+    R4_S_LOAD_B32        28, 0, 0x38                ; s28=WGs per group
     R4_S_WAIT_KMCNT      0
+
+    ; ---- layer-major prefill group dimension (kernarg +0x30 gstride, +0x34 shift, +0x38 WGs per group; gstride 0 = off):
+    ;      wg = group << shift | row; WGs with row >= n_wg end at once; y and x are offset by group * gstride.
+    R4_S_CMP_EQ_U32      26, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .pfg_off
+    R4_S_LSHR_B32        29, 2, 27                  ; group
+    R4_S_LSHL_B32        30, R_IMM(1), 27
+    R4_S_SUB_CO_U32      30, 30, R_IMM(1)
+    R4_S_AND_B32         2, 2, 30                   ; row
+    R4_S_CMP_LT_U32      2, 28
+    R4_S_CBRANCH_SCC1    .pfg_run
+    R4_S_ENDPGM
+.pfg_run:
+    R4_S_MUL_I32         29, 29, 26
+    R4_S_ADD_CO_U32      4, 4, 29
+    R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
+    R4_S_ADD_CO_U32      8, 8, 29
+    R4_S_ADD_CO_CI_U32   9, 9, R_IMM(0)
+.pfg_off:
 
     ; W_ptr += row * (256 * 34) = row * 8704
     R4_S_MOV_B32_LIT     13, 8704
