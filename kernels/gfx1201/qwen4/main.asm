@@ -208,6 +208,9 @@ g_h_mtp_ptr:    resq 1          ; GPU VA of post-L39 h for next MTP Draft 1
 g_kv_k:         resq 1          ; attention K cache (KV_TOTAL_BYTES)
 g_kv_v:         resq 1          ; attention V cache (KV_TOTAL_BYTES)
 g_attn_part:    resq 1          ; split-KV partials (ATTN_PART_BYTES)
+g_attn_gs_o:    resq 1          ; layer-major prefill (PLASM_KMAJOR): per-group stride of the O partials (0 = single shared region)
+g_attn_gs_ml:   resq 1          ;   per-group stride of the (m, l) partials
+g_attn_ml_off:  resq 1          ;   offset of group 0's (m, l) partials inside g_attn_part
 ; Prefix cache (serve mode): SNAP_N snapshots of the recurrent state (GDN + conv + PLE conv, one 64 MiB slot each).
 ; The KV rows [0,len) stay in the live KV cache; a snapshot is dropped as soon as a request overwrites them.
 g_snap_base:    resq 1          ; GPU VA of the SNAP_N * 64 MiB pool
@@ -230,6 +233,7 @@ g_pf_state:     resq 1          ; g_state at chunk start (group 0 activation blo
 g_pf_pos:       resd 1          ; position of the chunk's first token
 g_pf_cur0:      resd 1          ; g_cur_slot at chunk start
 g_pf_groups:    resd 1          ; 4-token groups of the pass being run (runtime, <= PF_GROUPS)
+%define ATTN_KM_CAP 0x20000000    ; split-KV partials with one region per group (kernel-major attention)
 %define REC_MAX 8192            ; recorded dispatches per replayed stage (groups x dispatches per group)
 %ifdef PLASM_KMAJOR
 g_rec_on:       resd 1          ; 1 = rec_enqueue records dispatches instead of issuing them
@@ -327,6 +331,26 @@ print_u64:
 ;   edi = ntok, esi = seq_len of token 0 (token t attends seq_len + t positions), rdx = K layer base, rcx = V layer base
 ; Stage 1 runs one wave per (token, head, 128-position chunk); stage 2 merges the chunks.
 ; nch = next power of two >= max(4, ceil((seq_len + ntok - 1) / 128)); empty chunks are handled by the kernels.
+%macro ATTN_O 0                 ; rax = this group's O-partials base (r12d = group; g_attn_gs_o = 0 -> the shared region)
+    mov rax,[g_attn_part]
+    mov rdx,[g_attn_gs_o]
+    imul rdx,r12
+    add rax,rdx
+%endmacro
+%macro ATTN_ML 0                ; rax = this group's O base -> rax = its (m, l) partials base
+    mov rdx,[g_attn_gs_o]
+    test rdx,rdx
+    jnz %%g
+    add rax,ATTN_PART_O_BYTES
+    jmp %%d
+%%g:
+    mov rax,[g_attn_part]
+    add rax,[g_attn_ml_off]
+    mov rdx,[g_attn_gs_ml]
+    imul rdx,r12
+    add rax,rdx
+%%d:
+%endmacro
 run_gqa_attn:
     push rbp
     push rdx                    ; [rsp+24] K
@@ -344,7 +368,7 @@ run_gqa_attn:
 .nd:
     bsf ecx,ebp                 ; cl = log2(nch)
     ALLOC_KA r9
-    mov rax,[g_attn_part]
+    ATTN_O
     mov [r9+0x00],rax
     lea rdx,[rbx+ACT_ATTN_Q]
     mov [r9+0x08],rdx
@@ -352,7 +376,7 @@ run_gqa_attn:
     mov [r9+0x10],rdx
     mov rdx,[rsp+16]
     mov [r9+0x18],rdx
-    add rax,ATTN_PART_O_BYTES
+    ATTN_ML
     mov [r9+0x20],rax
     mov eax,[rsp+0]
     mov [r9+0x28],eax
@@ -373,9 +397,9 @@ run_gqa_attn:
     ALLOC_KA r9
     lea rdx,[rbx+ACT_ATTN_OUT]
     mov [r9+0x00],rdx
-    mov rax,[g_attn_part]
+    ATTN_O
     mov [r9+0x08],rax
-    add rax,ATTN_PART_O_BYTES
+    ATTN_ML
     mov [r9+0x10],rax
     lea rdx,[rbx+ACT_ATTN_GATE]
     mov [r9+0x18],rdx
@@ -3363,7 +3387,45 @@ qwen4_forward_prefill16:
     mov r10d,2560
     call run_gemm_q4_0_nt
 
+%ifdef PLASM_KMAJOR
+    ; per-group split-KV partial regions (stride from the pass's largest chunk count); if they do not fit, group-major
+    mov eax,[g_pf_groups]
+    dec eax
+    shl eax,2
+    add eax,[g_pf_pos]
+    add eax,131                 ; (last group's seq_len + 4 + 126)
+    shr eax,7
+    mov ecx,4
+.pf_nch_lp:
+    cmp ecx,eax
+    jae .pf_nch_ok
+    add ecx,ecx
+    jmp .pf_nch_lp
+.pf_nch_ok:
+    mov rdx,rcx
+    shl rdx,16                  ; 64 ids * nch * 1024 B  (O partials per group)
+    mov rax,rcx
+    shl rax,9                   ; 64 ids * nch * 8 B     ((m, l) per group)
+    mov r8d,[g_pf_groups]
+    mov r9,rdx
+    add r9,rax
+    imul r9,r8                  ; total bytes
+    mov r10,ATTN_KM_CAP
+    cmp r9,r10
+    ja .pf_attn_serial
+    imul r8,rdx
+    mov [g_attn_gs_o],rdx
+    mov [g_attn_gs_ml],rax
+    mov [g_attn_ml_off],r8
+    PF_FOR_GROUPS_KM SEG_ATTN_B
+    mov qword [g_attn_gs_o],0
+    jmp .pf_attn_done
+.pf_attn_serial:
     PF_FOR_GROUPS SEG_ATTN_B
+.pf_attn_done:
+%else
+    PF_FOR_GROUPS SEG_ATTN_B
+%endif
 
     mov rbx,[g_pf_state]
     lea rdi,[rbx+ACT_BLOCK_OUT]
@@ -3652,7 +3714,11 @@ _start:
     jz .e_alloc
     mov [g_kv_v],rax
 %ifdef SPLIT_ATTN
+%ifdef PLASM_KMAJOR
+    mov rdi,ATTN_KM_CAP
+%else
     mov rdi,ATTN_PART_BYTES
+%endif
     mov rsi,KFD_ALLOC_VRAM_PUBLIC
     call kfd_alloc
     test rax,rax

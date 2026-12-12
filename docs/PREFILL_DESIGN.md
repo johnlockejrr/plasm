@@ -225,3 +225,9 @@ SEG_FFN_B_CORE, SEG_FFN_C_TAIL) are therefore run with `g_rec_on = 1`: `rec_enqu
 group, ...  The first group's dispatch keeps its recorded barrier, the rest use barrier 0, so the small kernels overlap.
 Not converted: SEG_GDN_B (conv/delta state is sequential across groups) and SEG_ATTN_B (GQA split partials live in one
 shared `g_attn_part` buffer).  No kernel changed, so numerics must be bit-identical to the group-major build.
+
+Note 0063: attention joins the kernel-major replay.  With PLASM_KMAJOR the split-KV partials get one region per group
+(`g_attn_gs_o` / `g_attn_gs_ml` / `g_attn_ml_off`, stride from the pass's largest chunk count; 512 MiB buffer).  If the
+regions of a pass do not fit (very long context x many groups) that layer falls back to group-major attention.  Decode
+and the 4-token path keep the single shared region (strides 0).  QK-norm/RoPE/KV-store of all groups is issued before
+any GQA; GQA masks by each token's own position, so later groups' KV entries are never read early.
