@@ -127,6 +127,7 @@ INCBIN_K bk_conv4_b4,    "build/k_conv4_silu_b4.bin"
 INCBIN_K bk_gemv_q4_0,   "build/k_gemv_q4_0.bin"
 INCBIN_K bk_hc_comb_norm,"build/k_hc_comb_norm.bin"
 INCBIN_K bk_gemm_q8_0_nt,"build/k_gemm_q8_0_nt.bin"
+INCBIN_K bk_gdn_norm_gate_q8_g, "build/k_gdn_norm_gate_q8_g.bin"
 INCBIN_K bk_gemm_q5k_nt,"build/k_gemm_q5k_nt.bin"
 INCBIN_K bk_scale_silu_g, "build/k_scale_silu_g.bin"
 INCBIN_K bk_hc_pre_mix_g, "build/k_hc_pre_mix_g.bin"
@@ -2594,10 +2595,14 @@ hc_b4_body:
 %assign _t (_t + 1)
 %endrep
 %if B_VERIFY == 4
+%ifdef GDN_NORM_DEFER
+    ENQ KSLOT_DELTA128_B4_FAST, (256*32), 32, 0, 1      ; layer-major prefill: norm/gate of all groups runs once after the group loop (SEG_GDN_NORM_ALL)
+%else
     push r9
     ENQ KSLOT_DELTA128_B4_FAST, (256*32), 32, 0, 1
     pop r9
     ENQ KSLOT_GDN_NORM_GATE_Q8, (128*32), 32, 0, 1
+%endif
 %else
     mov dword [r9+0x70],B_VERIFY
     ENQ KSLOT_DELTA128_B6, (32*128), 128, 2048, 1
@@ -4026,7 +4031,34 @@ qwen4_forward_prefill16:
     call run_gemm_q4_0_nt
 
 %if (PLASM_PF_SKIP & 4) == 0
+%ifdef PLASM_KMAJOR
+%define GDN_NORM_DEFER 1
+%endif
     PF_FOR_GROUPS SEG_GDN_B
+%ifdef GDN_NORM_DEFER
+%undef GDN_NORM_DEFER
+    ; ONE norm/gate dispatch for every group of the pass: all deltas are done, the groups' pre-norm outputs are independent
+    mov rbx,[g_pf_state]
+    ALLOC_KA r9
+    lea rdx,[rbx+ACT_MIX_Q8]
+    mov [r9+0x00],rdx
+    lea rdx,[rbx+ACT_QKV_CONV]
+    mov [r9+0x08],rdx
+    lea rdx,[rbx+ACT_QKVZ+32768]
+    mov [r9+0x10],rdx
+    mov rdx,[r15+Q4Layer.ssm_norm]
+    mov [r9+0x38],rdx
+    mov dword [r9+0x70],PF_GRP_SPAN
+    mov rdi,[g_code_vram]
+    add rdi,KSLOT_GDN_NORM_GATE_Q8_G
+    mov rsi,r9
+    mov edx,[g_pf_groups]
+    shl edx,12                  ; groups * 128 WGs * 32 threads
+    mov ecx,32
+    xor r8d,r8d
+    mov r9d,1
+    KFD_ENQ
+%endif
 %endif
 
     mov rbx,[g_pf_state]
@@ -4416,6 +4448,7 @@ _start:
     LOAD_K KSLOT_GQA_SPLIT8,       bk_gqa_split8
     LOAD_K KSLOT_GEMM_Q8_0_NT,     bk_gemm_q8_0_nt
     LOAD_K KSLOT_GEMM_Q5K_NT,      bk_gemm_q5k_nt
+    LOAD_K KSLOT_GDN_NORM_GATE_Q8_G, bk_gdn_norm_gate_q8_g
     LOAD_K KSLOT_SCALE_SILU_G,     bk_scale_silu_g
     LOAD_K KSLOT_HC_PRE_MIX_G,     bk_hc_pre_mix_g
     LOAD_K KSLOT_HC_COMB_NORM_G,   bk_hc_comb_norm_g

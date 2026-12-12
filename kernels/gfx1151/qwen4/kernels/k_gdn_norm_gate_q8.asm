@@ -8,6 +8,7 @@
 ;
 ; Exact same 96B kernarg ABI as k_delta128_b4.asm & k_delta128_b4_fast.asm!
 ; Launch: block_x = 32, grid_x = 128 * 32 (4096), lds_bytes = 0
+; -DGROUPED (k_gdn_norm_gate_q8_g): grid_x = G * 4096, workgroup = group * 128 + t * 32 + hv, out_q8 / qkv_conv / z offset by group * kernarg[+0x70]
 ; ============================================================================
 bits 64
 %include "../../../../toolchain/rdna35_gfx1151.inc"
@@ -17,13 +18,35 @@ RDNA4_KERNEL_DESC 256, 96, 0, 32, 0, 0x80
 times (256 - 64) db 0
 
     ; tgid = t * 32 + hv (0..127)
+%ifdef GROUPED
+    ; k_gdn_norm_gate_q8_g: tgid = group * 128 + t * 32 + hv, one dispatch for all groups of a layer-major prefill pass
+    R4_S_MOV_B32         43, S_TTMP9
+    R4_S_LSHR_B32        40, 43, R_IMM(7)           ; group
+    R4_S_LSHL_B32        41, 40, R_IMM(7)
+    R4_S_SUB_CO_U32      42, 43, 41                 ; local = t * 32 + hv
+    R4_S_LSHR_B32        2, 42, R_IMM(5)            ; s2 = t (0..3)
+    R4_S_AND_B32         3, 42, R_IMM(31)           ; s3 = hv (0..31)
+%else
     R4_S_AND_B32         3, S_TTMP9, R_IMM(31)      ; s3 = hv (0..31)
     R4_S_LSHR_B32        2, S_TTMP9, R_IMM(5)       ; s2 = t (0..3)
+%endif
 
     ; Load kernarg pointers
     R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=out_q8, s[6:7]=qkv, s[8:9]=z
     R4_S_LOAD_B64        18, 0, 56                  ; s[18:19]=ssm_norm
+%ifdef GROUPED
+    R4_S_LOAD_B32        44, 0, 0x70                ; group stride (bytes)
+%endif
     R4_S_WAIT_KMCNT      0
+%ifdef GROUPED
+    R4_S_MUL_I32         40, 40, 44                 ; group * stride: offsets out_q8, qkv_conv and z (ssm_norm is a weight)
+    R4_S_ADD_CO_U32      4, 4, 40
+    R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
+    R4_S_ADD_CO_U32      6, 6, 40
+    R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
+    R4_S_ADD_CO_U32      8, 8, 40
+    R4_S_ADD_CO_CI_U32   9, 9, R_IMM(0)
+%endif
 
     ; Advance gdn_out_q8_base += t * 5120
     R4_S_MOV_B32_LIT     20, 5120

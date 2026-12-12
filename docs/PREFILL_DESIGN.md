@@ -450,3 +450,12 @@ descriptor per token for the 4 streams (token stride 8192 B in y, 5120 B in x) i
 `pf_km_replay` (`.gemm5`) merges the descriptors of a round into a single GEMM: slot = group of 4 streams (stride
 `PF_GRP_SPAN`), 4 slots = one 16-token tile, split shift as in the Q4_0 / Q8_0 drivers.  The weights are read once per round
 of 8 tokens instead of 32 times.  `attn_k` / `attn_v` / the HC mix GEMVs of the MTP block are small and stay per token.
+
+## 0090 - GDN norm/gate batched across the groups of a pass
+
+`SEG_GDN_B` ran four dependent dispatches per group and layer (BA GEMV, conv4+SiLU, delta rule, norm/gate). The delta
+rule has to stay serial over the groups (the recurrent state), but the norm/gate epilogue only reads the delta kernel's
+pre-norm output of its own group, so in the layer-major prefill it now runs once per layer for all groups:
+`k_gdn_norm_gate_q8_g` (`-DGROUPED` build of `k_gdn_norm_gate_q8`; workgroup = group*128 + t*32 + hv; out_q8 / qkv_conv / z are
+offset by group * kernarg[+0x70] = PF_GRP_SPAN). The decode / MTP path (`SEG_GDN_B` outside the group loop) is unchanged.
+Numerics are unchanged (same per-element math), so the batchcheck must be bit-identical to the 0089 reference.
