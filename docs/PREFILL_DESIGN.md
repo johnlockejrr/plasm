@@ -237,3 +237,12 @@ about 100 ms at the APU's bandwidth), so prefill time ~ passes x sweep + tokens 
 with the power-of-two cascade.  Now G = the largest multiple of 4 groups <= PF_GROUPS with 4G < tokens left and no snapshot
 position inside (e.g. 435 tokens -> one 432-token pass with PF_GROUPS=128).  PF_GROUPS=128 (512 tokens/pass) needs
 ST_TOTAL_SIZE 1280 MiB (qwen4_consts.inc).
+
+## D1 (0065): decode profile and the router GEMV
+
+Decode profile (profile build, 254 tokens, 2.82 tokens/step): GEMV_Q4_0_B4_FAST 15 %, expert GU/DN ~21 % (at the
+bandwidth roofline for 4 tokens), GEMV_BF16 (router) 6.7 % at ~19 GB/s, HC_COMB_NORM 5.9 % (only 16 workgroups),
+HC mix GEMVs (K8192/K256) 6.5 %, small F32 / quantise kernels ~5 %, MTP draft ~10 %, host ~10 %.
+k_gemv_bf16 B4 mode waited for memory twice per iteration (16 iterations, ~1 us DRAM latency each): now a 4x-unrolled
+loop issues all loads of 4 iterations before one wait; the FMA order per accumulator is unchanged, so the result is
+bit-identical (K % 512 != 0 falls back to the old loop).
