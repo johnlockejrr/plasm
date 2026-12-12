@@ -444,6 +444,11 @@
     dd ((((%4) & 0x1FF) << 18) | (((%3) & 0x1FF) << 9) | ((%2) & 0x1FF))
 %endmacro
 
+%macro R4_V_BFI_B32 4               ; vdst, mask, src1, src2 -> (mask & src1) | (~mask & src2) (op=0x212)
+    dd (0xD6120000 | ((%1) & 0xFF))
+    dd ((((%4) & 0x1FF) << 18) | (((%3) & 0x1FF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
 %macro R4_V_BFE_I32 4               ; vdst, src0, offset, width (op=0x211)
     dd (0xD6110000 | ((%1) & 0xFF))
     dd ((((%4) & 0x1FF) << 18) | (((%3) & 0x1FF) << 9) | ((%2) & 0x1FF))

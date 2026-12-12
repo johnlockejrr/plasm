@@ -164,3 +164,12 @@ harness's `IN_BYTES` was 64 KB short; the generators now check it against the .a
   natural element order (slab is = elements 16*is..16*is+15 of the Q8_1 block).  The 6-bit values are rebuilt per byte
   as ((nibble | hi2 << 4) + 0x60) ^ 0x80 = q6 - 32 (signed WMMA operand).  Super-blocks are 210 B, so the loads are
   unaligned b64/b128.
+
+Measured (patch 0052, gfx1151): `k_moe_gu_q5k_grp` PASS (6e-07 of max), 199 GB/s at N=256; `k_moe_dn_q6k_grp` PASS (2.5e-07 of
+max), 135 GB/s at N=256 and 158 GB/s at N=512.
+
+* **P4f `k_moe_gu_iq4xs_grp`**: gate/up for the IQ4_XS layers (0-7).  136 B super-blocks, 6-bit scale per 32 elements, no min
+  term; the 4-bit codes index the non-linear `kvalues_iq4nl` table, looked up four at a time with two `v_perm_b32`
+  (entries 0..7 and 8..15, selector = nibble & 7) blended by bit 3 with `v_bfi_b32`.  Each sub-block is two chained WMMA
+  steps (low nibbles = elements 0..15, high nibbles = 16..31, X slabs in natural order).  ALU-heavier than the K-quants
+  (about 2x the instructions per sub-block), so this kernel is expected to be compute-bound.
