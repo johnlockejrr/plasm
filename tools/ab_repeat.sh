@@ -9,6 +9,7 @@ N=${3:-3}; REPS=${4:-400}
 CORPUS=${CORPUS:-/tmp/corpus.txt}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 HW=""
+[ -n "${NOSAMPLE:-}" ] || \
 for h in /sys/class/hwmon/hwmon*; do [ "$(cat $h/name 2>/dev/null)" = amdgpu ] && HW=$h; done
 sample() {   # file: "power_W clock_MHz" every 0.5 s until killed
   while true; do
