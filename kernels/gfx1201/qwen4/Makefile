@@ -30,7 +30,7 @@ KERNELS := k_gemv_q8 k_gemv_f32 k_gemv_bf16 k_gemv_q5k k_moe_q4k k_moe_q5k k_moe
            k_delta128_b4_fast k_gdn_norm_gate_q8 \
            k_lmhead_q4_0_b4_r128 k_lmhead_q4_0_b1_r128 k_argmax_partials \
            k_gqa_gate_fast k_gemv_q8_b4_k256 k_gemv_q8_b4_k8192 \
-           k_topk_s1 k_topk_s2 k_gqa_split k_gqa_combine k_gqa_split8 k_gemm_q4_0_nt k_moe_bin k_moe_gu_q4k_grp k_moe_dn_q5k_grp k_moe_combine k_moe_gu_q5k_grp k_moe_dn_q6k_grp k_moe_gu_iq4xs_grp k_scale_silu_g k_moe_router_g k_swiglu_g k_hc_pre_mix_g k_hc_comb_norm_g k_gemm_q8_0_nt k_gemm_q5k_nt k_gdn_norm_gate_q8_g k_delta128_b4_pf k_conv4_silu_pf
+           k_topk_s1 k_topk_s2 k_gqa_split k_gqa_combine k_gqa_split8 k_gemm_q4_0_nt k_moe_bin k_moe_gu_q4k_grp k_moe_dn_q5k_grp k_moe_combine k_moe_gu_q5k_grp k_moe_dn_q6k_grp k_moe_gu_iq4xs_grp k_scale_silu_g k_hc_pre_mix_g k_hc_comb_norm_g k_gemm_q8_0_nt k_gemm_q5k_nt k_gdn_norm_gate_q8_g k_delta128_b4_pf k_conv4_silu_pf
 # gfx1151 only (the kernel file exists only in the generated gfx1151 tree): layer-major builds use the WMMA flash-attention
 # prefill kernel by default; -DPLASM_NO_ATTN_WMMA in NASM_EXTRA selects the old split-KV VALU attention, and -DPLASM_ATTN_WMMA
 # forces the WMMA kernel on any build that has the file.
@@ -61,8 +61,6 @@ $(BUILD)/%.bin: kernels/%.asm ../../../toolchain/rdna4_gfx12.inc | $(BUILD)
 # group-batched variants include the plain kernel's source
 $(BUILD)/k_scale_silu_g.bin: kernels/k_scale_silu.asm kernels/q8_1_inline.inc
 $(BUILD)/k_hc_pre_mix_g.bin: kernels/k_hc_pre_mix.asm kernels/q8_1_inline.inc
-$(BUILD)/k_moe_router_g.bin: kernels/k_moe_router.asm
-$(BUILD)/k_swiglu_g.bin: kernels/k_swiglu.asm kernels/q8_1_inline.inc
 $(BUILD)/k_hc_comb_norm_g.bin: kernels/k_hc_comb_norm.asm kernels/q8_1_inline.inc
 $(BUILD)/k_gdn_norm_gate_q8_g.bin: kernels/k_gdn_norm_gate_q8.asm kernels/q8_1_inline.inc
 $(BUILD)/k_delta128_b4_pf.bin: kernels/k_delta128_b4_fast.asm

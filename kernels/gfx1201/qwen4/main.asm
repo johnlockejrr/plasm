@@ -132,8 +132,6 @@ INCBIN_K bk_delta128_b4_pf, "build/k_delta128_b4_pf.bin"
 INCBIN_K bk_conv4_silu_pf, "build/k_conv4_silu_pf.bin"
 INCBIN_K bk_gemm_q5k_nt,"build/k_gemm_q5k_nt.bin"
 INCBIN_K bk_scale_silu_g, "build/k_scale_silu_g.bin"
-INCBIN_K bk_moe_router_g, "build/k_moe_router_g.bin"
-INCBIN_K bk_swiglu_g, "build/k_swiglu_g.bin"
 INCBIN_K bk_hc_pre_mix_g, "build/k_hc_pre_mix_g.bin"
 INCBIN_K bk_hc_comb_norm_g,"build/k_hc_comb_norm_g.bin"
 INCBIN_K bk_moe_gu_q4k,  "build/k_moe_gu_q4k.bin"
@@ -3467,17 +3465,6 @@ pf_km_replay:
     mov edx,KSLOT_HC_COMB_NORM_G
     cmp eax,KSLOT_HC_COMB_NORM
     je .gbatch
-    mov edx,KSLOT_MOE_ROUTER_G          ; router top-8 softmax: 4 workgroups (tokens) per group
-    cmp eax,KSLOT_MOE_ROUTER
-    je .gbatch
-    cmp eax,KSLOT_SWIGLU                ; shared-expert SwiGLU -> Q8_1 (N = 4 * Q4_N_FF_SHEXP = 8 workgroups per group); other N: per group
-    jne .per_group
-    mov rsi,[r10+8]
-    cmp dword [rsi+0x18],(4 * Q4_N_FF_SHEXP)
-    jne .per_group
-    mov edx,KSLOT_SWIGLU_G
-    jmp .gbatch
-.per_group:
     xor r12d,r12d               ; g
 .g_lp:
     mov eax,r12d
@@ -4588,8 +4575,6 @@ _start:
     LOAD_K KSLOT_DELTA128_B4_PF,   bk_delta128_b4_pf
     LOAD_K KSLOT_CONV4_SILU_PF,    bk_conv4_silu_pf
     LOAD_K KSLOT_SCALE_SILU_G,     bk_scale_silu_g
-    LOAD_K KSLOT_MOE_ROUTER_G,     bk_moe_router_g
-    LOAD_K KSLOT_SWIGLU_G,         bk_swiglu_g
     LOAD_K KSLOT_HC_PRE_MIX_G,     bk_hc_pre_mix_g
     LOAD_K KSLOT_HC_COMB_NORM_G,   bk_hc_comb_norm_g
 %ifdef PLASM_LAYER_MAJOR
