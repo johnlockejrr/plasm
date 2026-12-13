@@ -4,7 +4,7 @@
   python3 tools/api_bench.py --url http://127.0.0.1:8000 --model qwen4-35b-a3b            # plasm
   python3 tools/api_bench.py --url http://127.0.0.1:8080 --model loom-fun-Qwen4-35B-A3B-UD-Q4_K_XL-loom   # loom
 
-Prefill: POST /v1/completions (raw text, no chat template, no thinking) with a prompt of about --sizes tokens (unique per run: a random
+Prefill: POST /v1/chat/completions (--api completions for raw /v1/completions) with a prompt of about --sizes tokens (unique per run: a random
 salt first, so no prefix cache can hit), max_tokens=1, stream.  prompt tokens come from the server's own usage, prefill tok/s = prompt tokens / time
 to the first streamed token (includes the server's tokenisation and the first token).
 Decode: a short prompt, max_tokens=--decode-tokens, temperature 0, stream; decode tok/s = (generated tokens - 1) / (last chunk - first chunk), and
@@ -18,12 +18,19 @@ WORDS = ("the quick river carries small stones past old wooden bridges while dis
          "their steps along winding roads toward harbors where ships unload grain spices and timber for the long winter ahead").split()
 
 
+API = "chat"      # "chat": /v1/chat/completions (loom-serve has no /v1/completions), "completions": /v1/completions
+
+
 def post_stream(base, model, body, timeout=900):
     u = urlparse(base)
+    body = dict(body)
+    if API == "chat":
+        body["messages"] = [{"role": "user", "content": body.pop("prompt")}]
+        body.pop("ignore_eos", None)
     conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=timeout)
     body = dict(body, model=model, stream=True, stream_options={"include_usage": True})
     t0 = time.perf_counter()
-    conn.request("POST", "/v1/completions", json.dumps(body), {"Content-Type": "application/json"})
+    conn.request("POST", "/v1/chat/completions" if API == "chat" else "/v1/completions", json.dumps(body), {"Content-Type": "application/json"})
     r = conn.getresponse()
     if r.status != 200:
         raise RuntimeError("HTTP %d: %s" % (r.status, r.read()[:300]))
@@ -45,7 +52,8 @@ def post_stream(base, model, body, timeout=900):
         if j.get("usage"):
             usage = j["usage"]
         ch = j.get("choices") or []
-        if ch and (ch[0].get("text") or ch[0].get("delta", {}).get("content")):
+        d = ch[0].get("delta", {}) if ch else {}
+        if ch and (ch[0].get("text") or d.get("content") or d.get("reasoning_content") or d.get("reasoning")):
             now = time.perf_counter()
             if t_first is None:
                 t_first = now
@@ -72,7 +80,11 @@ def main():
     ap.add_argument("--decode-tokens", type=int, default=256)
     ap.add_argument("--repeats", type=int, default=3)
     ap.add_argument("--warmup", type=int, default=1)
+    ap.add_argument("--api", choices=("chat", "completions"), default="chat",
+                    help="chat (default, works on plasm serve and loom-serve; prompts get the chat template, thinking models may stream reasoning first) or raw completions")
     a = ap.parse_args()
+    global API
+    API = a.api
     rng = random.Random()
     # calibrate words -> tokens once (usage of a probe request)
     probe = make_prompt(400, rng)
