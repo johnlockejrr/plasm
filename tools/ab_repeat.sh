@@ -22,7 +22,7 @@ for i in $(seq 1 "$N"); do
   for e in "$A" "$B"; do
     rm -f /tmp/ab_hw.txt; touch /tmp/ab_hw.txt
     if [ -n "$HW" ]; then sample /tmp/ab_hw.txt & SP=$!; fi
-    out=$(python3 -m plasm_serve.batchcheck --engine "$e" --model-dir "$MD" --gguf "$GGUF" --repeats "$REPS" --extra 0 --corpus "$CORPUS" 2>&1 | tail -n 1)
+    out=$(python3 -m plasm_serve.batchcheck --engine "$e" --model-dir "$MD" --gguf "$GGUF" --repeats "$REPS" --extra 0 --corpus "$CORPUS" --offset "${OFFSET:-0}" 2>&1 | tail -n 1)
     [ -n "$HW" ] && { kill $SP 2>/dev/null; wait $SP 2>/dev/null; }
     hw=$(awk '{p+=$1; if($1>pm)pm=$1; f+=$2; n++} END{if(n) printf "power avg %.0f max %.0f W, clock avg %.0f MHz (%d samples)", p/n, pm, f/n, n}' /tmp/ab_hw.txt)
     echo "round $i  $(basename $e): $out   [$hw]"
