@@ -510,3 +510,12 @@ measured 841 / 1058 / 1110 tok/s at 960 / 3740 / 7440 tokens (server-side ttft 1
 (same machine, same prompts) 3444 / 4175 / 3968.  `batchcheck --corpus FILE`, `tools/api_bench.py --corpus FILE`, and `CORPUS=FILE` for
 pf_skip_bench / pf_equal_check now use real text (e.g. `cat docs/*.md README.md > /tmp/corpus.txt`).  Decode through the server on natural text:
 85 tok/s (2.2 tokens/step) against 99 for loom.
+
+## 0115: the "slow on new text" effect was the lazily faulted PLE shard
+
+Prefill of a prompt the machine had not seen before ran about 30% slower (about 1000 against 1400 tok/s on a 6.3K-token prompt), and the same
+prompt run again, even in a new engine process, was fast.  Shard 2 (the 11.5 GiB per-layer token embedding table) was mapped with a plain
+MAP_PRIVATE and read row by row for each prompt token, so every token id used for the first time cost an NVMe page-in.  The server always
+sees new text, which is why it measured 890-1110 tok/s while a repeated batchcheck prompt measured 1390-1400.  Shard 2 is now mapped with
+MAP_POPULATE (startup reads it into the page cache once); -DPLASM_NO_PLE_POPULATE restores the lazy mapping.
+Earlier "friendly text" results (offset 0 of the corpus) were fast only because that text had been run before.

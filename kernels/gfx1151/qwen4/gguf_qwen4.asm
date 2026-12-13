@@ -154,6 +154,7 @@ s1_base:            resq 1
 s1_end:             resq 1
 s1_data:            resq 1
 s2_base:            resq 1
+g_mmap_extra:       resd 1                   ; extra mmap flags for the next mmap_ro_file (shard 2: MAP_POPULATE)
 s2_size:            resq 1
 
 tensor_count:       resq 1
@@ -214,6 +215,7 @@ mmap_ro_file:
     mov rsi,r13
     mov edx,PROT_READ
     mov r10d,MAP_PRIVATE
+    or r10d,[g_mmap_extra]
     mov r8d,r12d
     xor r9d,r9d
     mov eax,SYS_mmap
@@ -584,8 +586,15 @@ qwen4_load_models:
     rep movsq
 
     ; 3. mmap Shard 2 (per_layer_token_embd.weight at data_start=0xc0)
+    ; The PLE rows are read per prompt token.  A lazily faulted mapping pays an NVMe read the first time a token id is used, which made
+    ; prefill of NEW text ~30% slower than of text seen before (and every server request with fresh text slow).  MAP_POPULATE reads the
+    ; whole 11.5 GiB into the page cache once, at startup.  -DPLASM_NO_PLE_POPULATE restores the lazy mapping.
+%ifndef PLASM_NO_PLE_POPULATE
+    mov dword [g_mmap_extra],MAP_POPULATE
+%endif
     mov rdi,r13
     call mmap_ro_file
+    mov dword [g_mmap_extra],0
     mov [s2_base],rax
     mov [s2_size],rdx
     add rax,0xc0                ; verified data_start of shard 2

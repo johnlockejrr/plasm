@@ -7,6 +7,7 @@
 %define SYS_clock_gettime       228
 %define PROT_NONE               0
 %define MAP_PRIVATE             0x02
+%define MAP_POPULATE            0x8000
 %define MAP_ANONYMOUS           0x20
 %define CLOCK_MONOTONIC         1
 
