@@ -92,7 +92,11 @@
 %define PM4_RELEASE_MEM_DW1         0x06603514  ; EOP_TS(0x14|idx5) | GLM_WB|GLM_INV | GL2_WB | SEQ | CACHE_POLICY(3) (gfx_v11_0_ring_emit_fence)
 %define PM4_RELEASE_MEM_DW2         0x40000000  ; 64-bit immediate write to mem
 %define PM4_DISPATCH_DIRECT_SC      0xC0031502  ; ShaderCompute bit=1
-%define PM4_DISPATCH_INIT_WAVE32    0x00008005  ; COMPUTE_SHADER_EN|FORCE_START|WAVE32
+%ifndef PLASM_DISPATCH_INIT
+%define PLASM_DISPATCH_INIT 0x00008005
+%endif
+%define PM4_DISPATCH_INIT_WAVE32    PLASM_DISPATCH_INIT  ; 0x8005 = COMPUTE_SHADER_EN|FORCE_START|WAVE32 (ORDER_MODE clear = ordered wave launch);
+                                                         ; -DPLASM_DISPATCH_INIT=0x8045 sets bit 6 ORDER_MODE (unordered launch, what PAL/RADV/RadeonSI use)
 
 ; --- Legacy HSA AQL constants (kept for source compatibility) ---
 %define AQL_HDR_KERNEL_DISPATCH         0x0B02
