@@ -73,6 +73,7 @@ m_snap_bad:     db 'SNAPCOPY MISMATCH',10,0
 %endif
 %ifdef PLASM_PROFILE
 m_prof_b:       db 'PROFBEGIN prefill',10,0
+stg_tab:        dw 453,454,455,457,458,459,461,462   ; stage id -> profile bucket (code offset >> 10: KSLOT_STG_* in qwen4_consts.inc)
 m_prof_bd:      db 'PROFBEGIN decode',10,0
 m_prof_s:       db 'PROF slot=',0
 m_prof_n:       db ' n=',0
@@ -204,6 +205,9 @@ g_prof_t1:      resq 2
 g_prof_w0:      resq 2
 g_prof_tok:     resq 1
 g_prof_hdr:     resq 1
+g_stg_t0:       resq 2          ; -DPLASM_STAGE_PROF: stamp of the last stage boundary
+g_stg_t1:       resq 2
+g_stg_cur:      resq 1          ; stage the time since the last stamp belongs to (0..7, see STG)
 g_prof_phase:   resq 1          ; 0 = trunk / prefill / verify, 1 = inside qwen4_mtp_step (draft)
 g_prof_ns:      resq 1024       ; per phase * 512 + kernel slot (code offset >> 10): total ns, wall clock of enqueue + sync
 g_prof_cnt:     resq 1024
@@ -3324,10 +3328,73 @@ pf_group_setup:
 %endrep
     ret
 
+%ifdef PLASM_PROFILE
+%macro PROF_SAVE 0
+    pushfq
+    push rax
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+%endmacro
+%macro PROF_LOAD 0
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rax
+    popfq
+%endmacro
+%endif
+
+; Stage timer (-DPLASM_PROFILE -DPLASM_STAGE_PROF): the dispatches are NOT synced one by one (the normal overlapped execution), the GPU is
+; synced only at stage boundaries and the elapsed time goes to the stage that was running.  Stages: 0 PRE (PLE + SEG_PRE), 1 MIXER (GDN or
+; attention without its dense GEMMs), 2 FFN_A, 3 ROUTER (router GEMVs + top-8), 4 MOE (grouped experts), 5 TAIL (post-FFN combine),
+; 6 GEMM (every dense Q4_0 projection), 7 OTHER (embedding, MTP KV rows, ...).
+%ifdef PLASM_STAGE_PROF
+%macro STG 1
+    PROF_SAVE
+    mov edi,%1
+    call stg_mark
+    PROF_LOAD
+%endmacro
+%macro STG_ENTER 1
+    push qword [g_stg_cur]
+    STG %1
+%endmacro
+%macro STG_LEAVE 0
+    pop r11
+    PROF_SAVE
+    mov edi,r11d
+    call stg_mark
+    PROF_LOAD
+%endmacro
+%else
+%macro STG 1
+%endmacro
+%endif
+
 ; Dense Q4_0 x Q8_1 projection of all 16 tokens (4 groups, PF_GRP_SPAN apart) with k_gemm_q4_0_nt.
 ; Same register contract as run_gemv_q4_0_b4: rdi=y (group 0), rsi=W_q4_0, rdx=x_q8 (group 0), ecx=M, r8d=K,
 ; r9d=barrier, eax=y_stride, r10d=x_stride.
+%ifdef PLASM_STAGE_PROF
 run_gemm_q4_0_nt:
+    STG_ENTER 6
+    call run_gemm_q4_0_nt_body
+    STG_LEAVE
+    ret
+run_gemm_q4_0_nt_body:
+%else
+run_gemm_q4_0_nt:
+%endif
 %if (PLASM_PF_SKIP & 1) != 0
     ret
 %endif
@@ -4002,6 +4069,7 @@ qwen4_forward_prefill16:
     xor r14d,r14d
     lea r15,[g_layers]
 .pf_layer_lp:
+    STG 0
     call kfd_sync               ; everything of the previous layer is done: restart the kernarg ring
     mov rax,[g_arena]
     add rax,KSLOT_KERNARG_BASE
@@ -4088,6 +4156,7 @@ qwen4_forward_prefill16:
 %if (PLASM_PF_SKIP & 2) == 0
     PF_FOR_GROUPS_KM SEG_PRE
 %endif
+    STG 1
 
     mov rbx,[g_pf_state]
     cmp dword [r15+Q4Layer.is_full_attn],0
@@ -4284,6 +4353,7 @@ qwen4_forward_prefill16:
     call run_gemm_q4_0_nt
 
 .pf_after_mixer:
+    STG 2
 %if (PLASM_PF_SKIP & 16) == 0
     PF_FOR_GROUPS_KM SEG_FFN_A
 %endif
@@ -4308,6 +4378,7 @@ qwen4_forward_prefill16:
     mov eax,2048
     mov r10d,2560
     call run_gemm_q4_0_nt
+    STG 3
 
 %ifdef PLASM_GMOE_MASK
     PF_FOR_GROUPS SEG_FFN_B             ; debug: the old path needs the dedup too
@@ -4369,10 +4440,12 @@ qwen4_forward_prefill16:
 .pf_moe_done:
     PF_FOR_GROUPS SEG_FFN_C_TAIL
 %elifdef PLASM_GROUPED_MOE
+    STG 4
     mov rbx,[g_pf_state]
 %if (PLASM_PF_SKIP & 64) == 0
     call pf_moe_grouped
 %endif
+    STG 5
 %if (PLASM_PF_SKIP & 128) == 0
     PF_FOR_GROUPS_KM SEG_FFN_C_TAIL
 %endif
@@ -4385,6 +4458,7 @@ qwen4_forward_prefill16:
     cmp r14d,Q4_N_LAYER
     jb .pf_layer_lp
 
+    STG 7
     ; 3. save every group's post-L39 hidden state for the MTP KV rows
     xor r12d,r12d
 .pf_trunk_g:
@@ -5516,30 +5590,6 @@ serve_sample_verify:
 ; numbers are enqueue + GPU execution + sync latency per kernel (a few tens of microseconds of fixed cost each).
 ; The engine log gets one PROFBEGIN ... PROFEND block per request; serve/plasm_serve/profreport.py turns it into a table.
 ; ---------------------------------------------------------------------------
-%macro PROF_SAVE 0
-    pushfq
-    push rax
-    push rcx
-    push rdx
-    push rsi
-    push rdi
-    push r8
-    push r9
-    push r10
-    push r11
-%endmacro
-%macro PROF_LOAD 0
-    pop r11
-    pop r10
-    pop r9
-    pop r8
-    pop rdi
-    pop rsi
-    pop rdx
-    pop rcx
-    pop rax
-    popfq
-%endmacro
 
 ; prof_now(rsi = timespec*) : clock_gettime(CLOCK_MONOTONIC, rsi)
 prof_now:
@@ -5557,11 +5607,21 @@ prof_begin:                     ; start of the prefill window: clear the tables,
     mov qword [g_prof_phase],0
     lea rsi,[g_prof_w0]
     call prof_now
+%ifdef PLASM_STAGE_PROF
+    mov rax,[g_prof_w0]
+    mov [g_stg_t0],rax
+    mov rax,[g_prof_w0+8]
+    mov [g_stg_t0+8],rax
+    mov qword [g_stg_cur],7
+%endif
     mov qword [g_prof_on],1
     PROF_LOAD
     ret
 
 prof_enqueue:                   ; drop-in for kfd_enqueue (same arguments and register contract)
+%ifdef PLASM_STAGE_PROF
+    jmp kfd_enqueue             ; stage timer: dispatches run unsynced, only the stage boundaries (STG) sync and time
+%endif
     cmp qword [g_prof_on],0
     je kfd_enqueue
     PROF_SAVE
@@ -5596,6 +5656,36 @@ prof_enqueue:                   ; drop-in for kfd_enqueue (same arguments and re
     inc qword [rdx+rcx*8]
     PROF_LOAD
     ret
+
+%ifdef PLASM_STAGE_PROF
+stg_mark:                       ; edi = the stage that starts now: sync, charge the time since the last stamp to the stage that was running
+    cmp qword [g_prof_on],0
+    je .ret
+    push rdi
+    call kfd_sync
+    pop r8
+    lea rsi,[g_stg_t1]
+    call prof_now
+    mov rax,[g_stg_t1]
+    sub rax,[g_stg_t0]
+    imul rax,rax,1000000000
+    add rax,[g_stg_t1+8]
+    sub rax,[g_stg_t0+8]
+    mov rcx,[g_stg_cur]
+    lea rdx,[stg_tab]
+    movzx ecx,word [rdx+rcx*2]
+    lea rdx,[g_prof_ns]
+    add [rdx+rcx*8],rax
+    lea rdx,[g_prof_cnt]
+    inc qword [rdx+rcx*8]
+    mov rax,[g_stg_t1]
+    mov [g_stg_t0],rax
+    mov rax,[g_stg_t1+8]
+    mov [g_stg_t0+8],rax
+    mov [g_stg_cur],r8
+.ret:
+    ret
+%endif
 
 prof_dump:                      ; end of a profiled window: edi = token count, rsi = header line; print the table
     PROF_SAVE

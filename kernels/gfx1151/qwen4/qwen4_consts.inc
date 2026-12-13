@@ -284,6 +284,15 @@ endstruc
 %define KSLOT_GEMM_Q4_0_NT2     0x7D000     ; 8 KiB (0093: two-tile Q4_0 GEMM; 4.1 KiB on gfx1151, outgrew the 4 KiB slot)
 %define KSLOT_ATTN_PF_WMMA      0x7F000     ; 12 KiB (PLASM_ATTN_WMMA, gfx1151 only: flash-style f16 WMMA prefill attention, ~11 KB)
 %define KSLOT_CODE_SIZE         0x82000     ; code arena
+; profile buckets of the stage timer (-DPLASM_STAGE_PROF): addresses inside other kernels' slots that no kernel starts at, names for profreport only
+%define KSLOT_STG_PRE           0x71400
+%define KSLOT_STG_MIXER         0x71800
+%define KSLOT_STG_FFN_A         0x71C00
+%define KSLOT_STG_ROUTER        0x72400
+%define KSLOT_STG_MOE           0x72800
+%define KSLOT_STG_TAIL          0x72C00
+%define KSLOT_STG_GEMM          0x73400
+%define KSLOT_STG_OTHER         0x73800
 %define KSLOT_KERNARG           0x4B000
 %define KSLOT_KERNARG_BASE  0x50000     ; 5632 * 128B = 704 KiB kernarg ring for B=6 async AQL
 %define KSLOT_KERNARG_STRIDE 128

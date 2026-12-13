@@ -47,3 +47,12 @@ Wall 8.56 s in the profile build (about 6.1 s in the normal build, ~170 tok/s); 
   MoE) although only K and V are needed. Prompt positions now use `do_lm_head = 2` (KV only); build with
   `-DPLASM_NO_MTP_KV_ONLY` for the old behaviour.
 * Each dispatch costs a few microseconds of fixed overhead; fewer, fatter dispatches help too.
+
+## Stage timer (real overlapped time, 0107)
+
+The per-dispatch profile syncs after every dispatch, which both hides the overlap of the many tiny per-group kernels and, on real text,
+disagrees with the stage skip bench (that one changes the data: a skipped stage makes the rest run on garbage, with different MoE routing and,
+because the chip is power limited, different clocks).  `tools/stage_prof.sh` builds with `-DPLASM_PROFILE -DPLASM_STAGE_PROF`: dispatches run
+as in the normal engine, the GPU is synced only at the stage boundaries of the layer loop (`STG n` in main.asm) and the elapsed time is charged to
+the stage that was running.  Rows `STG_PRE / MIXER / FFN_A / ROUTER / MOE / TAIL / GEMM / OTHER`; GEMM is every dense Q4_0 projection
+(wrapped separately), the others exclude it.  Use real text (`CORPUS=/tmp/corpus.txt`), never repeated filler.
