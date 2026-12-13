@@ -491,3 +491,12 @@ block feed both tiles (LDS 2 x 2560 B, accumulators v8..15 and v88..95, tile-1 X
 An odd last tile is computed twice and its second copy is not stored.  Same per-element arithmetic and accumulation order: the output
 is bit-identical.  The kernel outgrew its 4 KiB code slot on gfx1151 (4116 B) and moved to an 8 KiB slot (`KSLOT_GEMM_Q4_0_NT2`);
 the dispatch asks for 5120 B of LDS (`test_gemm.asm` too).
+
+## 0102: group-batched router top-8 and shared-expert SwiGLU
+
+The 985-token profile (profile build, 52.7K dispatches) shows ~45K of them are per-group single-digit-microsecond kernels:
+`MOE_ROUTER` 9880 calls (95 ms summed), `SWIGLU` 9920 (43 ms, GPU time only ~6 ms: the rest is dispatch overhead), `DELTA128_B4_PF` 7320,
+`HC_NORM` 6456, `GEMV_Q5K` 3904, `QK_NORM_ROPE` 3446, `QUANT_Q8_1` 2590.  `k_moe_router_g` (4 workgroups per group) and `k_swiglu_g`
+(8 workgroups per group, N = 2048 only; other N fall back to per-group dispatches) are `-DGROUPED` builds of the plain kernels
+(group stride at kernarg +0x70, like 0086), picked in `pf_km_replay`.  The arithmetic is unchanged: `tools/pf_equal_check.sh OLD_ENGINE`
+must report 0.0000 for every difference.

@@ -7,6 +7,8 @@
 ;   LDS+0x800: red_idx[256]
 ; Kernarg (24B): { u64 topk_ids, u64 topk_w, u64 logits }
 ; Launch: block_x = 256, grid_x = 256, lds_bytes = 3072
+; -DGROUPED (k_moe_router_g, layer-major prefill): grid_x = G * 4 * 256, workgroup = group * 4 + tok; all three buffers are
+;   offset by group * kernarg[+0x70]
 ; ============================================================================
 bits 64
 %include "../../../../toolchain/rdna4_gfx12.inc"
@@ -17,7 +19,21 @@ times (256 - 64) db 0
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = tok (0 for B=1, 0..3 for B=4)
     R4_S_LOAD_B128       4, 0, 0                    ; s[4:5]=topk_ids, s[6:7]=topk_w
     R4_S_LOAD_B64        8, 0, 16                   ; s[8:9]=logits
+%ifdef GROUPED
+    R4_S_LOAD_B32        20, 0, 0x70                ; group stride (bytes)
+%endif
     R4_S_WAIT_KMCNT      0
+%ifdef GROUPED
+    R4_S_LSHR_B32        26, 2, R_IMM(2)            ; group
+    R4_S_AND_B32         2, 2, R_IMM(3)             ; tok
+    R4_S_MUL_I32         26, 26, 20
+    R4_S_ADD_CO_U32      4, 4, 26
+    R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
+    R4_S_ADD_CO_U32      6, 6, 26
+    R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
+    R4_S_ADD_CO_U32      8, 8, 26
+    R4_S_ADD_CO_CI_U32   9, 9, R_IMM(0)
+%endif
 
     ; Offset topk_ids & topk_w by tok*32, logits by tok*1024
     R4_S_LSHL_B32        12, 2, R_IMM(5)
