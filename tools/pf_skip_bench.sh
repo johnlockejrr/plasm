@@ -13,7 +13,8 @@ REPS=${REPS:-95,400}   # ~985 and ~4035-token prompts (linear part dominates; th
 BASE="-DPLASM_LAYER_MAJOR -DPLASM_GROUPED_MOE -DPLASM_KMAJOR -DPF_GROUPS=$PFG"
 declare -A NAME=( [0]="nothing skipped" [1]="dense GEMMs" [2]="SEG_PRE" [4]="GDN recurrence" [8]="attention" \
                   [16]="FFN_A" [32]="router+topk (FFN_B)" [64]="grouped MoE" [128]="FFN_C tail" )
-for m in 0 1 2 4 8 16 32 64 128; do
+MASKS=${MASKS:-0 1 2 4 8 16 32 64 128}   # e.g. MASKS="0 64" for just the total and the grouped MoE
+for m in $MASKS; do
   bin=$BINS/qwen4_skipw${PFG}_$m
   if [ ! -x "$bin" ]; then
     ( cd "$ROOT/kernels/gfx1151/qwen4" && make clean >/dev/null 2>&1 && \
