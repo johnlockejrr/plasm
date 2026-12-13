@@ -56,3 +56,8 @@ because the chip is power limited, different clocks).  `tools/stage_prof.sh` bui
 as in the normal engine, the GPU is synced only at the stage boundaries of the layer loop (`STG n` in main.asm) and the elapsed time is charged to
 the stage that was running.  Rows `STG_PRE / MIXER / FFN_A / ROUTER / MOE / TAIL / GEMM / OTHER`; GEMM is every dense Q4_0 projection
 (wrapped separately), the others exclude it.  Use real text (`CORPUS=/tmp/corpus.txt`), never repeated filler.
+
+Result (6735-token real-text prompt, same engine otherwise): per-dispatch-synced profile 7.0 s, normal engine 7.0 s, stage timer 4.8 s (1395 tok/s).
+Stage shares of that 4.8 s: MoE 28%, dense GEMMs 23%, mixer (GDN recurrence/conv + attention) 16%, SEG_PRE 11%, FFN_A 9%, other 4%, tail 3%, router 2%.
+The speedup from syncing at stage boundaries is itself the finding: `-DPLASM_STAGE_SYNC` (sync only) and `-DPLASM_STAGE_SYNC_GEMM` (also after every dense
+GEMM) isolate it, `tools/sync_bench.sh` compares them with the normal engine.

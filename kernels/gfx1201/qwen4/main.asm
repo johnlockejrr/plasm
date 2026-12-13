@@ -3328,7 +3328,6 @@ pf_group_setup:
 %endrep
     ret
 
-%ifdef PLASM_PROFILE
 %macro PROF_SAVE 0
     pushfq
     push rax
@@ -3353,13 +3352,13 @@ pf_group_setup:
     pop rax
     popfq
 %endmacro
-%endif
 
 ; Stage timer (-DPLASM_PROFILE -DPLASM_STAGE_PROF): the dispatches are NOT synced one by one (the normal overlapped execution), the GPU is
 ; synced only at stage boundaries and the elapsed time goes to the stage that was running.  Stages: 0 PRE (PLE + SEG_PRE), 1 MIXER (GDN or
 ; attention without its dense GEMMs), 2 FFN_A, 3 ROUTER (router GEMVs + top-8), 4 MOE (grouped experts), 5 TAIL (post-FFN combine),
 ; 6 GEMM (every dense Q4_0 projection), 7 OTHER (embedding, MTP KV rows, ...).
 %ifdef PLASM_STAGE_PROF
+%define STG_WRAP 1
 %macro STG 1
     PROF_SAVE
     mov edi,%1
@@ -3377,6 +3376,23 @@ pf_group_setup:
     call stg_mark
     PROF_LOAD
 %endmacro
+%elifdef PLASM_STAGE_SYNC
+; -DPLASM_STAGE_SYNC: the same stage boundaries, but only a GPU sync (no timing); -DPLASM_STAGE_SYNC_GEMM also syncs after every dense projection
+%define STG_WRAP 1
+%macro STG 1
+    PROF_SAVE
+    call kfd_sync
+    PROF_LOAD
+%endmacro
+%macro STG_ENTER 1
+%endmacro
+%macro STG_LEAVE 0
+%ifdef PLASM_STAGE_SYNC_GEMM
+    PROF_SAVE
+    call kfd_sync
+    PROF_LOAD
+%endif
+%endmacro
 %else
 %macro STG 1
 %endmacro
@@ -3385,7 +3401,7 @@ pf_group_setup:
 ; Dense Q4_0 x Q8_1 projection of all 16 tokens (4 groups, PF_GRP_SPAN apart) with k_gemm_q4_0_nt.
 ; Same register contract as run_gemv_q4_0_b4: rdi=y (group 0), rsi=W_q4_0, rdx=x_q8 (group 0), ecx=M, r8d=K,
 ; r9d=barrier, eax=y_stride, r10d=x_stride.
-%ifdef PLASM_STAGE_PROF
+%ifdef STG_WRAP
 run_gemm_q4_0_nt:
     STG_ENTER 6
     call run_gemm_q4_0_nt_body
