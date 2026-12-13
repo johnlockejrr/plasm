@@ -15,6 +15,6 @@ REPS=${2:-5,40,95,400,735}
 ( cd "$ROOT/kernels/gfx1151/qwen4" && make clean >/dev/null 2>&1 && make >/dev/null 2>&1; true )
 cd "$ROOT/serve"
 echo "== OLD: $OLD"
-python3 -m plasm_serve.batchcheck --engine "$OLD" --model-dir "$MD" --gguf "$GGUF" --repeats "$REPS" --extra 0 --save /tmp/pfeq_old.json --engine-log /tmp/pfeq_old.log 2>&1 | tail -n 7
+python3 -m plasm_serve.batchcheck --engine "$OLD" --model-dir "$MD" --gguf "$GGUF" --repeats "$REPS" --extra 0 ${CORPUS:+--corpus "$CORPUS"} --save /tmp/pfeq_old.json --engine-log /tmp/pfeq_old.log 2>&1 | tail -n 7
 echo "== NEW vs OLD (all differences must be 0.0000)"
-python3 -m plasm_serve.batchcheck --engine "$BINS/qwen4_new" --model-dir "$MD" --gguf "$GGUF" --repeats "$REPS" --extra 0 --ref /tmp/pfeq_old.json --engine-log /tmp/pfeq_new.log 2>&1 | tail -n 7
+python3 -m plasm_serve.batchcheck --engine "$BINS/qwen4_new" --model-dir "$MD" --gguf "$GGUF" --repeats "$REPS" --extra 0 ${CORPUS:+--corpus "$CORPUS"} --ref /tmp/pfeq_old.json --engine-log /tmp/pfeq_new.log 2>&1 | tail -n 7

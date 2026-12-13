@@ -500,3 +500,13 @@ the dispatch asks for 5120 B of LDS (`test_gemm.asm` too).
 of tiny kernels; in the normal kernel-major replay they already overlap and are not the bottleneck.  Decide targets with the skip-bench
 (tools/pf_skip_bench.sh, real overlapped time), not with summed per-dispatch microseconds.  `tools/pf_equal_check.sh` stays for future
 "must not move any number" changes.
+
+## 0106: repeated filler hid the real prefill cost; benchmark on real text
+
+`plasm_serve.batchcheck` (and with it every prefill number quoted above: 1400-1500 tok/s) used ONE sentence repeated N times as the prompt.
+With identical tokens the MoE router sends almost every token to the same few experts, so the grouped MoE streams a small part of the
+~19.5 GB of expert weights per pass.  The same engine through the HTTP server with prompts cut from different words (`tools/api_bench.py`)
+measured 841 / 1058 / 1110 tok/s at 960 / 3740 / 7440 tokens (server-side ttft 1035-1170 ms for 959 tokens against 694 ms in batchcheck), and loom-serve
+(same machine, same prompts) 3444 / 4175 / 3968.  `batchcheck --corpus FILE`, `tools/api_bench.py --corpus FILE`, and `CORPUS=FILE` for
+pf_skip_bench / pf_equal_check now use real text (e.g. `cat docs/*.md README.md > /tmp/corpus.txt`).  Decode through the server on natural text:
+85 tok/s (2.2 tokens/step) against 99 for loom.

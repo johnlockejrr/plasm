@@ -63,9 +63,15 @@ def post_stream(base, model, body, timeout=900):
     return t0, t_first, t_last, n_chunks, usage
 
 
+CORPUS = None     # list of words of --corpus (real text: the MoE router then uses all experts, like in practice)
+
+
 def make_prompt(n_words, rng, repetitive=False):
     salt = "".join(rng.choice(string.ascii_lowercase) for _ in range(12))
-    if repetitive:
+    if CORPUS and not repetitive:
+        start = rng.randrange(len(CORPUS))
+        body = " ".join(CORPUS[(start + i) % len(CORPUS)] for i in range(n_words))
+    elif repetitive:
         body = " ".join(["one two three four five six seven eight nine ten"] * max(1, n_words // 10))
     else:
         body = " ".join(rng.choice(WORDS) for _ in range(n_words))
@@ -80,11 +86,15 @@ def main():
     ap.add_argument("--decode-tokens", type=int, default=256)
     ap.add_argument("--repeats", type=int, default=3)
     ap.add_argument("--warmup", type=int, default=1)
+    ap.add_argument("--corpus", default=None, help="text file to cut prompts from (random start, cyclic); e.g. cat docs/*.md > /tmp/corpus.txt")
     ap.add_argument("--api", choices=("chat", "completions"), default="chat",
                     help="chat (default, works on plasm serve and loom-serve; prompts get the chat template, thinking models may stream reasoning first) or raw completions")
     a = ap.parse_args()
-    global API
+    global API, CORPUS
     API = a.api
+    if a.corpus:
+        CORPUS = open(a.corpus, errors="replace").read().split()
+        print("corpus: %d words" % len(CORPUS))
     rng = random.Random()
     # calibrate words -> tokens once (usage of a probe request)
     probe = make_prompt(400, rng)

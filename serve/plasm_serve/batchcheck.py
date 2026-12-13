@@ -18,6 +18,9 @@ def main(argv=None):
     ap.add_argument("--engine", required=True)
     ap.add_argument("--model-dir")
     ap.add_argument("--gguf", required=True)
+    ap.add_argument("--corpus", default=None,
+                    help="text file used as filler instead of one repeated sentence (repeated filler makes the MoE router pick the same few experts, "
+                         "which makes prefill look far faster than on real text): prompt = first REPEATS*8 words of the file (about 10 tokens per repeat)")
     ap.add_argument("--repeats", default="0,1,2,3,5,8,12,18,25,40,60,100",
                     help="comma list of prompt sizes (sentences of filler); 0 = just the question")
     ap.add_argument("--extra", default="0,1,2,3", help="extra filler words appended (shifts length mod 4)")
@@ -73,7 +76,12 @@ def main(argv=None):
     print("%6s %6s | %s" % ("tokens", "n%4", "row0 top16 max|d|  row0 all max|d|  top1  drafts  steps<=3 max|d| (n)  ttft ms   prefill tok/s"))
     for r in [int(x) for x in a.repeats.split(",")]:
         for e in [int(x) for x in a.extra.split(",")]:
-            text = "The quick brown fox jumps over the lazy dog. " * r + "word " * e + "What is 17 * 23? Answer briefly."
+            if a.corpus:
+                cw = open(a.corpus, errors="replace").read().split()
+                filler = " ".join(cw[i % len(cw)] for i in range(r * 8)) + " " if r else ""
+            else:
+                filler = "The quick brown fox jumps over the lazy dog. " * r
+            text = filler + "word " * e + "What is 17 * 23? Answer briefly."
             ids = tok.encode(render_chat(tok.chat_template, [{"role": "user", "content": text}], True, enable_thinking=True))
             steps = run(ids)
             key = "%d_%d" % (r, e)
